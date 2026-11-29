@@ -9,6 +9,8 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from src.onebot_accounts import group_bot_ids
+
 from nonebot import logger
 from nonebot.adapters.onebot.v11 import Bot, Message, MessageEvent
 
@@ -153,7 +155,7 @@ async def _render_mention(bot: Bot, data: dict, budget: _ExpansionBudget) -> str
         return "@全体成员"
     if not qq:
         return "@某人"
-    if qq == budget.self_id:
+    if qq in _message_bot_ids(budget):
         return f"@你(QQ:{qq})"
     name = data.get("name") or data.get("nickname") or budget.known_names.get(qq)
     key = (budget.self_id, budget.group_id, qq)
@@ -176,6 +178,7 @@ async def _render_mention(bot: Bot, data: dict, budget: _ExpansionBudget) -> str
 
 async def _render_current_text(bot: Bot, event: MessageEvent, budget: _ExpansionBudget) -> tuple[str, str]:
     """Keep mentions in memory; only bot addressing is omitted from the response input."""
+    bot_ids = _message_bot_ids(budget)
     parts, response_parts = [], []
     for segment in as_segment_list(event.message):
         seg_type, data = segment_type_and_data(segment)
@@ -186,14 +189,18 @@ async def _render_current_text(bot: Bot, event: MessageEvent, budget: _Expansion
         else:
             continue
         parts.append(text)
-        if seg_type != "at" or str(data.get("qq", "")) != budget.self_id:
+        if seg_type != "at" or str(data.get("qq", "")) not in bot_ids:
             response_parts.append(text)
     return "".join(parts).strip(), "".join(response_parts).strip()
 
 
+def _message_bot_ids(context):
+    return group_bot_ids(context.self_id) if getattr(context, "group_id", None) else (str(context.self_id),)
+
+
 def _sender_label(sender: Any, event: MessageEvent) -> str:
     user_id = object_value(sender, "user_id", "")
-    if user_id and str(user_id) == str(event.self_id):
+    if user_id and str(user_id) in _message_bot_ids(event):
         return "你"
     raw_name = (
         object_value(sender, "card", "")
@@ -496,7 +503,7 @@ async def _resolve_reply_context(
     sender = object_value(reply_info, "sender", {}) or {}
     _remember_sender(sender, budget)
     replied_user_id = object_value(sender, "user_id", "")
-    if replied_user_id and str(replied_user_id) == str(event.self_id):
+    if replied_user_id and str(replied_user_id) in _message_bot_ids(event):
         event.to_me = True
     name = _sender_label(sender, event)
     quoted, image_urls = await _render_message_value(

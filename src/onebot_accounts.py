@@ -271,6 +271,15 @@ accounts = Accounts(
 )
 
 
+def group_bot_ids(self_id):
+    """QQ identities that address this service in a group, regardless of who is on duty."""
+    current = str(self_id or "")
+    pair = (accounts.primary, accounts.standby)
+    if accounts.enabled and current in pair:
+        return pair
+    return (current,) if current else ()
+
+
 def active_bots():
     return {key: bot for key, bot in get_bots().items() if accounts.can_serve(bot)}
 

@@ -6,6 +6,8 @@ import unicodedata
 
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
 
+from src.onebot_accounts import group_bot_ids
+
 
 MENTION_SLOT = re.compile(r"⟦at[0-9]+⟧")
 ADDRESSING_GUIDE = (
@@ -47,6 +49,9 @@ class QQAddressing:
     bot_self_id: str = field(default="", repr=False, compare=False)
     allow_reply: bool = field(default=True, repr=False, compare=False)
     handoff: tuple[int, ...] = ()
+
+    def is_bot_user(self, user_id: int) -> bool:
+        return str(user_id) in group_bot_ids(self.bot_self_id)
 
     @property
     def mentions(self) -> tuple[int, ...]:
@@ -95,7 +100,7 @@ class QQAddressing:
     def add_verified_member(self, user_id: int, *names: str) -> None:
         names = tuple(name for name in names if name)
         target = MessageTarget(None, user_id, names[0] if names else "群成员", names, "verified_member")
-        if str(user_id) != self.bot_self_id and target not in self.candidates:
+        if not self.is_bot_user(user_id) and target not in self.candidates:
             self.candidates += (target,)
 
     def strip_repeated_mentions(self, text: str) -> str:
@@ -188,6 +193,7 @@ class QQAddressing:
 
 def select_addressing(payload: dict, candidates: list[MessageTarget], *, bot_self_id: str,
                       allow_reply: bool) -> QQAddressing:
+    bot_ids = group_bot_ids(bot_self_id)
     quoted = None
     if allow_reply:
         quoted = next((row for row in candidates if row.message_id is not None
@@ -196,12 +202,12 @@ def select_addressing(payload: dict, candidates: list[MessageTarget], *, bot_sel
         if not isinstance(value, list):
             return ()
         allowed = {str(row.user_id): row.user_id for row in candidates
-                   if row.user_id > 0 and str(row.user_id) != bot_self_id}
+                   if row.user_id > 0 and str(row.user_id) not in bot_ids}
         return tuple(dict.fromkeys(allowed[str(item)] for item in value if str(item) in allowed))
 
     audience = user_ids(payload.get("audience_user_ids", []))
     handoff = user_ids(payload.get("handoff_user_ids"))
-    if quoted and str(quoted.user_id) == bot_self_id:
+    if quoted and str(quoted.user_id) in bot_ids:
         replies = [row for row in candidates if row.origin == "current" and row.message_id is not None
                    and row.quoted_message_id == quoted.message_id]
         if replies:

@@ -1397,7 +1397,7 @@ async def get_daily_luck(user_id: str = ""):
     known_users = {str(requester): requester} if requester else {}
     if run.session_id.startswith("group_") and addressing:
         known_users.update({str(row.user_id): row.user_id for row in addressing.candidates
-                            if row.user_id > 0 and str(row.user_id) != addressing.bot_self_id})
+                            if row.user_id > 0 and not addressing.is_bot_user(row.user_id)})
     target = known_users.get(str(user_id)) if user_id else requester
     if not target:
         return json.dumps(failure("unknown_luck_target", invalid=True))

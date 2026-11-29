@@ -26,6 +26,8 @@ from .reply_policy import (
     MEDIA_REPLY, constrain_plan, current_request_text, enforce_reply_budget,
     select_reply_policy,
 )
+from src.onebot_accounts import group_bot_ids
+
 from .planner import PlannerDecision, execute_planned_side_effect, plan_chat_action
 from .qq_addressing import MessageTarget, QQAddressing
 from .proactive import proactive_manager
@@ -646,14 +648,14 @@ def _group_message_direction(
     message: str,
 ) -> tuple[bool, bool]:
     """Return (targets_bot, targets_other_user) for one group message."""
-    self_id = str(getattr(event, "self_id", ""))
-    targets_bot = False
+    bot_ids = group_bot_ids(getattr(event, "self_id", ""))
     targets_other = False
     reply = _event_reply(event)
     reply_sender = object_value(object_value(reply, "sender", None), "user_id", None)
     # Quoting one's own picture can identify the image we just asked to see.
     own_image = bool(getattr(event, "_llm_image_followups", None)) and str(reply_sender) == str(event.user_id)
-    if reply_sender and str(reply_sender) != self_id and not own_image:
+    targets_bot = str(reply_sender) in bot_ids
+    if reply_sender and not targets_bot and not own_image:
         targets_other = True
     segment_sources = [getattr(event, "message", [])]
     original_message = getattr(event, "original_message", None)
@@ -664,7 +666,7 @@ def _group_message_direction(
         for segment in segments:
             if segment.type != "at":
                 continue
-            if str(segment.data.get("qq", "")) == self_id:
+            if str(segment.data.get("qq", "")) in bot_ids:
                 targets_bot = True
             elif not (own_image and str(segment.data.get("qq", "")) == str(event.user_id)):
                 targets_other = True

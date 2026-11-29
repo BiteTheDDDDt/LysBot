@@ -46,6 +46,35 @@ class IncomingMessageExpansionTests(unittest.IsolatedAsyncioTestCase):
         incoming._mention_names.clear()
         chat.image_reference_store.clear()
 
+    async def test_account_pair_shares_group_mentions_and_quoted_identity(self):
+        from src.plugins.llm_chat.qq_addressing import select_addressing
+
+        pair = SimpleNamespace(enabled=True, primary="11", standby="22")
+        bot = SimpleNamespace(call_api=AsyncMock(return_value={"card": "小王"}))
+        with patch("src.onebot_accounts.accounts", pair):
+            for active, other in [(11, 22), (22, 11)]:
+                for mentions, expected in [([other], (True, False)), ([active, other], (True, False)),
+                                           ([other, 42], (True, True)), ([42], (False, True))]:
+                    event = make_event(Message([MessageSegment.at(uid) for uid in mentions]))
+                    event.self_id, event.to_me = active, False
+                    self.assertEqual(chat._group_message_direction(event, ""), expected)
+                    resolved = await resolve_incoming_message(bot, event)
+                    self.assertNotIn("@你", resolved.response_text)
+                    if 42 in mentions:
+                        self.assertIn("QQ:42", resolved.response_text)
+                    if other in mentions:
+                        self.assertIn(f"@你(QQ:{other})", resolved.plain_text)
+                event = make_event(Message("为什么"), reply={"message_id": 80, "sender": {"user_id": other},
+                                                           "message": "之前的回复"})
+                event.self_id, event.to_me = active, False
+                self.assertEqual(chat._group_message_direction(event, "为什么"), (True, False))
+                resolved = await resolve_incoming_message(bot, event)
+                self.assertIn("被回复者：你", resolved.compose())
+                addressing = select_addressing({"reply_to_message_id": 80, "mention_user_ids": [other]},
+                    list(chat._event_message_targets(event, "为什么")), bot_self_id=str(active), allow_reply=True)
+                self.assertEqual(addressing.reply_to, event.message_id)
+                self.assertIsNone(addressing.mention)
+
     async def test_direct_mentions_preserve_target_names_ids_and_spacing(self):
         event = make_event(Message([
             MessageSegment.at(999), MessageSegment.text("请问 "),

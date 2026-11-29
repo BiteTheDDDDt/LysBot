@@ -5,6 +5,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
+from src.onebot_accounts import group_bot_ids
+
 from nonebot import logger
 
 from .config import config
@@ -653,7 +655,9 @@ QQ表情: {'，'.join(faces or []) or '无'}
 {unsolicited_view(current_message) if proactive else current_message}
 """
     if bot_self_id:
-        prompt += f"\n你的 QQ 账号是 {bot_self_id}，以账号区分自己与其他群员或机器人。"
+        prompt += f"\n你当前发言的 QQ 账号是 {bot_self_id}。"
+        if group_id and len(ids := group_bot_ids(bot_self_id)) > 1:
+            prompt += f"群里 {'、'.join(ids)} 都是你，群友 @ 或引用其中任一号都可能是在叫你。"
     candidates = []
     if group_id and not idle:
         from .proactive import proactive_manager

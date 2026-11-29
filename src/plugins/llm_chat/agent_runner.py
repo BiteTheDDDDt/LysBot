@@ -991,7 +991,7 @@ class AgentRunner:
                     self.requested_image_from = next((
                         row.user_id for row in addressing.candidates
                         if str(row.user_id) == str(plan.get("requested_image_from"))
-                        and str(row.user_id) != addressing.bot_self_id
+                        and not addressing.is_bot_user(row.user_id)
                     ), None)
                 self.response_mode = plan["response_mode"]
                 self.should_reply = plan["should_reply"]
