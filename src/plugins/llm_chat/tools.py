@@ -1270,7 +1270,8 @@ def _group_context():
         return context
 
 
-async def get_group_facts(scope: str, user_id: str = "", describe: bool = False) -> str:
+async def get_group_facts(scope: str, user_id: str = "", describe: bool = False, *,
+                          query: str = "", role: str = "", offset: int = 0, limit: int = 15) -> str:
     """Read current QQ member facts in the real turn's group."""
     from datetime import datetime
     from .retrieval import failure
@@ -1279,27 +1280,35 @@ async def get_group_facts(scope: str, user_id: str = "", describe: bool = False)
     if not context:
         return json.dumps(failure("missing_group_context"), ensure_ascii=False)
     bot, group_id = context["bot"], context["group_id"]
-    self_id = int(bot.self_id)
-    if type(describe) is not bool or (describe and scope != "avatar"):
-        return json.dumps(failure("invalid_group_facts_query", invalid=True))
-    member_query = (
-        scope in {"member", "avatar"} and type(user_id) in (str, int) and str(user_id).isascii()
-        and str(user_id).isdecimal() and 0 < len(str(user_id)) <= 20 and int(user_id) > 0
-    )
-    if scope == "leadership" and not user_id:
-        rows = await bot.get_group_member_list(group_id=group_id, no_cache=True)
-        rows = [row for row in rows if row.get("role") in {"owner", "admin"}]
-        rows.sort(key=lambda row: row["role"] != "owner")
-    elif (scope == "bot" and not user_id) or member_query:
-        target = self_id if scope == "bot" else int(user_id)
-        row = await bot.get_group_member_info(group_id=group_id, user_id=target, no_cache=True)
-        if (str(row.get("user_id")) != str(target)
-                or str(row.get("group_id") or group_id) != str(group_id)):
-            return json.dumps(failure("member_not_verified"), ensure_ascii=False)
-        rows = [row]
-    else:
-        return json.dumps(failure("invalid_group_facts_query", invalid=True), ensure_ascii=False)
+    from .qq_group import group_details, group_notices, member_directory, member_item
 
+    self_id = int(bot.self_id)
+    if (type(describe) is not bool or (describe and scope != "avatar")
+            or not isinstance(query, str) or len(query) > 120 or role not in ("", "admin", "owner", "member")
+            or type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 30
+            or (scope != "members" and (query or role))
+            or (scope not in {"members", "notices"} and (offset or limit != 15))):
+        return json.dumps(failure("invalid_group_facts_query", invalid=True))
+    if scope in {"group", "members", "leadership", "notices"} and not user_id:
+        if scope == "group":
+            result = await group_details(bot, group_id)
+        elif scope == "notices":
+            result = await group_notices(bot, group_id, offset, limit)
+        else:
+            result = await member_directory(bot, group_id, scope, query, role, offset, limit)
+        ensure_current_session()
+        return json.dumps(result, ensure_ascii=False)
+
+    member_query = (scope in {"member", "avatar"} and type(user_id) in (str, int)
+                    and str(user_id).isascii() and str(user_id).isdecimal()
+                    and len(str(user_id)) <= 20 and int(user_id) > 0)
+    if not member_query and not (scope == "bot" and not user_id):
+        return json.dumps(failure("invalid_group_facts_query", invalid=True))
+    target = int(user_id) if member_query else self_id
+    row = await bot.get_group_member_info(group_id=group_id, user_id=target, no_cache=True)
+    if (not isinstance(row, dict) or str(row.get("user_id")) != str(target)
+            or str(row.get("group_id") or group_id) != str(group_id)):
+        return json.dumps(failure("member_not_verified"), ensure_ascii=False)
     ensure_current_session()
     if member_query and target != self_id:
         from .agent_runner import current_run
@@ -1309,16 +1318,7 @@ async def get_group_facts(scope: str, user_id: str = "", describe: bool = False)
             if addressing is not None:
                 addressing.add_verified_member(target, row.get("card") or "", row.get("nickname") or "")
     observed_at = datetime.now().isoformat(timespec="seconds")
-    items = []
-    for row in rows:
-        account = str(row["user_id"])
-        card, nickname = row.get("card") or "", row.get("nickname") or ""
-        items.append({
-            "id": f"qq:{scope}:{account}", "kind": "group_facts", "read_state": "live",
-            "user_id": account, "is_bot": account == str(self_id), "role": row.get("role"),
-            "card": card, "nickname": nickname, "display_name": card or nickname,
-            "observed_at": observed_at, "excerpt": f"{card or nickname} ({account}) · {row.get('role') or '未知身份'}",
-        })
+    items = [member_item(row, scope, self_id, observed_at)]
     if scope == "avatar":
         from .qq_avatar import fetch_qq_avatar
 
@@ -1332,7 +1332,7 @@ async def get_group_facts(scope: str, user_id: str = "", describe: bool = False)
             img_ctx["missing_reference_images"] = True
             return json.dumps(failure("qq_avatar_unavailable", retryable=True))
         encoded = base64.b64encode(avatar).decode("ascii")
-        ref = image_reference_store.remember(f"group_{group_id}", encoded, f"{card or nickname} (QQ:{target}) 的头像")
+        ref = image_reference_store.remember(f"group_{group_id}", encoded, f"{items[0]['display_name']} (QQ:{target}) 的头像")
         img_ctx["references"][ref.id] = ref
         current = img_ctx["current_reference_ids"]
         if ref.id not in current:

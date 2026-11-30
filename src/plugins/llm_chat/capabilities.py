@@ -359,10 +359,15 @@ GROUP_FACTS_TOOL = {
     "type": "function",
     "function": {
         "name": "get_group_facts",
-        "description": "从 QQ 实时读取当前群的事实。bot 返回你当前显示的群名片（可能含模型名）与 QQ 昵称；"
-        "leadership 返回群主和管理员；member 按当前群已知的 QQ 号读取该成员的群名片，并将确认的成员加入本轮可用的收话人和 @ 候选。avatar 获取一位成员的当前 QQ 头像原图，返回改图可用的 reference_image_id。群号由会话提供。",
+        "description": "读取当前群的 QQ 实时资料。group 查群名、人数和群简介等；notices 按发布时间查群公告；members 浏览或搜索成员，返回匹配总数和分页位置；"
+        "leadership 查群主与管理员；bot 查当前值班号的群名片；member 按 QQ 号确认成员、读取详细资料并加入可送达对象；"
+        "avatar 取成员头像的图片引用。将结果中的账号或图片引用传给后续操作。",
         "parameters": {"type": "object", "properties": {
-            "scope": {"type": "string", "enum": ["bot", "leadership", "member", "avatar"]},
+            "scope": {"type": "string", "enum": ["group", "members", "notices", "bot", "leadership", "member", "avatar"]},
+            "query": {"type": "string", "maxLength": 120, "description": "members：按群名片、昵称或 QQ 号匹配。"},
+            "role": {"type": "string", "enum": ["owner", "admin", "member"], "description": "members：筛选群身份。"},
+            "offset": {"type": "integer", "minimum": 0, "description": "members/notices：下一页使用 next_offset。"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 30, "description": "members/notices：每页条数，默认 15。"},
             "user_id": {"type": "string", "description": "member 或 avatar 时填写目标群成员的 QQ 号。"},
             "describe": {"type": "boolean", "description": "仅 avatar：需要看懂画面时设为 true；仅作改图参考时省略。"},
         }, "required": ["scope"], "additionalProperties": False},

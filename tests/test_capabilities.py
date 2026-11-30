@@ -89,6 +89,33 @@ class TaskOwnershipTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(task, return_exceptions=True)
             conversation.start()
 
+    async def test_group_directory_and_notices_are_scoped_and_pageable(self):
+        from src.plugins.llm_chat.model_types import current_session_id
+
+        members = [{"group_id": group, "user_id": uid, "nickname": name, "role": "member"}
+                   for group, uid, name in [(7, 21, "Alex B"), (7, 20, "Alex A"), (8, 22, "Alex C")]]
+        bot = SimpleNamespace(self_id=999, get_group_member_list=AsyncMock(return_value=members),
+                              get_group_info=AsyncMock(return_value={"group_id": 7, "group_name": "测试群", "member_count": 10}),
+                              call_api=AsyncMock(return_value=[{"notice_id": "a", "publish_time": 5,
+                                                                "message": {"text": "周六活动"}}]))
+        token = current_session_id.set("group_7")
+        self.addCleanup(current_session_id.reset, token)
+        tools.set_poke_context(7, 42, bot)
+        self.addCleanup(tools.clear_poke_context)
+        async def read(scope, **args):
+            return json.loads(await tools.execute_tool("get_group_facts", {"scope": scope, **args}))
+        group = await read("group")
+        self.assertEqual(group["items"][0]["member_count"], 10)
+        first = await read("members", query="aleX", role="member", limit=1)
+        self.assertEqual((first["total"], first["items"][0]["user_id"]), (2, "20"))
+        second = await read("members", query="alex", offset=first["next_offset"], limit=1)
+        self.assertEqual(second["items"][0]["user_id"], "21")
+        self.assertNotIn("next_offset", second)
+        self.assertEqual((await read("members", query="missing"))["total"], 0)
+        self.assertEqual((await read("notices"))["items"][0]["excerpt"], "周六活动")
+        bot.call_api.assert_awaited_once_with("_get_group_notice", group_id=7)
+        self.assertEqual((await read("group", group_id=8))["status"], "invalid_arguments")
+
     async def test_group_facts_use_actual_group_and_preserve_displayed_model_suffix(self):
         from src.plugins.llm_chat.model_types import current_session_id
 
