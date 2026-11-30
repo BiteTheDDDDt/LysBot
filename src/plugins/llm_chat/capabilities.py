@@ -369,7 +369,8 @@ GROUP_FACTS_TOOL = {
             "offset": {"type": "integer", "minimum": 0, "description": "members/notices：下一页使用 next_offset。"},
             "limit": {"type": "integer", "minimum": 1, "maximum": 30, "description": "members/notices：每页条数，默认 15。"},
             "user_id": {"type": "string", "description": "member 或 avatar 时填写目标群成员的 QQ 号。"},
-            "describe": {"type": "boolean", "description": "仅 avatar：需要看懂画面时设为 true；仅作改图参考时省略。"},
+            "include_avatar": {"type": "boolean", "description": "取头像原图引用。group 为本群群头像，member 或 bot 为个人头像。"},
+            "describe": {"type": "boolean", "description": "需要识别头像画面时设为 true，自动取图。"},
         }, "required": ["scope"], "additionalProperties": False},
     },
 }

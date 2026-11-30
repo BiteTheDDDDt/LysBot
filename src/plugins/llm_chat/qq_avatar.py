@@ -1,4 +1,4 @@
-"""Retrieve a QQ profile picture for a verified account."""
+"""Retrieve a QQ profile picture for a verified account or the current group."""
 import asyncio
 from io import BytesIO
 
@@ -6,11 +6,13 @@ import httpx
 from PIL import Image
 
 
-async def fetch_qq_avatar(client: httpx.AsyncClient, user_id: int, *, size: int) -> bytes | None:
+async def fetch_qq_avatar(client: httpx.AsyncClient, qq_id: int, *, size: int, group: bool = False) -> bytes | None:
     limit = 256 * 1024 if size == 100 else 2 * 1024 * 1024
+    url = f"https://p.qlogo.cn/gh/{qq_id}/{qq_id}/{size}" if group else "https://q1.qlogo.cn/g"
+    params = None if group else {"b": "qq", "nk": qq_id, "s": size}
     try:
         async with asyncio.timeout(6), client.stream(
-            "GET", "https://q1.qlogo.cn/g", params={"b": "qq", "nk": user_id, "s": size}
+            "GET", url, params=params
         ) as response:
             response.raise_for_status()
             if not response.headers.get("content-type", "").lower().startswith("image/"):

@@ -109,6 +109,27 @@ class ImageReferenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(PNG,request.content)
             self.assertIn(b'name="image[]"',request.content)
 
+    async def test_group_avatar_uses_event_group_and_supplies_edit_reference(self):
+        from src.plugins.llm_chat.model_types import current_session_id
+        from src.plugins.llm_chat import qq_avatar
+        self.bot.self_id = "999"
+        self.bot.get_group_info = AsyncMock(return_value={"group_id": 7, "group_name": "测试群"})
+        tools.set_poke_context(7, 42, self.bot)
+        self.addCleanup(tools.clear_poke_context)
+        tools.set_image_context(7, 42, self.bot)
+        token = current_session_id.set("group_7")
+        self.addCleanup(current_session_id.reset, token)
+        with patch.object(qq_avatar, "fetch_qq_avatar", AsyncMock(return_value=PNG)) as fetch:
+            plain = json.loads(await tools.get_group_facts("group"))
+            self.assertNotIn("reference_image_id", plain["items"][0])
+            fetch.assert_not_called()
+            got = json.loads(await tools.get_group_facts("group", include_avatar=True))
+            fetch.assert_awaited_once()
+            self.assertEqual(fetch.await_args.args[1], 7)
+            self.assertTrue(fetch.await_args.kwargs["group"])
+            ref = got["items"][0]["reference_image_id"]
+            self.assertEqual(tools._image_context.get()["references"][ref].base64, ENCODED)
+
     async def test_group_owner_avatar_flows_into_image_edit(self):
         from src.plugins.llm_chat.model_types import current_session_id
         from src.plugins.llm_chat import qq_avatar
