@@ -1270,7 +1270,7 @@ def _group_context():
         return context
 
 
-async def get_group_facts(scope: str, user_id: str = "") -> str:
+async def get_group_facts(scope: str, user_id: str = "", describe: bool = False) -> str:
     """Read current QQ member facts in the real turn's group."""
     from datetime import datetime
     from .retrieval import failure
@@ -1280,8 +1280,10 @@ async def get_group_facts(scope: str, user_id: str = "") -> str:
         return json.dumps(failure("missing_group_context"), ensure_ascii=False)
     bot, group_id = context["bot"], context["group_id"]
     self_id = int(bot.self_id)
+    if type(describe) is not bool or (describe and scope != "avatar"):
+        return json.dumps(failure("invalid_group_facts_query", invalid=True))
     member_query = (
-        scope == "member" and type(user_id) in (str, int) and str(user_id).isascii()
+        scope in {"member", "avatar"} and type(user_id) in (str, int) and str(user_id).isascii()
         and str(user_id).isdecimal() and 0 < len(str(user_id)) <= 20 and int(user_id) > 0
     )
     if scope == "leadership" and not user_id:
@@ -1317,6 +1319,30 @@ async def get_group_facts(scope: str, user_id: str = "") -> str:
             "card": card, "nickname": nickname, "display_name": card or nickname,
             "observed_at": observed_at, "excerpt": f"{card or nickname} ({account}) · {row.get('role') or '未知身份'}",
         })
+    if scope == "avatar":
+        from .qq_avatar import fetch_qq_avatar
+
+        img_ctx = _image_context.get()
+        if not img_ctx or img_ctx["group_id"] != group_id:
+            return json.dumps(failure("missing_group_image_context"))
+        async with httpx.AsyncClient(timeout=5) as client:
+            avatar = await fetch_qq_avatar(client, target, size=640)
+        ensure_current_session()
+        if not avatar:
+            img_ctx["missing_reference_images"] = True
+            return json.dumps(failure("qq_avatar_unavailable", retryable=True))
+        encoded = base64.b64encode(avatar).decode("ascii")
+        ref = image_reference_store.remember(f"group_{group_id}", encoded, f"{card or nickname} (QQ:{target}) 的头像")
+        img_ctx["references"][ref.id] = ref
+        current = img_ctx["current_reference_ids"]
+        if ref.id not in current:
+            current.append(ref.id)
+        if len(current) > 1:
+            img_ctx["allow_auto_reference"] = False
+        items[0]["reference_image_id"] = ref.id
+        if describe:
+            from .models import model_manager
+            items[0]["description"] = await model_manager.describe_image(encoded, session_id=f"group_{group_id}")
     return json.dumps({"status": "ok", "items": items, "observed_at": observed_at}, ensure_ascii=False)
 
 

@@ -8,8 +8,9 @@ from PIL import Image, ImageDraw, ImageOps
 
 from .card_renderer import ACCENT_CYAN, ACCENT_VIOLET, TEXT_MUTED, TEXT_PRIMARY, _get_font
 
+from .qq_avatar import fetch_qq_avatar
+
 AVATAR_SIZE = 62
-AVATAR_MAX_BYTES = 256 * 1024
 
 
 async def fetch_leader_avatars(days, cache):
@@ -19,23 +20,7 @@ async def fetch_leader_avatars(days, cache):
     if missing:
         async with httpx.AsyncClient(timeout=3) as client:
             async def fetch(user_id):
-                avatar = None
-                try:
-                    async with asyncio.timeout(4), client.stream(
-                        "GET", "https://q1.qlogo.cn/g", params={"b": "qq", "nk": user_id, "s": 100},
-                    ) as response:
-                        response.raise_for_status()
-                        if response.headers.get("content-type", "").lower().startswith("image/"):
-                            data = bytearray()
-                            async for chunk in response.aiter_bytes():
-                                data.extend(chunk)
-                                if len(data) > AVATAR_MAX_BYTES:
-                                    break
-                            else:
-                                avatar = bytes(data)
-                except (TimeoutError, httpx.HTTPError):
-                    pass
-                cache[user_id] = avatar
+                cache[user_id] = await fetch_qq_avatar(client, user_id, size=100)
 
             await asyncio.gather(*(fetch(user_id) for user_id in missing))
     return {user_id: cache[user_id] for user_id in leaders if cache.get(user_id)}

@@ -606,7 +606,7 @@ wait 用于对方明显还没说完，系统会重新读取最近对话。close 
 poke 是独立动作。结合语境选目标，主动模式只用 sender；被戳也可以接话、发表情或沉默。
 reason 记录哪句原话或互动让这个动作合适。收到语气反馈时先理解对方想怎样聊；有具体误解、冒犯或失误时才需要回应那件事。
 parts 是暂定的可见输出，最多两项。需要回答问题或补充具体信息时用 text。{reaction_policy}
-找已有照片、作品图片或实物图用 web_image；创作或改图用 image，发语音用 voice。媒体放第一项，之后可暂定一条文字；能力询问、引用中的请求或讨论既有媒体仍用 text。
+群成员的当前 QQ 头像可以按人从 QQ 读取，改头像可直接规划 image。找公开网站上的已有照片、作品图片或实物图用 web_image；创作或改图用 image，发语音用 voice。媒体放第一项，之后可暂定一条文字；能力询问、引用中的请求或讨论既有媒体仍用 text。
 语音意图：{VOICE_INTENT_POLICY}
 {REPLY_MODE_GUIDANCE}
 {UNSOLICITED_IMAGE_POLICY if proactive or not is_direct else ""}

@@ -109,6 +109,42 @@ class ImageReferenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(PNG,request.content)
             self.assertIn(b'name="image[]"',request.content)
 
+    async def test_group_owner_avatar_flows_into_image_edit(self):
+        from src.plugins.llm_chat.model_types import current_session_id
+        from src.plugins.llm_chat import qq_avatar
+        owner = {"group_id": 7, "user_id": 73, "role": "owner", "card": "群主"}
+        self.bot.self_id = "999"
+        self.bot.get_group_member_list = AsyncMock(return_value=[owner])
+        self.bot.get_group_member_info = AsyncMock(return_value=owner)
+        tools.set_poke_context(7, 42, self.bot)
+        self.addCleanup(tools.clear_poke_context)
+        tools.set_image_context(7, 42, self.bot)
+        token = current_session_id.set("group_7")
+        try:
+            leader = json.loads(await tools.get_group_facts("leadership"))["items"][0]
+            with patch.object(qq_avatar, "fetch_qq_avatar", AsyncMock(return_value=PNG)) as fetch:
+                data = json.loads(await tools.get_group_facts("avatar", leader["user_id"]))
+                ref = data["items"][0]["reference_image_id"]
+                self.assertEqual(image_reference_store.snapshot("group_7")[ref].base64, ENCODED)
+                self.assertNotIn(ref, image_reference_store.snapshot("group_8"))
+                self.bot.get_group_member_info.assert_awaited_once_with(group_id=7, user_id=73, no_cache=True)
+                self.assertEqual(fetch.await_args.args[1], 73)
+                with patch.object(image_generation, "generate_image", side_effect=image_generation.ImageGenerationError("stop")) as edit:
+                    await tools.generate_image("改背景", image_subject="other", reference_image_ids=[ref])
+                    self.assertEqual(edit.await_args.kwargs["reference_images"], [ENCODED])
+                self.bot.get_group_member_info.return_value = {**owner, "group_id": 8}
+                self.assertNotEqual(json.loads(await tools.get_group_facts("avatar", "73"))["status"], "ok")
+                self.assertEqual(fetch.await_count, 1)
+            self.bot.get_group_member_info.return_value = owner
+            with patch.object(qq_avatar, "fetch_qq_avatar", AsyncMock(return_value=None)), patch.object(
+                image_generation, "generate_image", AsyncMock()
+            ) as edit:
+                self.assertNotEqual(json.loads(await tools.get_group_facts("avatar", "73"))["status"], "ok")
+                await tools.generate_image("改背景", image_subject="other")
+                edit.assert_not_awaited()
+        finally:
+            current_session_id.reset(token)
+
     async def test_knowledge_attachment_flows_through_image_edit_request(self):
         requests = []
 

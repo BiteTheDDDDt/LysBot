@@ -360,10 +360,11 @@ GROUP_FACTS_TOOL = {
     "function": {
         "name": "get_group_facts",
         "description": "从 QQ 实时读取当前群的事实。bot 返回你当前显示的群名片（可能含模型名）与 QQ 昵称；"
-        "leadership 返回群主和管理员；member 按当前群已知的 QQ 号读取该成员的群名片，并将确认的成员加入本轮可用的收话人和 @ 候选。群号由会话提供。",
+        "leadership 返回群主和管理员；member 按当前群已知的 QQ 号读取该成员的群名片，并将确认的成员加入本轮可用的收话人和 @ 候选。avatar 获取一位成员的当前 QQ 头像原图，返回改图可用的 reference_image_id。群号由会话提供。",
         "parameters": {"type": "object", "properties": {
-            "scope": {"type": "string", "enum": ["bot", "leadership", "member"]},
-            "user_id": {"type": "string", "description": "仅 member 时填写当前群成员的 QQ 号。"},
+            "scope": {"type": "string", "enum": ["bot", "leadership", "member", "avatar"]},
+            "user_id": {"type": "string", "description": "member 或 avatar 时填写目标群成员的 QQ 号。"},
+            "describe": {"type": "boolean", "description": "仅 avatar：需要看懂画面时设为 true；仅作改图参考时省略。"},
         }, "required": ["scope"], "additionalProperties": False},
     },
 }
