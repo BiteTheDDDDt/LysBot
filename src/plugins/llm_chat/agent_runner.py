@@ -1002,9 +1002,9 @@ class AgentRunner:
                 self.identity_question = plan["verify_group_identity"] and self.response_mode != "social"
                 content = plan["content"]
         if is_tool_call_text(content):
-            log.warning(f"[adapter] 拦截正文中的工具调用 JSON spec={backend.model_name}")
+            log.warning(f"[adapter] 拦截正文中的工具调用格式 spec={backend.model_name}")
             return ChatResponse(
-                "" if media_sent_during_call else INVALID_REPLY,
+                "" if self.media_delivered else INVALID_REPLY,
                 usage=accumulated_usage,
             )
         cleaned = _strip_fake_tool_calls(content or "")

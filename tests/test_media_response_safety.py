@@ -75,6 +75,16 @@ class ToolTextGuardTests(unittest.TestCase):
     def test_incomplete_tool_json_is_also_blocked(self):
         self.assertTrue(is_tool_call_text('```json\n{"name":"generate_image","parameters":{"prompt":"unfinished'))
 
+    def test_tool_name_tags_with_json_arguments_are_blocked(self):
+        leaked = '<send_voice>{"text": "Saro，重音我放在第一个音节上。"}</send_voice>'
+        for text in (leaked, f"```\n{leaked}\n```", '<get_group_facts>{"scope":"group"}</get_group_facts>'):
+            with self.subTest(text=text):
+                self.assertTrue(is_tool_call_text(text))
+                self.assertEqual(clean_response(text), INVALID_REPLY)
+        for text in (f"调用格式是 {leaked}", "这次用的是 send_voice", '<example>{"text":"你好"}</example>', '<send_voice>语音工具</send_voice>'):
+            with self.subTest(text=text):
+                self.assertFalse(is_tool_call_text(text))
+
     def test_ordinary_json_and_explained_examples_are_not_tool_leaks(self):
         for text in ('{"name":"Alice","age":3}', '{"name":"generate_image","description":"工具名称"}', '```json\n{"result":"ok"}\n```', '下面是调用格式示例：\n```json\n{"name":"generate_image","parameters":{}}\n```', '画面是四格群聊漫画。'):
             with self.subTest(text=text):

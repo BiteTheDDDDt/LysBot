@@ -3,12 +3,15 @@
 import json
 import re
 
+from .capabilities import CAPABILITIES
+
 
 INVALID_REPLY = "这次回复异常，请稍后再试。"
 _TOOL_NAMES = frozenset({
     "search_web_images", "send_web_image", "generate_image", "send_voice", "search_web", "recall_history", "send_poke", "send_meme", "start_fact_check", "get_daily_luck",
 })
 _LEADING_FENCE = re.compile(r"^```(?:json)?\s*", re.IGNORECASE)
+_TAGGED_CALL = re.compile(r"^<(?P<name>[a-z_]+)>\s*(?P<arguments>\{.*\})\s*</(?P=name)>\s*(?:```\s*)?$", re.DOTALL)
 _PARTIAL_CALL = re.compile(
     r'^\{\s*"name"\s*:\s*"(?:functions\.)?('
     + "|".join(sorted(_TOOL_NAMES))
@@ -35,6 +38,14 @@ def is_tool_call_text(text: str) -> bool:
     Never turn this text into an executable tool call.
     """
     candidate = _LEADING_FENCE.sub("", (text or "").lstrip(), count=1).lstrip()
+    if candidate.startswith("<"):
+        tagged_call = _TAGGED_CALL.fullmatch(candidate)
+        if not tagged_call or tagged_call["name"] not in CAPABILITIES:
+            return False
+        try:
+            return isinstance(json.loads(tagged_call["arguments"]), dict)
+        except ValueError:
+            return False
     if not candidate.startswith(("{", "[")):
         return False
     try:

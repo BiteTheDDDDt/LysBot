@@ -12,6 +12,35 @@ from test_tool_rounds import FakeToolMessage, make_response
 
 
 class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rendered_tool_tag_is_suppressed_after_voice_delivery(self):
+        from src.plugins.llm_chat.agent_runner import current_run
+
+        manager = models.ModelManager()
+        adapter = models.OpenAICompatibleAdapter("openai:test", "dummy", "https://example.test/v1", "test")
+        leaked = '<send_voice>{"text": "Saro，重音我放在第一个音节上。"}</send_voice>'
+        original_call = manager._chat_impl
+
+        async def call(messages, **kwargs):
+            if kwargs["role"] == "planner":
+                current_run.get().media_delivered = True
+                return models.ChatResponse("语音已按首音节重读示范")
+            return await original_call(messages, **kwargs)
+
+        try:
+            with (
+                patch.object(manager, "_chat_impl", side_effect=call),
+                patch.object(manager, "_resolve_candidates", return_value=("openai:test", ["openai:test"])),
+                patch.object(manager, "get_or_build_adapter", return_value=adapter),
+                patch.object(adapter, "_create_completion", AsyncMock(return_value=make_response(
+                    FakeToolMessage([], content=leaked)))) as completion,
+            ):
+                result = await manager.run_turn([models.Message("user", "确认一下轻重音再念一遍")],
+                                                required_tool="send_voice", media_followup=True)
+            self.assertEqual(str(result), "")
+            completion.assert_awaited_once()
+        finally:
+            await adapter.client.close()
+
     async def test_social_handoff_treats_boundary_notes_as_internal_not_spoken_lines(self):
         # Reproduce both structured plans and the plain-text plan from the
         # 2026-10-21 banter case. The latter must not bypass delivery guidance.
