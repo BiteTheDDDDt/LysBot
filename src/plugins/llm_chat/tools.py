@@ -578,8 +578,9 @@ async def send_voice(text: str, emotion: str = "neutral") -> str:
             "voice": config.google_tts_voice,
             "model": speech.model_spec,
             "instruction": (
-                "语音发送已尝试，delivery_status=unconfirmed 时回执不确定，不可声称对方已收到。不要重复朗读 transcript，也不要再次调用媒体工具；"
-                "是否补充文字由本轮回复规划决定。"
+                "语音已发送。按本轮规划补充一句有用的信息即可。"
+                if delivery_status == "sent"
+                else "语音已提交，QQ 未确认送达。需要反馈时如实说明。"
             ),
         },
         ensure_ascii=False,

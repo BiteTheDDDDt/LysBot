@@ -257,6 +257,12 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         await runner.validate_scope()
         general_logger.warning(f"[render_fallback] session={session_id} caller={caller} rendering failed; deliver prepared answer")
         return runner.render_fallback
+    render_usage = getattr(result, "usage", None)
+    # A tool envelope can leave the renderer without usable text. The planner
+    # already chose a supplement after seeing the receipt and its text passed validation.
+    if runner.media_delivered and not str(result).strip():
+        plan.usage = _add_usage(getattr(plan, "usage", None) or {}, render_usage or {})
+        return plan
     # Identity is a verified account mapping, not an invitation to reinterpret it.
     if runner.identity_verdict and str(result) != str(plan):
         result = _attach_response_context(
@@ -264,5 +270,5 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
             primary_spec=result.primary_spec, fallback_attempt=result.fallback_attempt,
             role="chat", caller=caller + ":render", session_id=session_id,
         )
-    result.usage = _add_usage(getattr(plan, "usage", None) or {}, getattr(result, "usage", None) or {})
+    result.usage = _add_usage(getattr(plan, "usage", None) or {}, render_usage or {})
     return result

@@ -12,18 +12,19 @@ from test_tool_rounds import FakeToolMessage, make_response
 
 
 class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
-    async def test_rendered_tool_tag_is_suppressed_after_voice_delivery(self):
+    async def test_rendered_tool_tag_uses_planned_supplement_after_voice_delivery(self):
         from src.plugins.llm_chat.agent_runner import current_run
 
         manager = models.ModelManager()
         adapter = models.OpenAICompatibleAdapter("openai:test", "dummy", "https://example.test/v1", "test")
         leaked = '<send_voice>{"text": "Saro，重音我放在第一个音节上。"}</send_voice>'
+        supplement = "我这遍重读第一个音节"
         original_call = manager._chat_impl
 
         async def call(messages, **kwargs):
             if kwargs["role"] == "planner":
                 current_run.get().media_delivered = True
-                return models.ChatResponse("语音已按首音节重读示范")
+                return models.ChatResponse(supplement)
             return await original_call(messages, **kwargs)
 
         try:
@@ -36,7 +37,7 @@ class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
             ):
                 result = await manager.run_turn([models.Message("user", "确认一下轻重音再念一遍")],
                                                 required_tool="send_voice", media_followup=True)
-            self.assertEqual(str(result), "")
+            self.assertEqual(str(result), supplement)
             completion.assert_awaited_once()
         finally:
             await adapter.client.close()
