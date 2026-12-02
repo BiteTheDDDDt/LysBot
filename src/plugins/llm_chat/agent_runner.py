@@ -1003,8 +1003,10 @@ class AgentRunner:
                 content = plan["content"]
         if is_tool_call_text(content):
             log.warning(f"[adapter] 拦截正文中的工具调用格式 spec={backend.model_name}")
+            turn = current_run.get()
+            media_delivered = self.media_delivered or (turn is not None and turn.media_delivered)
             return ChatResponse(
-                "" if self.media_delivered else INVALID_REPLY,
+                "" if media_delivered else INVALID_REPLY,
                 usage=accumulated_usage,
             )
         cleaned = _strip_fake_tool_calls(content or "")
