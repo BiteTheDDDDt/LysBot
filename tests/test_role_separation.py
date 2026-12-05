@@ -53,19 +53,33 @@ class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await adapter.client.close()
 
-    async def test_rendered_tool_tag_uses_planned_supplement_after_voice_delivery(self):
+    async def test_media_followup_uses_chat_text_and_discards_tool_markup(self):
         from src.plugins.llm_chat.agent_runner import current_run
+        from src.plugins.llm_chat.context_builder import build_context_messages
+        from src.plugins.llm_chat.planner import PlannerDecision, ReplyPart
+        from src.plugins.llm_chat.reply_policy import MEDIA_REPLY
 
         manager = models.ModelManager()
         adapter = models.OpenAICompatibleAdapter("openai:test", "dummy", "https://example.test/v1", "test")
-        leaked = '<send_voice>{"text": "Saro，重音我放在第一个音节上。"}</send_voice>'
-        supplement = "我这遍重读第一个音节"
+        leaked = '<invoke name="generate_image"><parameter name="prompt">一张工单</parameter></invoke>'
+        supplement = "抬头打歪了，这张是「导导工单」。"
+        reply = "单子出来了，标题有点歪"
         original_call = manager._chat_impl
+        decision = PlannerDecision(parts=[ReplyPart("image"), ReplyPart("text")])
+        messages = await build_context_messages(
+            history=[], session_id="group_7", query="生成一个单子", user_id=101, group_id=7,
+            user_content="生成一个单子", planner_decision=decision, reply_policy=MEDIA_REPLY,
+        )
 
         async def call(messages, **kwargs):
             if kwargs["role"] == "planner":
                 current_run.get().media_delivered = True
                 return models.ChatResponse(supplement)
+            self.assertEqual(kwargs["role"], "chat")
+            self.assertIsNone(kwargs["required_tool"])
+            prompt = "\n".join(message.content for message in messages)
+            self.assertIn("已执行媒体操作", prompt)
+            self.assertNotIn("本轮必须通过标准 tool_calls", prompt)
             return await original_call(messages, **kwargs)
 
         try:
@@ -73,13 +87,16 @@ class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(manager, "_chat_impl", side_effect=call),
                 patch.object(manager, "_resolve_candidates", return_value=("openai:test", ["openai:test"])),
                 patch.object(manager, "get_or_build_adapter", return_value=adapter),
-                patch.object(adapter, "_create_completion", AsyncMock(return_value=make_response(
-                    FakeToolMessage([], content=leaked)))) as completion,
+                patch.object(adapter, "_create_completion", AsyncMock(side_effect=[
+                    make_response(FakeToolMessage([], content=text)) for text in (leaked, reply)
+                ])) as completion,
             ):
-                result = await manager.run_turn([models.Message("user", "确认一下轻重音再念一遍")],
-                                                required_tool="send_voice", media_followup=True)
-            self.assertEqual(str(result), supplement)
-            completion.assert_awaited_once()
+                for expected in ("", reply):
+                    result = await manager.run_turn(messages, required_tool=decision.required_tool,
+                                                    media_followup=True, reply_policy=MEDIA_REPLY)
+                    self.assertEqual(str(result), expected)
+                    self.assertEqual(result.model_spec, "openai:test")
+            self.assertEqual(completion.await_count, 2)
         finally:
             await adapter.client.close()
 

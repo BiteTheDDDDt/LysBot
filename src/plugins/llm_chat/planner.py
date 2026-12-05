@@ -143,15 +143,7 @@ class PlannerDecision:
                 "本轮是话题收束：只说一句自然、简短的结束语，不提出新问题，"
                 "说完即可结束这轮。"
             )
-        if self.required_tool:
-            hints.append(
-                f"本轮必须通过标准 tool_calls 协议调用 {self.required_tool}；"
-                "不要只用文字承诺稍后执行。"
-            )
-            hints.append(
-                "根据实际回执判断媒体是否已完整回应，再决定要不要补一句。"
-            )
-        elif self.meme_part:
+        if self.meme_part and not self.required_tool:
             hints.append(
                 f"系统会按上述顺序发送 {self.meme_topic} 表情包；"
                 "你只负责其中的 text 部分，不要输出 JSON，也不要解释表情包机制。"

@@ -82,12 +82,15 @@ async def execute_model_call(
         except asyncio.TimeoutError as error:
             if not turn_timeout.expired():
                 raise  # Preserve a nested timeout; it did not exhaust this turn.
-            if runner and runner.render_fallback is not None:
+            if runner and (runner.render_fallback is not None or runner.media_delivered):
                 await runner.validate_scope()
                 response = runner.render_fallback
+                if response is None:
+                    response = ChatResponse("")
+                else:
+                    general_logger.warning(f"[render_fallback] session={sid} caller={caller} turn deadline; deliver prepared answer")
                 response.agent_run = runner
                 response.reply_policy = runner.reply_policy
-                general_logger.warning(f"[render_fallback] session={sid} caller={caller} turn deadline; deliver prepared answer")
                 await runner.finish("complete", response)
                 return response
             timeout_error = ModelTurnTimeout(
@@ -215,7 +218,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     draft = str(plan) if runner.identity_verdict else runner.answer_draft
     if media_failure:
         runner.render_fallback = plan
-    elif runner.response_mode == "factual" and draft and not is_tool_call_text(draft):
+    elif not runner.media_delivered and runner.response_mode == "factual" and draft and not is_tool_call_text(draft):
         runner.render_fallback = _attach_response_context(
             ChatResponse(draft, usage=getattr(plan, "usage", None)),
             model_spec=getattr(plan, "model_spec", None), primary_spec=getattr(plan, "primary_spec", None),
@@ -245,7 +248,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
             str(plan), response_mode=runner.response_mode,
             requirements=runner.reply_requirements, answer_draft=draft,
             identity=bool(runner.identity_verdict),
-        )),
+        ) + ("\n本轮已执行媒体操作。" if runner.media_delivered else "")),
     ])
     if media_failure:
         rendering_messages.append(Message(role="system", content=(
@@ -261,6 +264,9 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
             required_tool=None, media_followup=False,
         )
     except Exception:
+        if runner.media_delivered:
+            await runner.validate_scope()
+            return ChatResponse("", usage=getattr(plan, "usage", None))
         if runner.render_fallback is None:
             raise
         await runner.validate_scope()
@@ -270,7 +276,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     rendered = str(result).strip()
     invalid_explanation = media_failure and (not rendered or rendered == INVALID_REPLY
                                              or rendered.startswith(("{", "[", "```")))
-    if invalid_explanation or (runner.media_delivered and not rendered):
+    if invalid_explanation:
         plan.usage = _add_usage(getattr(plan, "usage", None) or {}, render_usage or {})
         return plan
     # Identity is a verified account mapping, not an invitation to reinterpret it.
