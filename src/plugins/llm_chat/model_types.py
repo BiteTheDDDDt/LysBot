@@ -99,6 +99,10 @@ class ChatResponse(str):
         return obj
 
 
+class MediaFailureResponse(ChatResponse):
+    """A final failure message prepared by the media executor for delivery."""
+
+
 def _attach_response_context(
     resp: str,
     *,

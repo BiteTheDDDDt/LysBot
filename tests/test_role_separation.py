@@ -8,10 +8,33 @@ import nonebot
 nonebot.init()
 
 from src.plugins.llm_chat import models
-from test_tool_rounds import FakeToolMessage, make_response
+from test_tool_rounds import FakeToolMessage, make_response, make_tool_call
 
 
 class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_voice_api_failure_is_delivered_without_chat_rendering(self):
+        from src.plugins.llm_chat import tools
+
+        manager = models.ModelManager()
+        adapter = models.OpenAICompatibleAdapter("openai:test", "dummy", "https://example.test/v1", "test")
+        chat = AsyncMock()
+        voice_call = make_tool_call("voice", "send_voice", {"text": "老吴？"})
+        try:
+            with (
+                patch.object(manager, "_resolve_candidates", side_effect=lambda **kw: (
+                    "openai:" + kw["role"], ["openai:" + kw["role"]])),
+                patch.object(manager, "get_or_build_adapter", side_effect=[adapter, chat]),
+                patch.object(adapter, "_create_completion", AsyncMock(return_value=make_response(
+                    FakeToolMessage([voice_call])))),
+                patch.object(tools, "execute_tool", AsyncMock(return_value="send_voice 生成失败：Gemini 没有返回音频")) as execute,
+            ):
+                result = await manager.run_turn([models.Message("user", "发个语音")], required_tool="send_voice")
+            self.assertEqual(str(result), "语音生成或发送失败，请稍后再试。")
+            execute.assert_awaited_once()
+            chat.chat.assert_not_awaited()
+        finally:
+            await adapter.client.close()
+
     async def test_rendered_tool_tag_uses_planned_supplement_after_voice_delivery(self):
         from src.plugins.llm_chat.agent_runner import current_run
 

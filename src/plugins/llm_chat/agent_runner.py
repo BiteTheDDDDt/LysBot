@@ -662,7 +662,7 @@ class AgentRunner:
     async def _run(
         self, backend, messages, extra_body=None, tools_enabled=False, required_tool=None, media_followup=True
     ):
-        from .model_types import ChatResponse, _add_usage, _extract_openai_usage
+        from .model_types import ChatResponse, MediaFailureResponse, _add_usage, _extract_openai_usage
         from .model_adapters import _strip_fake_tool_calls
         from .tools import MediaValidationFailure, MediaInputUnavailable, execute_tool, image_was_sent_this_round, voice_was_sent_this_round
 
@@ -720,7 +720,7 @@ class AgentRunner:
                     if media_retry_pending:
                         # A textual imitation is not a corrected function call.
                         log.warning("[adapter] 参数修正轮未返回真实工具调用，结束媒体请求")
-                        return ChatResponse(media_failure_reply, usage=accumulated_usage)
+                        return MediaFailureResponse(media_failure_reply, usage=accumulated_usage)
                     if required_tool and not required_tool_attempted:
                         if required_tool_forced or tool_round >= max_tool_rounds:
                             raise RuntimeError(f"模型未按要求调用 required_tool={required_tool}")
@@ -890,7 +890,7 @@ class AgentRunner:
                     if not media_sent_during_call:
                         # Do not ask the model to invent a failure explanation,
                         # or fall back and risk a second billable generation.
-                        return ChatResponse(media_failure_reply, usage=accumulated_usage)
+                        return MediaFailureResponse(media_failure_reply, usage=accumulated_usage)
                     if media_sent_this_round and not (self.revise_output or media_followup):
                         # No text part follows the media: the side effect itself
                         # completes the reply. Avoid another model request.
@@ -937,7 +937,7 @@ class AgentRunner:
                 return ChatResponse("", usage=accumulated_usage)
             if media_attempted_during_call:
                 log.warning(f"[adapter] 媒体尝试后请求失败，禁止整条模型链重试: {e}")
-                return ChatResponse(media_failure_reply, usage=accumulated_usage)
+                return MediaFailureResponse(media_failure_reply, usage=accumulated_usage)
             # 降为 warning：fallback 链会接管，最终全部失败时由 ModelManager 打 error
             from .diagnostics import error_summary
             log.warning(f"[adapter] {backend.model_name} API 调用异常: {error_summary(e)}")
@@ -965,7 +965,7 @@ class AgentRunner:
             log.warning(f"[adapter] {backend.model_name} 所有内容字段都为空")
             if not media_sent_during_call:
                 if media_attempted_during_call:
-                    return ChatResponse(media_failure_reply, usage=accumulated_usage)
+                    return MediaFailureResponse(media_failure_reply, usage=accumulated_usage)
                 error = RuntimeError("模型没有返回最终答复，不能使用推理字段替代")
                 error.usage = accumulated_usage
                 raise error

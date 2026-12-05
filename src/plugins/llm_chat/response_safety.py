@@ -11,6 +11,7 @@ _TOOL_NAMES = frozenset({
     "search_web_images", "send_web_image", "generate_image", "send_voice", "search_web", "recall_history", "send_poke", "send_meme", "start_fact_check", "get_daily_luck",
 })
 _LEADING_FENCE = re.compile(r"^```(?:json)?\s*", re.IGNORECASE)
+_INVOKE_CALL = re.compile(r"""^<invoke\s+name=["']([a-z_]+)["']\s*>\s*(?:<parameter\b|</invoke>)""")
 _TAGGED_CALL = re.compile(r"^<(?P<name>[a-z_]+)>\s*(?P<arguments>\{.*\})\s*</(?P=name)>\s*(?:```\s*)?$", re.DOTALL)
 _PARTIAL_CALL = re.compile(
     r'^\{\s*"name"\s*:\s*"(?:functions\.)?('
@@ -39,6 +40,9 @@ def is_tool_call_text(text: str) -> bool:
     """
     candidate = _LEADING_FENCE.sub("", (text or "").lstrip(), count=1).lstrip()
     if candidate.startswith("<"):
+        invoke_call = _INVOKE_CALL.match(candidate)
+        if invoke_call and invoke_call[1] in CAPABILITIES:
+            return True
         tagged_call = _TAGGED_CALL.fullmatch(candidate)
         if not tagged_call or tagged_call["name"] not in CAPABILITIES:
             return False

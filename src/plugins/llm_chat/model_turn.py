@@ -12,7 +12,7 @@ from .config import config
 from .logging_setup import general_logger
 from .response_safety import is_tool_call_text
 from .model_types import (
-    Message, ChatResponse, ModelTurnTimeout, current_session_id, current_user_message,
+    Message, ChatResponse, MediaFailureResponse, ModelTurnTimeout, current_session_id, current_user_message,
     _attach_response_context, _add_usage,
 )
 
@@ -186,6 +186,8 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         session_id=session_id, allow_fallback=allow_fallback,
         required_tool=required_tool, media_followup=media_followup, tools_enabled=True,
     )
+    if isinstance(plan, MediaFailureResponse):
+        return plan
     if runner.media_delivered:
         followup = media_followup if runner.text_parts is None else runner.text_parts > 0
         if not followup:

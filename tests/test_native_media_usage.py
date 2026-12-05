@@ -98,6 +98,26 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                     raise asyncio.CancelledError
         self.assertIsInstance(finish.call_args.kwargs["error"], asyncio.CancelledError)
 
+    async def test_tts_empty_audio_retries_but_explicit_block_does_not(self):
+        audio = {"candidates": [{"content": {"parts": [{"inlineData": {
+            "data": base64.b64encode(b"\0\0" * 20).decode(), "mimeType": "audio/L16",
+        }}]}}]}
+        for blocked in (False, True):
+            payload = {"promptFeedback": {"blockReason": "SAFETY"}} if blocked else {
+                "candidates": [{"finishReason": "STOP"}],
+            }
+            respond = AsyncMock(side_effect=[httpx.Response(200, json=payload), httpx.Response(200, json=audio)])
+            with self.subTest(blocked=blocked), patch.object(config, "google_api_key", "test"), \
+                 patch.object(config, "network_max_retries", 1), patch.object(config, "network_retry_delay", 0):
+                async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                    if blocked:
+                        with self.assertRaisesRegex(tts.TTSGenerationError, "SAFETY"):
+                            await tts._generate_google_speech("你好", "neutral", "test-tts", client=client)
+                    else:
+                        result = await tts._generate_google_speech("你好", "neutral", "test-tts", client=client)
+                        self.assertTrue(result.wav_bytes.startswith(b"RIFF"))
+                self.assertEqual(respond.await_count, 1 if blocked else 2)
+
     async def test_cancel_during_retry_backoff_does_not_invent_a_request(self):
         provider = AsyncMock(return_value=httpx.Response(429, text="retry"))
         for module in (tts, images):

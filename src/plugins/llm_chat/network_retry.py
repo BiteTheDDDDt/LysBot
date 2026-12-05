@@ -20,6 +20,10 @@ class ResponseError(RuntimeError):
         self.headers = headers or {}
 
 
+class RetryableResponseError(RuntimeError):
+    """A provider adapter confirmed the response produced no usable result."""
+
+
 class StepTimeout(TimeoutError):
     """A local per-step budget expired; the request may already be in flight.
 
@@ -63,10 +67,11 @@ def retry_delay(error, *, replay_safe=True):
     status = next((value for value in statuses if isinstance(value, int)), None)
     names = {type(e).__name__ for e in chain}
     connect = bool(names & {'ConnectError', 'ConnectTimeout', 'ConnectionRefusedError'})
-    transient = status in {429, 500, 502, 503, 504} or connect
+    incomplete = isinstance(error, RetryableResponseError)
+    transient = status in {429, 500, 502, 503, 504} or connect or incomplete
     if replay_safe:
         transient |= bool(names & {'APIConnectionError', 'APITimeoutError', 'ReadTimeout', 'ReadError', 'RemoteProtocolError', 'ConnectionResetError', 'TimeoutError'})
-    elif not connect and status != 429:
+    elif not incomplete and not connect and status != 429:
         return None  # A submitted image/send request may already have taken effect.
     if not transient:
         return None
@@ -119,7 +124,7 @@ async def request_with_retry(request, *, operation, replay_safe=True, remaining=
             await asyncio.sleep(delay)
 
 
-async def post_with_retry(client, url, *, headers, body, operation, files=None, replay_safe=False, call=None):
+async def post_with_retry(client, url, *, headers, body, operation, files=None, replay_safe=False, call=None, decode=None):
     async def request():
         if call is not None:
             call.start()
@@ -127,7 +132,7 @@ async def post_with_retry(client, url, *, headers, body, operation, files=None, 
         if response.status_code >= 400:
             raise ResponseError(f'HTTP {response.status_code}: {response.text[:300]}',
                                 status_code=response.status_code, headers=response.headers)
-        return response
+        return decode(response) if decode is not None else response
     return await request_with_retry(request, operation=operation, replay_safe=replay_safe,
                                     on_retry=call.retry if call is not None else None)
 

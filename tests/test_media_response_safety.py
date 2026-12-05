@@ -85,6 +85,12 @@ class ToolTextGuardTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(is_tool_call_text(text))
 
+    def test_invoke_envelope_with_trailing_tool_marker_is_blocked(self):
+        leaked = '<invoke name="send_voice">\n<parameter name="text">老吴？</parameter>\n</invoke>\n_tool_calls'
+        self.assertTrue(is_tool_call_text(leaked))
+        self.assertEqual(clean_response(leaked), INVALID_REPLY)
+        self.assertFalse(is_tool_call_text("这个模型用了以下工具格式：\n" + leaked))
+
     def test_ordinary_json_and_explained_examples_are_not_tool_leaks(self):
         for text in ('{"name":"Alice","age":3}', '{"name":"generate_image","description":"工具名称"}', '```json\n{"result":"ok"}\n```', '下面是调用格式示例：\n```json\n{"name":"generate_image","parameters":{}}\n```', '画面是四格群聊漫画。'):
             with self.subTest(text=text):

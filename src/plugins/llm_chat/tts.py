@@ -44,7 +44,7 @@ EMOTION_PROMPTS = {
 }
 
 from .execution import ExecutionPolicy, Resources, execution_scope, operation
-from .network_retry import retry_budget
+from .network_retry import RetryableResponseError, retry_budget
 
 VOICE_REQUEST = ExecutionPolicy("voice.request", permission="send",
     timeout=lambda: retry_budget(max(1.0, float(config.google_tts_request_timeout))))
@@ -90,7 +90,8 @@ def _extract_audio(payload: dict[str, Any]) -> tuple[bytes, str]:
     chunks: list[bytes] = []
     mime_type = ""
 
-    for candidate in payload.get("candidates") or []:
+    candidates = payload.get("candidates") or []
+    for candidate in candidates:
         content = candidate.get("content") or {}
         for part in content.get("parts") or []:
             inline = part.get("inlineData") or part.get("inline_data") or {}
@@ -107,8 +108,13 @@ def _extract_audio(payload: dict[str, Any]) -> tuple[bytes, str]:
     if not chunks:
         feedback = payload.get("promptFeedback") or payload.get("prompt_feedback") or {}
         block_reason = feedback.get("blockReason") or feedback.get("block_reason")
-        suffix = f"，原因：{block_reason}" if block_reason else ""
-        raise TTSGenerationError(f"Gemini 没有返回音频{suffix}")
+        finish_reasons = {candidate.get("finishReason") or candidate.get("finish_reason")
+                          for candidate in candidates} - {None, ""}
+        reasons = sorted(finish_reasons | ({block_reason} if block_reason else set()))
+        message = "Gemini 没有返回音频" + (f"，原因：{', '.join(reasons)}" if reasons else "")
+        if not block_reason and finish_reasons <= {"STOP", "FINISH_REASON_UNSPECIFIED"}:
+            raise RetryableResponseError(message)
+        raise TTSGenerationError(message)
 
     return b"".join(chunks), mime_type
 
@@ -145,11 +151,12 @@ async def _post_with_retries(
     headers: dict[str, str],
     body: dict[str, Any],
     call: Optional[NativeCall] = None,
-) -> httpx.Response:
+    decode=None,
+):
     from .network_retry import post_with_retry
     try:
         return await post_with_retry(client, url, headers=headers, body=body,
-                                     operation='voice.generate', call=call)
+                                     operation='voice.generate', call=call, decode=decode)
     except Exception as error:
         raise TTSGenerationError(f"请求失败：{error}") from error
 
@@ -215,22 +222,26 @@ async def _generate_google_speech(
             resources.own_client(client)
         call = resources.enter_context(NativeCall(role="tts", model=f"google:{model_id}",
                                                   caller="voice:generate", fallback_attempt=fallback_attempt))
+
+        def decode_audio(response):
+            payload = response.json()
+            if not isinstance(payload, dict):
+                raise TTSGenerationError("Gemini TTS 返回的 JSON 不是对象")
+            usage = payload.get("usageMetadata") or {}
+            call.usage = native_usage(usage)
+            audio, mime_type = _extract_audio(payload)
+            return _audio_to_wav(audio, mime_type), mime_type, usage
+
         try:
             async with execution_scope(VOICE_REQUEST, slots=_generation_semaphore):
-                response = await _post_with_retries(
+                wav_bytes, mime_type, usage = await _post_with_retries(
                     client,
                     url,
                     headers=headers,
                     body=body,
                     call=call,
+                    decode=decode_audio,
                 )
-            payload = response.json()
-            if not isinstance(payload, dict):
-                raise TTSGenerationError("Gemini TTS 返回的 JSON 不是对象")
-            call.usage = native_usage(payload.get("usageMetadata"))
-            audio, mime_type = _extract_audio(payload)
-            wav_bytes = _audio_to_wav(audio, mime_type)
-            usage = payload.get("usageMetadata") or {}
             logger.info(
                 f"[tts] 生成成功 model={model_id} voice={voice} emotion={emotion} "
                 f"chars={len(transcript)} wav_bytes={len(wav_bytes)} "
