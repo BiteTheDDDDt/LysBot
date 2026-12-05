@@ -1313,6 +1313,19 @@ async def _attach_qq_avatar(item, group_id, target, describe):
         item["description"] = await model_manager.describe_image(encoded, session_id=f"group_{group_id}")
 
 
+def _register_group_members(group_id, items):
+    from .agent_runner import current_run
+
+    run = current_run.get()
+    if run is None or run.session_id != f"group_{group_id}":
+        return
+    addressing = getattr(run.reply_policy, "addressing", None)
+    if addressing is not None:
+        for item in items:
+            if not item["is_bot"]:
+                addressing.add_verified_member(int(item["user_id"]), item["card"], item["nickname"])
+
+
 async def get_group_facts(scope: str, user_id: str = "", describe: bool = False, *,
                           query: str = "", role: str = "", offset: int = 0, limit: int = 15,
                           include_avatar: bool = False) -> str:
@@ -1346,6 +1359,8 @@ async def get_group_facts(scope: str, user_id: str = "", describe: bool = False,
         else:
             result = await member_directory(bot, group_id, scope, query, role, offset, limit)
         ensure_current_session()
+        if scope in {"members", "leadership"}:
+            _register_group_members(group_id, result["items"])
         return json.dumps(result, ensure_ascii=False)
 
     member_query = (scope in {"member", "avatar"} and type(user_id) in (str, int)
@@ -1359,15 +1374,10 @@ async def get_group_facts(scope: str, user_id: str = "", describe: bool = False,
             or str(row.get("group_id") or group_id) != str(group_id)):
         return json.dumps(failure("member_not_verified"), ensure_ascii=False)
     ensure_current_session()
-    if member_query and target != self_id:
-        from .agent_runner import current_run
-        run = current_run.get()
-        if run is not None and run.session_id == f"group_{group_id}":
-            addressing = getattr(run.reply_policy, "addressing", None)
-            if addressing is not None:
-                addressing.add_verified_member(target, row.get("card") or "", row.get("nickname") or "")
     observed_at = datetime.now().isoformat(timespec="seconds")
     items = [member_item(row, scope, self_id, observed_at)]
+    if member_query:
+        _register_group_members(group_id, items)
     if scope == "avatar" or include_avatar or describe:
         error = await _attach_qq_avatar(items[0], group_id, target, describe)
         if error:

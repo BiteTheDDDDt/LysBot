@@ -189,20 +189,27 @@ class AddressingTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await adapter.client.close()
 
-    async def test_planner_can_mention_a_member_verified_during_the_turn(self):
+    async def test_planner_can_mention_members_verified_by_both_group_queries(self):
         from src.plugins.llm_chat import tools
+        from src.plugins.llm_chat.planner import PlannerDecision
+        from src.plugins.llm_chat.turns import send_response_turn
 
         adapter = models.OpenAICompatibleAdapter("openai:test", "dummy", "https://example.test/v1", "test")
         run = agent_runner.AgentRunner("group_7", 60)
         address = self.address({})
         run.reply_policy = ReplyPolicy(addressing=address)
         call = make_tool_call("member", "get_group_facts", {"scope": "member", "user_id": "707"})
+        search = make_tool_call("members", "get_group_facts", {"scope": "members", "query": "搭档", "limit": 1})
         answer = json.dumps({"response_mode": "social", "verify_group_identity": False,
                              "content": "请当前群里的协作对象接话",
-                             "addressing": {"audience_user_ids": [707], "mention_user_ids": [707, 999]}})
+                             "addressing": {"handoff_user_ids": [606, 707, 505, 808, 999]}})
         bot = SimpleNamespace(self_id=404, get_group_member_info=AsyncMock(return_value={
             "group_id": 8, "user_id": 707, "card": "搭档", "role": "member",
-        }))
+        }), get_group_member_list=AsyncMock(return_value=[
+            {"group_id": 8, "user_id": 505, "nickname": "隔壁搭档", "role": "member"},
+            {"group_id": 7, "user_id": 606, "nickname": "蓝色搭档", "role": "member"},
+            {"group_id": 7, "user_id": 808, "nickname": "红色搭档", "role": "member"},
+        ]))
         token = agent_runner.current_run.set(run)
         session = models.current_session_id.set("group_7")
         tools.set_poke_context(group_id=7, user_id=101, bot=bot)
@@ -213,13 +220,19 @@ class AddressingTests(unittest.IsolatedAsyncioTestCase):
             bot.get_group_member_info.reset_mock()
             bot.get_group_member_info.return_value["group_id"] = 7
             with patch.object(adapter, "_create_completion", AsyncMock(side_effect=[
-                make_response(FakeToolMessage([call])), make_response(FakeToolMessage([], content=answer)),
+                make_response(FakeToolMessage([search, call])), make_response(FakeToolMessage([], content=answer)),
             ])):
                 await adapter.chat([models.Message("user", "请以前约好的搭档帮忙", sender_id=101)], tools_enabled=True)
             bot.get_group_member_info.assert_awaited_once_with(group_id=7, user_id=707, no_cache=True)
-            self.assertEqual(address.audience, (707,))
-            self.assertEqual(address.mentions, (707,))
-            self.assertEqual(address.text("搭把手")[0].data["qq"], "707")
+            bot.get_group_member_list.assert_awaited_once_with(group_id=7, no_cache=True)
+            self.assertEqual(address.audience, (606, 707))
+            self.assertEqual(address.mentions, (606, 707))
+            send = AsyncMock()
+            await send_response_turn(text="请⟦at1⟧和⟦at2⟧各自作答", decision=PlannerDecision(addressing=address),
+                                     planned_meme=None, send_text=send)
+            send.assert_awaited_once()
+            payload = send.await_args.args[1]
+            self.assertEqual([segment.data["qq"] for segment in payload if segment.type == "at"], ["606", "707"])
         finally:
             tools.clear_poke_context()
             models.current_session_id.reset(session)
