@@ -37,6 +37,10 @@ class MediaInputUnavailable(MediaValidationFailure):
     """The planned media cannot be delivered with the available inputs."""
 
 
+class MediaExecutionFailure(str):
+    """A delivery-ready explanation based on a sanitized tool error."""
+
+
 class ToolDeliveryResult(str):
     """Model-facing text with the delivery state for programmatic callers."""
 
@@ -495,6 +499,7 @@ async def send_picked_meme(planned: Optional[Dict[str, Any]], allow_reply: bool 
 async def send_voice(text: str, emotion: str = "neutral") -> str:
     """Generate a Gemini TTS clip and immediately send it as a QQ record message."""
     from .config import config
+    from .diagnostics import api_failure
     from .tts import EMOTION_PROMPTS, TTSGenerationError, generate_speech
 
     ctx = _voice_context.get() or {}
@@ -533,10 +538,17 @@ async def send_voice(text: str, emotion: str = "neutral") -> str:
         speech = await generate_speech(transcript, emotion=emotion)
     except TTSGenerationError as exc:
         logger.warning(f"[send_voice] 生成失败 scope={scope_key}: {exc}")
-        return f"send_voice 生成失败：{exc}"
+        failure = api_failure(exc, operation="voice.generate")
+        reason = {
+            "empty_audio": "这次语音服务没返回音频。",
+            "timeout": "这次语音合成超时了。",
+            "rate_limited": "这次语音服务限流了，音频没生成。",
+            "connection_failed": "这次没连上语音服务。",
+        }.get(failure["code"], "这次没合成出语音。")
+        return MediaExecutionFailure(reason)
     except Exception as exc:
         logger.exception(f"[send_voice] 未预期的生成错误 scope={scope_key}")
-        return f"send_voice 生成失败：{exc}"
+        return MediaExecutionFailure("这次没合成出语音。")
 
     try:
         delivery_status, send_result = await deliver_media(
@@ -544,7 +556,7 @@ async def send_voice(text: str, emotion: str = "neutral") -> str:
             addressing=ctx.get("addressing", QQAddressing()))
     except Exception as exc:
         logger.error(f"[send_voice] QQ投递明确失败 scope={scope_key}: {exc}")
-        return f"send_voice 发送失败：{exc}"
+        return MediaExecutionFailure("语音生成了，但这次没发到 QQ。")
 
     _voice_last_sent_at[scope_key] = time.monotonic()
     if len(_voice_last_sent_at) > 1000:

@@ -56,6 +56,17 @@ class MediaPreflightTests(unittest.IsolatedAsyncioTestCase):
         generate.assert_not_awaited()
         bot.send_private_msg.assert_not_awaited()
 
+    async def test_voice_error_handoff_uses_sanitized_reason(self):
+        bot = AsyncMock()
+        tools.set_voice_context(group_id=None, user_id=42, bot=bot)
+        error = tts.TTSGenerationError("Gemini 没有返回音频：内部响应内容")
+        with patch.dict("os.environ", {"MODEL_TTS": "google:test-tts"}), \
+             patch.object(tts, "generate_speech", AsyncMock(side_effect=error)):
+            result = await tools.execute_tool("send_voice", {"text": "你好"})
+        self.assertIsInstance(result, tools.MediaExecutionFailure)
+        self.assertEqual(str(result), "这次语音服务没返回音频。")
+        bot.send_private_msg.assert_not_awaited()
+
 
 class ToolTextGuardTests(unittest.TestCase):
     def test_tool_envelopes_are_blocked_before_reply_truncation(self):

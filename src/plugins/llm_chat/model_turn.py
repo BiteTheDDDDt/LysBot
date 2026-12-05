@@ -10,7 +10,7 @@ from typing import List, Optional
 
 from .config import config
 from .logging_setup import general_logger
-from .response_safety import is_tool_call_text
+from .response_safety import INVALID_REPLY, is_tool_call_text
 from .model_types import (
     Message, ChatResponse, MediaFailureResponse, ModelTurnTimeout, current_session_id, current_user_message,
     _attach_response_context, _add_usage,
@@ -186,7 +186,8 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         session_id=session_id, allow_fallback=allow_fallback,
         required_tool=required_tool, media_followup=media_followup, tools_enabled=True,
     )
-    if isinstance(plan, MediaFailureResponse):
+    media_failure = isinstance(plan, MediaFailureResponse)
+    if media_failure and not plan.explain:
         return plan
     if runner.media_delivered:
         followup = media_followup if runner.text_parts is None else runner.text_parts > 0
@@ -212,7 +213,9 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
             count = 1
         runner.reply_policy = replace(policy_for_delivery, text_parts=count)
     draft = str(plan) if runner.identity_verdict else runner.answer_draft
-    if runner.response_mode == "factual" and draft and not is_tool_call_text(draft):
+    if media_failure:
+        runner.render_fallback = plan
+    elif runner.response_mode == "factual" and draft and not is_tool_call_text(draft):
         runner.render_fallback = _attach_response_context(
             ChatResponse(draft, usage=getattr(plan, "usage", None)),
             model_spec=getattr(plan, "model_spec", None), primary_spec=getattr(plan, "primary_spec", None),
@@ -244,6 +247,10 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
             identity=bool(runner.identity_verdict),
         )),
     ])
+    if media_failure:
+        rendering_messages.append(Message(role="system", content=(
+            "本轮语音未能送达。用一句自然的话说明交接中记录的失败原因，按实际发生的步骤说。"
+        )))
     if request is not None:
         label = "群聊触发消息：" if optional_participation else "用户本轮问题："
         rendering_messages.append(Message(role="user", content=label + request.content))
@@ -260,9 +267,10 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         general_logger.warning(f"[render_fallback] session={session_id} caller={caller} rendering failed; deliver prepared answer")
         return runner.render_fallback
     render_usage = getattr(result, "usage", None)
-    # A tool envelope can leave the renderer without usable text. The planner
-    # already chose a supplement after seeing the receipt and its text passed validation.
-    if runner.media_delivered and not str(result).strip():
+    rendered = str(result).strip()
+    invalid_explanation = media_failure and (not rendered or rendered == INVALID_REPLY
+                                             or rendered.startswith(("{", "[", "```")))
+    if invalid_explanation or (runner.media_delivered and not rendered):
         plan.usage = _add_usage(getattr(plan, "usage", None) or {}, render_usage or {})
         return plan
     # Identity is a verified account mapping, not an invitation to reinterpret it.

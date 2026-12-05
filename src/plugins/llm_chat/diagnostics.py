@@ -19,6 +19,7 @@ def api_failure(error, *, operation):
         status = int(match[1]) if match else None
     code, reason, retryable = "request_failed", "请求失败，未取得有效结果", False
     for markers, values in (
+        (("gemini 没有返回音频",), ("empty_audio", "语音服务没有返回音频", False)),
         (("usage_limit_reached", "insufficient_quota", "arrearage", "balance is insufficient"),
          ("quota_exhausted", "服务端额度或余额不足，立即重复请求通常无效", False)),
         (("auth_unavailable",),

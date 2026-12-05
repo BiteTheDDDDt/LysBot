@@ -102,6 +102,11 @@ class ChatResponse(str):
 class MediaFailureResponse(ChatResponse):
     """A final failure message prepared by the media executor for delivery."""
 
+    def __new__(cls, text, *, usage=None, explain=False):
+        response = super().__new__(cls, text, usage=usage)
+        response.explain = explain
+        return response
+
 
 def _attach_response_context(
     resp: str,

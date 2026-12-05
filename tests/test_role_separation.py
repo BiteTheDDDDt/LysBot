@@ -12,6 +12,24 @@ from test_tool_rounds import FakeToolMessage, make_response, make_tool_call
 
 
 class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_voice_failure_explanation_uses_known_cause_and_falls_back_on_markup(self):
+        from src.plugins.llm_chat.model_types import MediaFailureResponse
+        from src.plugins.llm_chat.response_safety import INVALID_REPLY
+
+        cause = "这次语音服务没返回音频。"
+        explanation = "这回语音没合成出来，服务没给我音频"
+        for rendered, expected in ((explanation, explanation), (INVALID_REPLY, cause), ('{"error":"tts"}', cause)):
+            with self.subTest(rendered=rendered):
+                manager = models.ModelManager()
+                plan = MediaFailureResponse(cause, explain=True)
+                with patch.object(manager, "_chat_impl", side_effect=[plan, models.ChatResponse(rendered)]) as call:
+                    result = await manager.run_turn([models.Message("user", "发个语音")], required_tool="send_voice")
+                chat_call = call.await_args_list[-1]
+                self.assertEqual(chat_call.kwargs["role"], "chat")
+                self.assertIsNone(chat_call.kwargs["required_tool"])
+                self.assertTrue(any(cause in msg.content for msg in chat_call.args[0]))
+                self.assertEqual(str(result), expected)
+
     async def test_voice_api_failure_is_delivered_without_chat_rendering(self):
         from src.plugins.llm_chat import tools
 

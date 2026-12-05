@@ -664,7 +664,8 @@ class AgentRunner:
     ):
         from .model_types import ChatResponse, MediaFailureResponse, _add_usage, _extract_openai_usage
         from .model_adapters import _strip_fake_tool_calls
-        from .tools import MediaValidationFailure, MediaInputUnavailable, execute_tool, image_was_sent_this_round, voice_was_sent_this_round
+        from .tools import (MediaValidationFailure, MediaInputUnavailable, MediaExecutionFailure,
+                            execute_tool, image_was_sent_this_round, voice_was_sent_this_round)
 
         client, kwargs, formatted, supports_tools, selected_tools = backend.prepare_request(
             messages, extra_body, tools_enabled, required_tool,
@@ -824,7 +825,9 @@ class AgentRunner:
                         )
                         if is_media:
                             media_attempted = True
-                            if isinstance(tool_result, MediaInputUnavailable):
+                            if isinstance(tool_result, MediaExecutionFailure):
+                                media_failure_reply = tool_result
+                            elif isinstance(tool_result, MediaInputUnavailable):
                                 media_failure_reply = str(tool_result)
                             elif isinstance(tool_result, MediaValidationFailure):
                                 retryable_media_tool = func_name
@@ -890,7 +893,8 @@ class AgentRunner:
                     if not media_sent_during_call:
                         # Do not ask the model to invent a failure explanation,
                         # or fall back and risk a second billable generation.
-                        return MediaFailureResponse(media_failure_reply, usage=accumulated_usage)
+                        return MediaFailureResponse(media_failure_reply, usage=accumulated_usage,
+                                                    explain=isinstance(media_failure_reply, MediaExecutionFailure))
                     if media_sent_this_round and not (self.revise_output or media_followup):
                         # No text part follows the media: the side effect itself
                         # completes the reply. Avoid another model request.
