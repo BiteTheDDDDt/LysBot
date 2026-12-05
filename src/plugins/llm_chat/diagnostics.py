@@ -18,6 +18,9 @@ def api_failure(error, *, operation):
         match = re.search(r"(?:error code:|http)\s*(\d{3})", text)
         status = int(match[1]) if match else None
     code, reason, retryable = "request_failed", "请求失败，未取得有效结果", False
+    if any(getattr(item, "code", None) == "tts_content_filtered" for item in chain):
+        return {"operation": operation, "code": "tts_content_filtered", "message": "语音服务拦截了这段音频生成",
+                "http_status": status, "retryable": False, "observed_at": time.time()}
     for markers, values in (
         (("gemini 没有返回音频",), ("empty_audio", "语音服务没有返回音频", False)),
         (("usage_limit_reached", "insufficient_quota", "arrearage", "balance is insufficient"),

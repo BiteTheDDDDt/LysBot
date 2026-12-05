@@ -249,7 +249,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     ])
     if media_failure:
         rendering_messages.append(Message(role="system", content=(
-            "本轮语音未能送达。用一句自然的话说明交接中记录的失败原因，按实际发生的步骤说。"
+            "用一句群聊口语说明交接里的失败原因，讲清发生在哪一步，说完就停。"
         )))
     if request is not None:
         label = "群聊触发消息：" if optional_participation else "用户本轮问题："

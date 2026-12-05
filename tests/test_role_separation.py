@@ -16,8 +16,8 @@ class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
         from src.plugins.llm_chat.model_types import MediaFailureResponse
         from src.plugins.llm_chat.response_safety import INVALID_REPLY
 
-        cause = "这次语音服务没返回音频。"
-        explanation = "这回语音没合成出来，服务没给我音频"
+        cause = "这段被语音服务拦了，没生成音频。"
+        explanation = "这段语音被拦了，没合成出来"
         for rendered, expected in ((explanation, explanation), (INVALID_REPLY, cause), ('{"error":"tts"}', cause)):
             with self.subTest(rendered=rendered):
                 manager = models.ModelManager()

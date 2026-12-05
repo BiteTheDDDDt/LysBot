@@ -56,6 +56,10 @@ class TTSGenerationError(RuntimeError):
     """Raised when Gemini does not return usable speech audio."""
 
 
+class TTSContentFilteredError(TTSGenerationError):
+    code = "tts_content_filtered"
+
+
 @dataclass(frozen=True)
 class GeneratedSpeech:
     """Audio ready to be sent as a QQ record message."""
@@ -112,6 +116,8 @@ def _extract_audio(payload: dict[str, Any]) -> tuple[bytes, str]:
                           for candidate in candidates} - {None, ""}
         reasons = sorted(finish_reasons | ({block_reason} if block_reason else set()))
         message = "Gemini 没有返回音频" + (f"，原因：{', '.join(reasons)}" if reasons else "")
+        if "SAFETY" in reasons:
+            raise TTSContentFilteredError(message)
         if not block_reason and finish_reasons <= {"STOP", "FINISH_REASON_UNSPECIFIED"}:
             raise RetryableResponseError(message)
         raise TTSGenerationError(message)

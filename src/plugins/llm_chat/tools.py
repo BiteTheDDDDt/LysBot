@@ -540,6 +540,7 @@ async def send_voice(text: str, emotion: str = "neutral") -> str:
         logger.warning(f"[send_voice] 生成失败 scope={scope_key}: {exc}")
         failure = api_failure(exc, operation="voice.generate")
         reason = {
+            "tts_content_filtered": "这段被语音服务拦了，没生成音频。",
             "empty_audio": "这次语音服务没返回音频。",
             "timeout": "这次语音合成超时了。",
             "rate_limited": "这次语音服务限流了，音频没生成。",

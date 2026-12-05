@@ -102,17 +102,19 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
         audio = {"candidates": [{"content": {"parts": [{"inlineData": {
             "data": base64.b64encode(b"\0\0" * 20).decode(), "mimeType": "audio/L16",
         }}]}}]}
-        for blocked in (False, True):
-            payload = {"promptFeedback": {"blockReason": "SAFETY"}} if blocked else {
-                "candidates": [{"finishReason": "STOP"}],
-            }
+        for payload, blocked in (
+            ({"candidates": [{"finishReason": "STOP"}]}, False),
+            ({"promptFeedback": {"blockReason": "SAFETY"}}, True),
+            ({"candidates": [{"finishReason": "SAFETY"}]}, True),
+        ):
             respond = AsyncMock(side_effect=[httpx.Response(200, json=payload), httpx.Response(200, json=audio)])
-            with self.subTest(blocked=blocked), patch.object(config, "google_api_key", "test"), \
+            with self.subTest(payload=payload), patch.object(config, "google_api_key", "test"), \
                  patch.object(config, "network_max_retries", 1), patch.object(config, "network_retry_delay", 0):
                 async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
                     if blocked:
-                        with self.assertRaisesRegex(tts.TTSGenerationError, "SAFETY"):
+                        with self.assertRaisesRegex(tts.TTSGenerationError, "SAFETY") as error:
                             await tts._generate_google_speech("你好", "neutral", "test-tts", client=client)
+                        self.assertIsInstance(error.exception.__cause__, tts.TTSContentFilteredError)
                     else:
                         result = await tts._generate_google_speech("你好", "neutral", "test-tts", client=client)
                         self.assertTrue(result.wav_bytes.startswith(b"RIFF"))
