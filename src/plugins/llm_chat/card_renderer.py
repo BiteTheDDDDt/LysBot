@@ -40,8 +40,8 @@ def render_document(document: CardDocument) -> Image.Image:
         raise ValueError("too_many_card_blocks")
     measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
     content_width = SVG_WIDTH - 2 * SVG_HORIZONTAL_PADDING
-    left, right = SVG_HORIZONTAL_PADDING - 8, SVG_WIDTH - SVG_HORIZONTAL_PADDING + 8
-    text_left, text_width = left + 28, CARD_BODY_WIDTH
+    left, right = SVG_HORIZONTAL_PADDING, SVG_WIDTH - SVG_HORIZONTAL_PADDING
+    text_left, text_width = left + PANEL_INSET, CARD_BODY_WIDTH
 
     def lines(text, size, width, maximum, bold=False):
         return _clamp_wrapped_lines(wrap_card_text(str(text)[:6000], _get_font(size, bold), width, measure), maximum)
@@ -51,7 +51,9 @@ def render_document(document: CardDocument) -> Image.Image:
     subtitles = lines(document.subtitle, 26, content_width, 3)
     activity = lines(document.activity, 20, content_width, 2)
     footer = lines(document.footer, 18, content_width, 2)
-    header_height = len(labels) * 30 + 20 + len(titles) * 60 + 12 + len(subtitles) * 36 + 22 + len(activity) * 30 + 24
+    label_gap = 8 if labels else 0
+    footer_gap = 10 if footer else 0
+    header_height = len(labels) * 26 + label_gap + len(titles) * 56 + 6 + len(subtitles) * 32 + 16 + len(activity) * 26 + 12
     prepared = []
     for block in document.blocks:
         headings = lines(block.heading, 30, text_width - 76, 3, True)
@@ -64,20 +66,20 @@ def render_document(document: CardDocument) -> Image.Image:
             if block.image
             else None
         )
-        heading_height = max(38, len(headings) * 40) if headings else 0
-        height = 22 + heading_height + 12 + len(body) * (block.body_size + 16) + 26
+        body_offset = PANEL_TOP + (len(headings) * 36 + 6 if headings else 0)
+        height = body_offset + len(body) * (block.body_size + 10) + 18
         if thumbnail is not None:
-            height += thumbnail.height + 16
+            height += thumbnail.height + (10 if body else 0)
         if meta:
-            height += 14 + len(meta) * 29
-        prepared.append((block, headings, body, meta, thumbnail, heading_height, height))
+            height += 8 + len(meta) * 25
+        prepared.append((block, headings, body, meta, thumbnail, body_offset, height))
     height = (
         SVG_TOP_PADDING
         + header_height
         + sum(p[-1] for p in prepared)
         + max(0, len(prepared) - 1) * SECTION_GAP
         + SVG_BOTTOM_PADDING
-        + len(footer) * 26
+        + footer_gap + len(footer) * 26
     )
     if height > 16000:
         raise ValueError("card_too_tall")
@@ -86,28 +88,28 @@ def render_document(document: CardDocument) -> Image.Image:
     y = SVG_TOP_PADDING
     for text in labels:
         draw.text((SVG_HORIZONTAL_PADDING, y), text, font=_get_font(20), fill=TEXT_MUTED)
-        y += 30
-    y += 20
+        y += 26
+    y += label_gap
     for text in titles:
         draw.text((SVG_HORIZONTAL_PADDING, y), text, font=_get_font(48, True), fill=TEXT_PRIMARY)
-        y += 60
-    y += 12
+        y += 56
+    y += 6
     for text in subtitles:
         draw.text((SVG_HORIZONTAL_PADDING, y), text, font=_get_font(26), fill=TEXT_SECONDARY)
-        y += 36
-    _draw_accent_rule(draw, y + 6)
-    y += 22
+        y += 32
+    _draw_accent_rule(draw, y + 4)
+    y += 16
     for text in activity:
         draw.text((SVG_HORIZONTAL_PADDING, y), text, font=_get_font(20), fill=TEXT_ACCENT)
-        y += 30
-    y += 24
-    for index, (block, headings, body, meta, thumbnail, heading_height, height) in enumerate(prepared, 1):
+        y += 26
+    y += 12
+    for index, (block, headings, body, meta, thumbnail, body_offset, height) in enumerate(prepared, 1):
         _draw_translucent_panel(image, (left, y, right, y + height), accent=block.accent)
         draw = ImageDraw.Draw(image)
         if headings:
             _draw_pill(
                 draw,
-                (text_left, y + 23),
+                (text_left, y + PANEL_TOP + 2),
                 f"{index:02d}",
                 _get_font(17, True),
                 outline=block.accent,
@@ -116,24 +118,25 @@ def render_document(document: CardDocument) -> Image.Image:
                 padding_y=5,
             )
         for i, text in enumerate(headings):
-            draw.text((text_left + 76, y + 20 + i * 40), text, font=_get_font(30, True), fill=TEXT_PRIMARY)
-        text_y = y + 22 + heading_height + 12
+            draw.text((text_left + 76, y + PANEL_TOP + i * 36), text, font=_get_font(30, True), fill=TEXT_PRIMARY)
+        text_y = y + body_offset
         if thumbnail is not None:
             image.alpha_composite(thumbnail, (text_left + (text_width - thumbnail.width) // 2, text_y))
-            text_y += thumbnail.height + 16
+            text_y += thumbnail.height + (10 if body else 0)
             draw = ImageDraw.Draw(image)
         for text in body:
             draw.text((text_left, text_y), text, font=_get_font(block.body_size), fill=block.body_color)
-            text_y += block.body_size + 16
+            text_y += block.body_size + 10
         if meta:
-            text_y += 14
+            text_y += 8
         for text in meta:
             draw.text((text_left, text_y), text, font=_get_font(19), fill=TEXT_MUTED)
-            text_y += 29
-        y += height + SECTION_GAP
+            text_y += 25
+        y += height + (SECTION_GAP if index < len(prepared) else 0)
+    y += footer_gap
     for text in footer:
         width = draw.textlength(text, font=_get_font(18))
-        draw.text((SVG_WIDTH - SVG_HORIZONTAL_PADDING - width, y + 8), text,
+        draw.text((SVG_WIDTH - SVG_HORIZONTAL_PADDING - width, y), text,
                   font=_get_font(18), fill=TEXT_MUTED)
         y += 26
     return image.convert("RGB")
@@ -168,11 +171,13 @@ def save_card_image(image: Image.Image, directory: Path, prefix: str, group_id: 
 
 
 SVG_WIDTH = 1080
-SVG_HORIZONTAL_PADDING = 72
-CARD_BODY_WIDTH = SVG_WIDTH - 2 * SVG_HORIZONTAL_PADDING - 40
-SVG_TOP_PADDING = 72
-SVG_BOTTOM_PADDING = 72
-SECTION_GAP = 20
+SVG_HORIZONTAL_PADDING = 36
+SVG_TOP_PADDING = 36
+SVG_BOTTOM_PADDING = 36
+PANEL_INSET = 20
+PANEL_TOP = 22
+CARD_BODY_WIDTH = SVG_WIDTH - 2 * (SVG_HORIZONTAL_PADDING + PANEL_INSET)
+SECTION_GAP = 14
 # Mineral-white paper, ink-green typography and restrained crystal accents.
 ACCENT_CYAN = (47, 139, 123)
 ACCENT_BLUE = (78, 119, 143)
@@ -303,7 +308,7 @@ def _draw_translucent_panel(image, box, *, accent, radius=24):
     draw = ImageDraw.Draw(image)
     draw.rounded_rectangle(box, radius=radius, outline=(255, 255, 255, 235), width=2)
     draw.line((left + radius, top + 2, right - radius, top + 2), fill=(255, 255, 255), width=2)
-    draw.rounded_rectangle((left + 28, top + 16, left + 72, top + 19), radius=2, fill=accent)
+    draw.rounded_rectangle((left + PANEL_INSET, top + 12, left + PANEL_INSET + 44, top + 15), radius=2, fill=accent)
 
 
 def _draw_pill(

@@ -153,9 +153,9 @@ class BriefingRenderTests(unittest.TestCase):
         portrait = Image.new("RGB", (1536, 1024), (255, 0, 0))
         composite = briefing.render_briefing_image(card, *args, portrait=portrait)
         self.assertGreater(composite.height, plain.height + 600)
-        # The full 3:2 image occupies 896x597; all its edges survive embedding.
+        # The wider panel fits the full 3:2 image at the 600 px height cap.
         red_pixels = sum(count for count, color in composite.getcolors(composite.width * composite.height) if color == (255, 0, 0))
-        self.assertEqual(red_pixels, 896 * 597)
+        self.assertEqual(red_pixels, 900 * 600)
         failed = briefing.render_briefing_image({**card, "portrait_status": "failed"}, *args)
         self.assertEqual(failed.height, plain.height)
 
