@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -11,7 +12,7 @@ from PIL import Image, ImageDraw
 nonebot.init()
 
 from src.plugins.llm_chat.card_templates import build_card, render_card, usage_models
-from src.plugins.llm_chat.card_renderer import save_card_image
+from src.plugins.llm_chat.card_renderer import render_command_pages, save_card_image
 from src.plugins.llm_chat import commands
 
 
@@ -33,6 +34,15 @@ STATS = {
 
 
 class CardTemplateTests(unittest.TestCase):
+    def test_command_report_paginates_and_renders_valid_png(self):
+        pages = render_command_pages("系统状态", "\n".join(f"模型配置 {i}" for i in range(60)))
+        self.assertEqual(len(pages), 3)
+        for page in pages:
+            with Image.open(BytesIO(page)) as image:
+                self.assertEqual(image.format, "PNG")
+                self.assertLess(image.height, 1600)
+                image.verify()
+
     def test_briefing_and_news_expose_actual_platform_labels(self):
         label = "CLIProxyAPI/Antigravity:claude-sonnet-4-6"
         briefing = build_card("briefing", {"briefing_model": label}, **CONTEXT)

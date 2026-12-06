@@ -41,7 +41,7 @@ def render_document(document: CardDocument) -> Image.Image:
     measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
     content_width = SVG_WIDTH - 2 * SVG_HORIZONTAL_PADDING
     left, right = SVG_HORIZONTAL_PADDING - 8, SVG_WIDTH - SVG_HORIZONTAL_PADDING + 8
-    text_left, text_width = left + 28, right - left - 56
+    text_left, text_width = left + 28, CARD_BODY_WIDTH
 
     def lines(text, size, width, maximum, bold=False):
         return _clamp_wrapped_lines(wrap_card_text(str(text)[:6000], _get_font(size, bold), width, measure), maximum)
@@ -64,7 +64,7 @@ def render_document(document: CardDocument) -> Image.Image:
             if block.image
             else None
         )
-        heading_height = max(38, len(headings) * 40)
+        heading_height = max(38, len(headings) * 40) if headings else 0
         height = 22 + heading_height + 12 + len(body) * (block.body_size + 16) + 26
         if thumbnail is not None:
             height += thumbnail.height + 16
@@ -104,16 +104,17 @@ def render_document(document: CardDocument) -> Image.Image:
     for index, (block, headings, body, meta, thumbnail, heading_height, height) in enumerate(prepared, 1):
         _draw_translucent_panel(image, (left, y, right, y + height), accent=block.accent)
         draw = ImageDraw.Draw(image)
-        _draw_pill(
-            draw,
-            (text_left, y + 23),
-            f"{index:02d}",
-            _get_font(17, True),
-            outline=block.accent,
-            text_fill=block.accent,
-            padding_x=12,
-            padding_y=5,
-        )
+        if headings:
+            _draw_pill(
+                draw,
+                (text_left, y + 23),
+                f"{index:02d}",
+                _get_font(17, True),
+                outline=block.accent,
+                text_fill=block.accent,
+                padding_x=12,
+                padding_y=5,
+            )
         for i, text in enumerate(headings):
             draw.text((text_left + 76, y + 20 + i * 40), text, font=_get_font(30, True), fill=TEXT_PRIMARY)
         text_y = y + 22 + heading_height + 12
@@ -144,6 +145,21 @@ def card_png(image: Image.Image) -> bytes:
     return output.getvalue()
 
 
+def render_command_pages(title: str, text: str) -> list[bytes]:
+    """Paginate at measured line boundaries so command details stay readable in QQ."""
+    body_size, page_lines = 24, 28
+    draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    lines = wrap_card_text(text.strip(), _get_font(body_size), CARD_BODY_WIDTH, draw)
+    pages = [lines[i:i + page_lines] for i in range(0, len(lines), page_lines)] or [[]]
+    return [
+        card_png(render_document(CardDocument(
+            title, f"{index + 1} / {len(pages)}" if len(pages) > 1 else "",
+            [CardBlock("", ["\n".join(page)], body_size=body_size, entry_lines=page_lines)],
+        )))
+        for index, page in enumerate(pages)
+    ]
+
+
 def save_card_image(image: Image.Image, directory: Path, prefix: str, group_id: int) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{prefix}_{int(group_id)}_{datetime.now():%Y%m%d_%H%M%S_%f}_{uuid.uuid4().hex[:8]}.png"
@@ -153,6 +169,7 @@ def save_card_image(image: Image.Image, directory: Path, prefix: str, group_id: 
 
 SVG_WIDTH = 1080
 SVG_HORIZONTAL_PADDING = 72
+CARD_BODY_WIDTH = SVG_WIDTH - 2 * SVG_HORIZONTAL_PADDING - 40
 SVG_TOP_PADDING = 72
 SVG_BOTTOM_PADDING = 72
 SECTION_GAP = 20

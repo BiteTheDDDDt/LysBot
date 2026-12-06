@@ -24,6 +24,20 @@ from .daily_luck import daily_luck_score
 from .qq_addressing import MessageTarget, QQAddressing
 
 
+async def _command_card(title: str, text: str) -> Message:
+    from .card_renderer import render_command_pages
+
+    pages = await asyncio.to_thread(render_command_pages, title, text)
+    return Message([MessageSegment.image(page) for page in pages])
+
+
+async def _finish_card(matcher, title: str, text: str):
+    pages = await _command_card(title, text)
+    for page in pages[:-1]:
+        await matcher.send(page)
+    await matcher.finish(pages[-1])
+
+
 memory_card_cmd = on_command("memory", aliases={"记忆回顾", "记忆卡片"}, priority=1, block=True)
 
 
@@ -178,17 +192,17 @@ async def handle_model(event: MessageEvent, args: Message = CommandArg()):
             f"仅切换当前会话的聊天模型，重启 Bot 后恢复默认模型。\n"
             f"例如: /model nvidia:moonshotai/kimi-k2.5"
         )
-        await model_cmd.finish(msg)
+        await _finish_card(model_cmd, "聊天模型", msg)
 
     try:
         target_spec = arg_text
         provider, _ = parse_spec(target_spec)
         if provider not in PROVIDERS:
-            await model_cmd.finish(
+            await _finish_card(model_cmd, "聊天模型",
                 f"未知 provider {provider!r}\n可选: {', '.join(PROVIDERS.keys())}"
             )
         if provider not in configured_providers():
-            await model_cmd.finish(
+            await _finish_card(model_cmd, "聊天模型",
                 f"provider {provider!r} 未配置 API key\n已配置: {', '.join(configured_providers())}"
             )
 
@@ -197,12 +211,12 @@ async def handle_model(event: MessageEvent, args: Message = CommandArg()):
         await memory_manager.set_session_model(0 if group_id else user_id, target_spec, group_id)
 
         scope = "当前群聊" if group_id else "当前会话"
-        await model_cmd.finish(f"{scope}已切换到 spec: {target_spec}\n重启 Bot 后恢复默认模型。")
+        await _finish_card(model_cmd, "聊天模型", f"{scope}已切换到 spec: {target_spec}\n重启 Bot 后恢复默认模型。")
 
     except FinishedException:
         raise
     except ValueError as e:
-        await model_cmd.finish(str(e))
+        await _finish_card(model_cmd, "聊天模型", str(e))
 
 
 # 帮助命令 - 仅超级用户
@@ -215,10 +229,7 @@ async def handle_help(event: MessageEvent):
     """显示帮助信息"""
     is_group = isinstance(event, GroupMessageEvent)
 
-    help_text = """🤖 AI机器人帮助
-
-【聊天】
-"""
+    help_text = "【聊天】\n"
     if is_group:
         help_text += f"• 群聊需要@我或使用触发词: {', '.join(config.trigger_words)}\n"
     else:
@@ -227,10 +238,14 @@ async def handle_help(event: MessageEvent):
     help_text += """
 【命令】
 /help - 显示此帮助
+/jrrp - 查询今日人品
 /dczx [主题] - 调查当前对话里的说法
+/memory - 查看本会话里与自己相关的记忆
 /model [模型名] - 切换/查看模型 🔒
 /status - 查看当前状态 🔒
 /summary - 查看对话统计/摘要 🔒
+/usage [窗口] [global] - 查看模型用量 🔒
+/meme [子命令] - 管理表情包库 🔒
 
 🔒 = 仅超级用户可用
 
@@ -240,7 +255,7 @@ async def handle_help(event: MessageEvent):
     help_text += f"• 已配置 provider: {', '.join(model_manager.available_providers)}\n"
     help_text += f"\n当前默认 spec: {model_manager.current_model}"
 
-    await help_cmd.finish(help_text)
+    await _finish_card(help_cmd, "使用帮助", help_text)
 
 
 # 状态命令 - 仅超级用户
@@ -271,9 +286,7 @@ async def handle_status(event: MessageEvent):
     role_block = model_config_status()
     config_count = sum(len(group_roles) for _, group_roles in MODEL_GROUPS)
 
-    status_text = f"""📊 系统状态
-
-━━ 模型配置 ━━
+    status_text = f"""━━ 模型配置 ━━
 • 💬 当前聊天: {chat_line}
 • 🔌 已配置 provider: {providers_line}
 
@@ -318,7 +331,7 @@ async def handle_status(event: MessageEvent):
         status_text += f"\n• {row['name']} · {scope} · {phase} {row['elapsed_seconds']:.0f}秒"
     if len(activities) > 8:
         status_text += f"\n• 其余 {len(activities) - 8} 项见健康状态记录"
-    await status_cmd.finish(status_text)
+    await _finish_card(status_cmd, "系统状态", status_text)
 
 
 # 查看摘要命令 - 仅超级用户
@@ -347,9 +360,7 @@ async def handle_summary(event: MessageEvent, cmd_arg: Message = CommandArg(), b
     arg_text = cmd_arg.extract_plain_text().strip().lower()
     is_detail = arg_text in ["detail", "详细", "full", "完整"]
 
-    result_text = f"""📋 记忆存储
-
-【统计】
+    result_text = f"""【统计】
 • 近期记忆: {len(history)} 条
 • 历史摘要: {len(summaries)} 个
 • 重要信息: {len(important_info)} 条
@@ -388,37 +399,19 @@ async def handle_summary(event: MessageEvent, cmd_arg: Message = CommandArg(), b
         else:
             result_text += "\n【重要信息】暂无\n"
 
-        # 分段处理
-        max_len = 1000  # 每段最大长度
-        parts = []
-        while len(result_text) > max_len:
-            # 找到最后一个换行符位置，避免截断
-            split_pos = result_text[:max_len].rfind('\n')
-            if split_pos == -1:
-                split_pos = max_len
-            parts.append(result_text[:split_pos])
-            result_text = result_text[split_pos:]
-        parts.append(result_text)
-
         if group_id:
-            # 群聊中触发，全部通过私聊发送
+            pages = await _command_card("记忆详情", result_text)
             try:
-                for part in parts:
-                    await bot.send_private_msg(user_id=user_id, message=part)
-            except Exception as e:
-                await summary_cmd.finish(f"❌ 私聊发送失败，请确保已添加机器人为好友或允许临时会话\n错误: {e}")
-            await summary_cmd.finish(f"📋 详细内容已分{len(parts)}段通过私聊发送，请查收")
-        else:
-            # 本身就是私聊，直接按顺序发送
-            try:
-                for i in range(len(parts) - 1):
-                    await summary_cmd.send(parts[i])
-            except Exception as e:
-                await summary_cmd.finish(f"❌ 发送失败: {e}")
-            await summary_cmd.finish(parts[-1])
+                for page in pages:
+                    await bot.send_private_msg(user_id=user_id, message=page)
+            except Exception:
+                logger.exception("[summary] 私聊发送失败")
+                await _finish_card(summary_cmd, "记忆详情", "私聊发送失败，请检查好友或临时会话设置。")
+            return await _finish_card(summary_cmd, "记忆详情", f"已通过私聊发送 {len(pages)} 页。")
+        await _finish_card(summary_cmd, "记忆详情", result_text)
     else:
         result_text += "\n💡 使用 /summary detail 私聊查看完整内容"
-        await summary_cmd.finish(result_text)
+        await _finish_card(summary_cmd, "记忆存储", result_text)
 
 
 # 今日人品命令 - 所有人可用
@@ -492,7 +485,8 @@ async def handle_jrrp(event: MessageEvent, bot: Bot = None):
         addressing = QQAddressing(mention=user_id, candidates=(MessageTarget(None, user_id, "", names),))
         final_text = addressing.strip_repeated_mentions(final_text)
     try:
-        await deliver_reply(response_text, final_text, lambda: jrrp_cmd.send(addressing.text(final_text)),
+        card = await _command_card("今日人品", final_text)
+        await deliver_reply(response_text, final_text, lambda: jrrp_cmd.send(addressing.prefix() + card),
                             bot=bot, group_id=group_id)
     except Exception as e:
         logger.warning(f"[jrrp] 发送回复失败 user={user_id} group={group_id}: {e}")
@@ -546,17 +540,22 @@ async def _investigate_recent(bot: Bot, event: MessageEvent, topic: str):
         recent_context=f"指令引用的消息：{quote[:1000]}" if quote else "",
     )
     set_poke_context(group_id, user_id, bot, allow_sender_alias=False)
+    async def send_progress(text):
+        return await _send_research_progress(bot, event, text, user_id, group_id,
+                                             payload=await _command_card("调查进展", str(text)))
+
     try:
         response = await model_manager.run_turn(
             messages, role="chat", caller="commands:dczx", session_id=sid, reply_policy=policy,
-            progress_callback=lambda text: _send_research_progress(bot, event, text, user_id, group_id),
+            progress_callback=send_progress,
         )
     finally:
         clear_poke_context()
     text = clean_response(response, preserve_paragraphs=True)
     if not text:
         return
-    await deliver_reply(response, text, lambda: dczx_cmd.send(QQAddressing().text(text)),
+    card = await _command_card("调查真相", text)
+    await deliver_reply(response, text, lambda: dczx_cmd.send(card),
                         bot=bot, group_id=group_id)
     if group_id:
         proactive_manager.mark_just_spoke(group_id)
@@ -620,11 +619,12 @@ async def handle_usage(bot: Bot, event: MessageEvent, args: Message = CommandArg
             stats = await usage_db.query_session(sid, window)
             scope = f"群 {gid}" if gid else f"私聊 {event.user_id}"
             msg = _fmt_usage_block(stats, f"📊 {scope} token 用量（窗口 {window}）")
-        await usage_cmd.finish(msg)
+        title, _, body = msg.partition("\n")
+        await _finish_card(usage_cmd, title.removeprefix("📊 "), body)
     except FinishedException:
         raise
     except Exception as e:
-        await usage_cmd.finish(f"统计查询失败：{e}")
+        await _finish_card(usage_cmd, "Token 用量", f"统计查询失败：{e}")
 
 
 # ===== 表情包管理命令 =====
@@ -645,7 +645,7 @@ async def handle_meme(event: MessageEvent, args: Message = CommandArg()):
         total = sum(stats.values())
         from .config import config
         limit_text = "不限" if config.meme_max_per_topic <= 0 else str(config.meme_max_per_topic)
-        lines = [f"📦 表情包库（共 {total} 张，每类上限 {limit_text}）"]
+        lines = [f"共 {total} 张，每类上限 {limit_text}"]
         for t in sorted(ALLOWED_TOPICS):
             lines.append(f"  · {t}: {stats.get(t, 0)}")
         if recent:
@@ -653,23 +653,23 @@ async def handle_meme(event: MessageEvent, args: Message = CommandArg()):
             for r in recent:
                 desc = (r["description"] or "")[:30]
                 lines.append(f"  #{r['id']} [{r['topic']}] used={r['used_count']} {desc}")
-        await meme_cmd.finish("\n".join(lines))
+        await _finish_card(meme_cmd, "表情包库", "\n".join(lines))
 
     elif sub == "forget":
         if len(parts) < 2:
-            await meme_cmd.finish("用法：/meme forget <id>")
+            await _finish_card(meme_cmd, "表情包库", "用法：/meme forget <id>")
         try:
             mid = int(parts[1])
         except ValueError:
-            await meme_cmd.finish("id 必须是数字")
+            await _finish_card(meme_cmd, "表情包库", "id 必须是数字")
         ok = await meme_manager.delete(mid)
-        await meme_cmd.finish(f"已删除 #{mid}" if ok else f"未找到 #{mid}")
+        await _finish_card(meme_cmd, "表情包库", f"已删除 #{mid}" if ok else f"未找到 #{mid}")
 
     elif sub == "prune":
         result = await meme_manager.prune_all_topics()
         total = sum(result.values())
         detail = "，".join(f"{k}:{v}" for k, v in sorted(result.items()) if v)
-        await meme_cmd.finish(f"已淘汰 {total} 张" + (f"（{detail}）" if detail else ""))
+        await _finish_card(meme_cmd, "表情包库", f"已淘汰 {total} 张" + (f"（{detail}）" if detail else ""))
 
     else:
-        await meme_cmd.finish("用法：/meme stats | /meme forget <id> | /meme prune")
+        await _finish_card(meme_cmd, "表情包库", "用法：/meme stats | /meme forget <id> | /meme prune")

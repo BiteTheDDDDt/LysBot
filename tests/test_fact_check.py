@@ -56,5 +56,6 @@ class FactCheckTests(unittest.IsolatedAsyncioTestCase):
         messages = run.await_args.args[0]
         self.assertIn("指定主题", messages[-1].content)
         self.assertTrue(any(row.is_reference and "被引用的说法" in row.content for row in messages))
-        send.assert_awaited_once_with("查证结论")
+        send.assert_awaited_once()
+        self.assertEqual([segment.type for segment in send.await_args.args[0]], ["image"])
         self.assertEqual(record.await_args.kwargs["assistant_text"], "查证结论")

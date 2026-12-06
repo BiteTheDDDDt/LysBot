@@ -74,9 +74,10 @@ async def _plan_chat_request(bot, event, *, group_id, is_direct, **kwargs) -> Op
         return None
 
 
-async def _send_research_progress(bot, event, text, user_id, group_id):
+async def _send_research_progress(bot, event, text, user_id, group_id, *, payload=None):
     ensure_send_allowed(group_id)
-    receipt = await _deliver_agent_reply(text, str(text), lambda: bot.send(event, str(text)), bot=bot, group_id=group_id)
+    receipt = await _deliver_agent_reply(text, str(text), lambda: bot.send(event, str(text) if payload is None else payload),
+                                         bot=bot, group_id=group_id)
     await memory_manager.add_message(0 if group_id else user_id, "assistant", "[检索进展，非最终结论] " + text, group_id, model_spec=getattr(text, "model_spec", None))
     return receipt
 
