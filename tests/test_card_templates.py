@@ -12,7 +12,7 @@ from PIL import Image, ImageDraw
 nonebot.init()
 
 from src.plugins.llm_chat.card_templates import build_card, render_card, usage_models
-from src.plugins.llm_chat.card_renderer import render_command_pages, render_small_card, save_card_image
+from src.plugins.llm_chat.card_renderer import render_command_pages, save_card_image
 from src.plugins.llm_chat import commands
 
 
@@ -34,14 +34,6 @@ STATS = {
 
 
 class CardTemplateTests(unittest.TestCase):
-    def test_small_card_is_compact_and_grows_for_more_text(self):
-        short = render_small_card("今日人品", "49分，运气先帮你点了确认")
-        long = render_small_card("今日人品", "\n".join(f"第 {i} 行短评" for i in range(12)))
-        with Image.open(BytesIO(short)) as image, Image.open(BytesIO(long)) as expanded:
-            self.assertEqual(image.size, (480, 392))
-            self.assertEqual(expanded.width, image.width)
-            self.assertGreater(expanded.height, image.height)
-
     def test_command_report_paginates_and_renders_valid_png(self):
         pages = render_command_pages("系统状态", "\n".join(f"模型配置 {i}" for i in range(60)))
         self.assertEqual(len(pages), 3)

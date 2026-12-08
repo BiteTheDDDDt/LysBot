@@ -163,30 +163,6 @@ def render_command_pages(title: str, text: str) -> list[bytes]:
     ]
 
 
-def render_small_card(title: str, text: str) -> bytes:
-    """Render a near-square card for a single short update."""
-    width, inset = 480, 48
-    title_font, body_font = _get_font(42, True), _get_font(29)
-    measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-    title_lines = wrap_card_text(title, title_font, width - 2 * inset, measure)
-    body_lines = wrap_card_text(text.strip(), body_font, width - 2 * inset, measure)
-    content_height = len(title_lines) * 52 + 28 + len(body_lines) * 42
-    height = max(392, content_height + 2 * inset)
-    image = _paint_editorial_background(height, width=width)
-    _draw_translucent_panel(image, (24, 24, width - 24, height - 24), accent=ACCENT_CYAN)
-    draw = ImageDraw.Draw(image)
-    y = (height - content_height) // 2
-    for line in title_lines:
-        draw.text((inset, y), line, font=title_font, fill=TEXT_PRIMARY)
-        y += 52
-    draw.rounded_rectangle((inset, y + 6, inset + 56, y + 10), radius=2, fill=ACCENT_VIOLET)
-    y += 28
-    for line in body_lines:
-        draw.text((inset, y), line, font=body_font, fill=TEXT_SECONDARY)
-        y += 42
-    return card_png(image.convert("RGB"))
-
-
 def save_card_image(image: Image.Image, directory: Path, prefix: str, group_id: int) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{prefix}_{int(group_id)}_{datetime.now():%Y%m%d_%H%M%S_%f}_{uuid.uuid4().hex[:8]}.png"
@@ -286,27 +262,27 @@ def _get_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFo
     return ImageFont.load_default()
 
 
-def _paint_editorial_background(total_height: int, *, width: int = SVG_WIDTH) -> Image.Image:
+def _paint_editorial_background(total_height: int) -> Image.Image:
     """Low-resolution aurora light, enlarged once; deterministic and inexpensive."""
-    small_width, height = width // 4, max(1, total_height // 4)
-    small = Image.new("RGB", (small_width, height))
+    width, height = SVG_WIDTH // 4, max(1, total_height // 4)
+    small = Image.new("RGB", (width, height))
     draw = ImageDraw.Draw(small)
     for y in range(height):
         t = y / max(1, height - 1)
         color = tuple(round(a * (1 - t) + b * t) for a, b in zip((220, 244, 238), (229, 223, 245)))
-        draw.line((0, y, small_width, y), fill=color)
+        draw.line((0, y, width, y), fill=color)
     glow = Image.new("RGBA", small.size)
     gd = ImageDraw.Draw(glow)
     for index, y in enumerate(range(-50, height, 210)):
-        x = -65 if index % 2 == 0 else small_width - 130
+        x = -65 if index % 2 == 0 else width - 130
         color = [(87, 215, 185, 120), (175, 140, 238, 100), (255, 212, 150, 95)][index % 3]
         gd.ellipse((x, y, x + 230, y + 200), fill=color)
     small = Image.alpha_composite(small.convert("RGBA"), glow.filter(ImageFilter.GaussianBlur(32)))
-    image = small.resize((width, total_height), Image.Resampling.BICUBIC)
+    image = small.resize((SVG_WIDTH, total_height), Image.Resampling.BICUBIC)
     facets = Image.new("RGBA", image.size)
     fd = ImageDraw.Draw(facets)
     for index, y in enumerate(range(0, total_height, 720)):
-        x = width - 290 if index % 2 == 0 else -80
+        x = 790 if index % 2 == 0 else -80
         fd.polygon([(x, y), (x + 255, y + 65), (x + 170, y + 360)], fill=(255, 255, 255, 65), outline=(255, 255, 255, 150), width=2)
         fd.polygon([(x + 255, y + 65), (x + 300, y + 300), (x + 170, y + 360)], fill=(116, 191, 198, 35))
         for dx, dy in [(40, 95), (210, 390)]:

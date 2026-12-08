@@ -485,10 +485,7 @@ async def handle_jrrp(event: MessageEvent, bot: Bot = None):
         addressing = QQAddressing(mention=user_id, candidates=(MessageTarget(None, user_id, "", names),))
         final_text = addressing.strip_repeated_mentions(final_text)
     try:
-        from .card_renderer import render_small_card
-
-        card = MessageSegment.image(await asyncio.to_thread(render_small_card, "今日人品", final_text))
-        await deliver_reply(response_text, final_text, lambda: jrrp_cmd.send(addressing.prefix() + card),
+        await deliver_reply(response_text, final_text, lambda: jrrp_cmd.send(addressing.text(final_text)),
                             bot=bot, group_id=group_id)
     except Exception as e:
         logger.warning(f"[jrrp] 发送回复失败 user={user_id} group={group_id}: {e}")

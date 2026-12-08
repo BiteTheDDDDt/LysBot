@@ -81,6 +81,6 @@ class JrrpPlanningTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('准备买车', saved[0].planning_result)
             self.assertIn('h:0:messages:81', saved[0].planning_result)
             self.assertIn('与聊天内容无因果关系', saved[0].planning_result)
-            self.assertEqual([segment.type for segment in send.await_args.args[0]], ['image'])
+            send.assert_awaited_once_with('49分，车还没买，预算先被你开跑了')
         finally:
             await adapter.client.close()

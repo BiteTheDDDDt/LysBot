@@ -40,10 +40,15 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
             patch.object(commands, '_record_command_interaction', AsyncMock()) as record,
             patch('src.plugins.llm_chat.model_identity.update_group_card_for_response', AsyncMock()) as card,
             patch.object(commands.model_manager, 'run_turn', side_effect=generate),
-            patch.object(commands.jrrp_cmd, 'send', AsyncMock(return_value={'message_id': 99})),
+            patch.object(commands.jrrp_cmd, 'send', AsyncMock(return_value={'message_id': 99})) as send,
         ):
             bot = SimpleNamespace(self_id='42')
             await commands.handle_jrrp(event, bot)
+            message = send.await_args.args[0]
+            self.assertEqual(message[0].type, 'at')
+            self.assertEqual(message[0].data['qq'], '101')
+            self.assertTrue(all(segment.is_text() for segment in message[1:]))
+            self.assertEqual(message.extract_plain_text().strip(), '49，跟那个模型一样凑合用')
             self.assertEqual(card.await_args.args[2].model_spec, 'test:actual-fallback')
             self.assertIs(card.await_args.args[0], bot)
             self.assertEqual(record.await_args.kwargs['model_spec'], 'test:actual-fallback')
