@@ -77,7 +77,7 @@ def build_card(template, data, *, group_name, group_id, date_label, activity_tex
     if template == "briefing":
         member_heading, member_entries = briefing_member_section(data)
         if portrait is not None:
-            blocks.append(CardBlock("每日群像", image=portrait, accent=ACCENT_VIOLET))
+            blocks.append(CardBlock("梦中群像" if data.get("dream_motif") else "每日群像", image=portrait, accent=ACCENT_VIOLET))
         blocks.append(CardBlock(
             member_heading,
             [] if member_portraits is not None else member_entries,

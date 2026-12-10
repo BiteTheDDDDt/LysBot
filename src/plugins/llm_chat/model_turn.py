@@ -161,7 +161,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
                           for row in addressing.candidates], ensure_ascii=False)
         ))
     planning_messages = [*instructions, Message(role="system", content=(
-        PLANNING_STYLE + "\n较长任务可用 report_progress 告知已有发现或实际阻碍，不为进展拖延任务。"
+        PLANNING_STYLE + "\n涉及自己过去的看法时，可按话题检索本会话 role=assistant 的原话，结合先后和当时的回应理解变化。实际行动看回执。\n较长任务可用 report_progress 告知已有发现或实际阻碍，不为进展拖延任务。"
     ))]
     if runner.reply_policy and runner.reply_policy.scene == "fact_check":
         planning_messages.append(Message(role="system", content=(
@@ -177,6 +177,9 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
             planning_messages.append(Message(role="system", content=(
                 "本轮送达已选择转交任务。用一句话直接交代原请求，按需确认收话人和任务内容。"
             )))
+    from .memory import memory_manager
+    if runner.memory_path and session_id and (own := await memory_manager.self_perspective(session_id)):
+        background.append(Message(role="user", is_reference=True, content="你在本会话先后说过的原话："+own))
     if background:
         planning_messages.append(_planning_background(background))
     if runner.working_context:

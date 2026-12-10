@@ -78,6 +78,15 @@ class BriefingRenderTests(unittest.TestCase):
                     self.assertEqual(base64.b64decode(encoded), (root / path).read_bytes())
                 self.assertEqual(len(briefing._briefing_references("comic", 123, day)), 2)
 
+    def test_dream_is_creative_material_and_only_remembered_as_published_with_image(self):
+        motif = "铃铛变成了末班车的站牌"
+        card = {"dream_motif": motif, "portrait_status": "generated", "topics": ["末班车"]}
+        self.assertIn(motif, briefing.build_portrait_prompt(card))
+        self.assertIn("虚构", briefing.build_briefing_memory_text(card, sent_as="image"))
+        for delivery in ("text", "image_unconfirmed"):
+            self.assertNotIn(motif, briefing.build_briefing_memory_text(card, sent_as=delivery))
+        self.assertNotIn(motif, briefing.build_briefing_text(card))
+
     def test_portrait_budget_counts_serialization_and_preserves_scene(self):
         import json
         scene = '群友围着“2.0”音箱争论，另一人举起写有"-0.41%"的手机。'

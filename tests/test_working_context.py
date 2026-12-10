@@ -95,6 +95,28 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         found = await HistorySearch(self.manager._db_path).read("group_7", ids=["h:0:messages:1"])
         self.item = found["items"][0]
 
+    async def test_self_quotes_survive_change_of_listener_and_opinion(self):
+        from unittest.mock import AsyncMock
+        from src.plugins.llm_chat import memory
+        sid = "group_7"
+        with patch.object(config, "summary_threshold", 2), patch.object(config, "max_history_messages", 1), patch.object(
+            memory.model_manager, "chat", AsyncMock(return_value='{"summary":"起站名","memory_candidates":[],"self_candidates":[1,2]}')
+        ):
+            await self.manager.add_message(101, "assistant", "我选空站", 7, model_spec="test:a", timestamp="2026-12-01T12:00:00")
+            await self.manager.add_message(202, "user", "我更喜欢末铃", 7, sender_id=202)
+            await self.manager.add_message(202, "assistant", "听了你的故事，我改投末铃", 7, model_spec="test:b", timestamp="2026-12-02T12:00:00")
+            await self.manager._compress_history(sid)
+            await self.manager.add_message(303, "user", "最后投哪个", 7, sender_id=303)
+            await self.manager.add_message(303, "user", "昨天呢", 7, sender_id=303)
+            await self.manager._compress_history(sid)
+        notes = await self.manager.self_perspective(sid)
+        self.assertLess(notes.index("我选空站"), notes.index("我改投末铃"))
+        self.assertNotIn("我更喜欢", notes)
+        self.assertNotIn("改投", await self.manager.self_perspective(sid, before="2026-12-02"))
+        self.assertFalse(await self.manager.self_perspective("group_8"))
+        with patch.object(config, "persona_file", "another.toml"):
+            self.assertFalse(await self.manager.self_perspective(sid))
+
     async def asyncTearDown(self):
         await self.manager.close()
         MemoryManager._instance = None

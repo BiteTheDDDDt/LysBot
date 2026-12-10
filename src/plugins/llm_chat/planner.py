@@ -646,6 +646,8 @@ QQ表情: {'，'.join(faces or []) or '无'}
 {nearby}当前消息:
 {unsolicited_view(current_message) if proactive else current_message}
 """
+    if proactive and (own := await memory_manager.self_perspective(session_id)):
+        prompt += "\n你在本群先后说过的原话（供判断话题是否相关）：\n" + own
     if bot_self_id:
         prompt += f"\n你当前发言的 QQ 账号是 {bot_self_id}。"
         if group_id and len(ids := group_bot_ids(bot_self_id)) > 1:

@@ -102,6 +102,10 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
         )
     if "model_spec" not in message_detail_columns:
         await db.execute("ALTER TABLE messages_detail ADD COLUMN model_spec TEXT")
+    for field in ("self_persona", "self_quote"):
+        if field not in message_detail_columns:
+            await db.execute(f"ALTER TABLE messages_detail ADD COLUMN {field} TEXT")
+    await db.execute("CREATE INDEX IF NOT EXISTS idx_self_quotes ON messages_detail(session_id,self_persona,id DESC) WHERE self_quote IS NOT NULL")
     # 元数据 kv 表（迁移标记等）
     await db.execute("""
         CREATE TABLE IF NOT EXISTS kv_meta (
