@@ -1,4 +1,5 @@
 """事件处理器"""
+from .incoming import format_sender_name
 from .conversation import ensure_send_allowed, serialized_turn, session_key
 
 from nonebot import get_driver, on_request, on_notice, logger
@@ -16,15 +17,6 @@ def _is_superuser(user_id: int | str) -> bool:
     superusers = getattr(get_driver().config, "superusers", set()) or set()
     return str(user_id) in {str(uid) for uid in superusers}
 
-
-def _format_poke_sender_name(name: str, user_id: int) -> str:
-    """格式化戳一戳发送者名称"""
-    if not name:
-        return str(user_id)
-    name = name.strip()
-    if len(name) > 8:
-        return name[:8] + "..."
-    return name
 
 # 群请求处理器（包括群邀请和入群申请）
 group_req = on_request()
@@ -121,7 +113,7 @@ async def _handle_poke_chat(bot: Bot, user_id: int, group_id: int = None):
         try:
             member_info = await bot.get_group_member_info(group_id=group_id, user_id=user_id, no_cache=True)
             raw_name = member_info.get("card") or member_info.get("nickname") or str(user_id)
-            sender_name = _format_poke_sender_name(raw_name, user_id)
+            sender_name = format_sender_name(raw_name, fallback=str(user_id))
         except Exception as e:
             logger.warning(f"[poke] 获取群成员信息失败: {e}")
 

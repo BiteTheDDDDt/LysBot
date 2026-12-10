@@ -75,19 +75,30 @@ class IncomingMessageExpansionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(addressing.reply_to, event.message_id)
                 self.assertIsNone(addressing.mention)
 
+    def test_long_names_stay_distinct_in_model_requests(self):
+        from src.plugins.llm_chat.model_adapters import OpenAICompatibleAdapter
+
+        names = ["a" * 64 + "X", "a" * 64 + "Y"]
+        messages = [LLMMessage(role="user", content="在", name=name) for name in names]
+        messages[1].images = ["test"]
+        formatted = OpenAICompatibleAdapter._format_messages(None, messages)
+        self.assertNotEqual(formatted[0]["name"], formatted[1]["name"])
+        self.assertIn(names[0], formatted[0]["content"])
+        self.assertIn(names[1], formatted[1]["content"][0]["text"])
+
     async def test_direct_mentions_preserve_target_names_ids_and_spacing(self):
         event = make_event(Message([
             MessageSegment.at(999), MessageSegment.text("请问 "),
             MessageSegment.at(42), MessageSegment.text(" 你怎么看 "),
             MessageSegment.at("all"),
         ]))
-        bot = SimpleNamespace(call_api=AsyncMock(return_value={"card": "xxx_user"}))
+        bot = SimpleNamespace(call_api=AsyncMock(return_value={"card": "一二三四五六七八之后还有名字🌙"}))
         resolved = await resolve_incoming_message(bot, event)
         self.assertIn("@你(QQ:999)", resolved.plain_text)
-        self.assertIn("@xxx_user(QQ:42)", resolved.plain_text)
+        self.assertIn("@一二三四五六七八之后还有名字🌙(QQ:42)", resolved.plain_text)
         self.assertIn("@全体成员", resolved.plain_text)
         self.assertNotIn("@你", resolved.response_text)
-        self.assertIn("请问 @xxx_user(QQ:42)", resolved.response_text)
+        self.assertIn("请问 @一二三四五六七八之后还有名字🌙(QQ:42)", resolved.response_text)
         bot.call_api.assert_awaited_once_with("get_group_member_info", group_id=456, user_id=42)
 
     async def test_mention_lookup_failure_keeps_id_and_does_not_drop_literal_at_text(self):

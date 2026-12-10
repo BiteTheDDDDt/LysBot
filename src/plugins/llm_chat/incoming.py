@@ -15,15 +15,9 @@ from nonebot import logger
 from nonebot.adapters.onebot.v11 import Bot, Message, MessageEvent
 
 
-def format_sender_name(name: str) -> str:
-    """格式化发送者名称，防止过长的诗句或提问干扰上下文"""
-    if not name:
-        return "未知用户"
-    name = name.strip()
-    if len(name) > 8:
-        # 截断过长的名字
-        return name[:8] + "..."
-    return name
+def format_sender_name(name: str, fallback: str = "未知用户") -> str:
+    return (name or "").strip() or fallback
+
 
 @dataclass
 class ResolvedIncomingMessage:

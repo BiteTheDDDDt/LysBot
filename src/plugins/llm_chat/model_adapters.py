@@ -129,15 +129,17 @@ class OpenAICompatibleAdapter(ModelAdapter):
             msg_dict = {"role": msg.role}
             if hasattr(msg, "reasoning_details") and msg.reasoning_details:
                 msg_dict["reasoning_details"] = msg.reasoning_details
+            text = msg.content
             if msg.name:
-                safe_name = re.sub(r"[^a-zA-Z0-9_-]", "", msg.name)
-                if not safe_name or safe_name != msg.name:
+                if re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", msg.name):
+                    msg_dict["name"] = msg.name
+                else:
                     name_hash = hashlib.md5(msg.name.encode("utf-8")).hexdigest()[:8]
                     msg_dict["name"] = f"user_{name_hash}"
-                else:
-                    msg_dict["name"] = safe_name[:64]
+                    if msg.role == "user" and msg.name not in text:
+                        text = f"【发言人：{msg.name}】\n{text}"
             if msg.images:
-                content = [{"type": "text", "text": msg.content}]
+                content = [{"type": "text", "text": text}]
                 for img in msg.images:
                     content.append({
                         "type": "image_url",
@@ -145,7 +147,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
                     })
                 msg_dict["content"] = content
             else:
-                msg_dict["content"] = msg.content
+                msg_dict["content"] = text
             formatted.append(msg_dict)
         return formatted
 
