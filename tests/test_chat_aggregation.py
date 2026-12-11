@@ -113,7 +113,7 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
     async def test_merged_text_reply_uses_first_message_user_context(self):
         first = self._pending_message(42, "甲", "第一条")
         second = self._pending_message(84, "乙", "第二条")
-        bot = SimpleNamespace(send=AsyncMock())
+        bot = SimpleNamespace(send=AsyncMock(return_value={"message_id": 700}))
         finalize_turn = AsyncMock(return_value=False)
         add_message = AsyncMock()
 
@@ -149,7 +149,7 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
         event = self._pending_message(42, "甲", "发张图").event
         followups.answered(99, "晚饭吃什么？", direct=True)
         self.addCleanup(followups.windows.pop, 99, None)
-        bot = SimpleNamespace(send=AsyncMock())
+        bot = SimpleNamespace(send=AsyncMock(return_value={"message_id": 700}))
         with (patch("src.plugins.llm_chat.tools.get_last_sent_image", return_value={"model": "test"}),
               patch.object(chat.memory_manager, "add_message", AsyncMock())):
             await chat._finish_response_turn(bot, event, 42, 99, direct=True, response="天空换成什么颜色？",

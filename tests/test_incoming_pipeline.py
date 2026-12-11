@@ -44,7 +44,7 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.patches.enter_context(patch.object(chat.proactive_manager, 'try_proactive', AsyncMock(return_value=False)))
         self.patches.enter_context(patch.object(chat, 'download_images_as_base64', AsyncMock(side_effect=lambda urls: [(url, 'c3ludGhldGljLWltYWdl') for url in urls])))
         self.patches.enter_context(patch.object(chat.model_manager, 'analyze_image_for_meme', AsyncMock(return_value={'description': '一只猫', 'is_meme': False})))
-        self.bot = SimpleNamespace(call_api=AsyncMock(return_value={'messages': [{'sender': {'nickname': '甲', 'user_id': 1}, 'content': '转发中的实际内容'}]}), send=AsyncMock())
+        self.bot = SimpleNamespace(call_api=AsyncMock(return_value={'messages': [{'sender': {'nickname': '甲', 'user_id': 1}, 'content': '转发中的实际内容'}]}), send=AsyncMock(return_value={"message_id": 700}))
         self.tasks, self.gates = ([], [])
         followups.windows.pop(self.group_id, None)
         self.db = await self.manager._get_db()

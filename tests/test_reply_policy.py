@@ -147,7 +147,7 @@ class ReplyContextTests(unittest.IsolatedAsyncioTestCase):
             "parts": [{"type": "text"}, {"type": "text"}],
         }, "reply")
         policy = select_reply_policy(["你来试试，一次发多句"], decision=decision)
-        send = AsyncMock()
+        send = AsyncMock(return_value={"message_id": 101})
         delivered = await send_response_turn(
             text=clean_response("第一条。\n第二条。", preserve_paragraphs=policy.detailed),
             decision=decision, planned_meme=None, reply_policy=policy,
@@ -159,7 +159,7 @@ class ReplyContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(delivered.text_for_memory, "第一条\n第二条")
 
     async def test_ordinary_group_chat_splits_two_sentences_despite_one_text_slot(self):
-        send = AsyncMock()
+        send = AsyncMock(return_value={"message_id": 101})
         decision = PlannerDecision(parts=[ReplyPart("text")])
         result = await send_response_turn(
             text="这也太快了。刚打开就卖完了", decision=decision,
@@ -170,7 +170,7 @@ class ReplyContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.text_for_memory, "这也太快了\n刚打开就卖完了")
 
     async def test_group_chat_honors_final_one_message_delivery(self):
-        send = AsyncMock()
+        send = AsyncMock(return_value={"message_id": 101})
         text = "这也太快了。刚打开就卖完了"
         await send_response_turn(
             text=text, decision=PlannerDecision(parts=[ReplyPart("text")]),
@@ -180,7 +180,7 @@ class ReplyContextTests(unittest.IsolatedAsyncioTestCase):
         send.assert_awaited_once_with(text, text)
 
     async def test_private_short_reply_does_not_split_on_newline(self):
-        send = AsyncMock()
+        send = AsyncMock(return_value={"message_id": 101})
         await send_response_turn(
             text="第一句\n第二句", decision=PlannerDecision(parts=[ReplyPart("text")]),
             planned_meme=None, send_text=send, delay_range=(0, 0),
@@ -269,7 +269,7 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_poke_participation_can_silence_or_poke_without_text_generation(self):
         for action in ("silent", "wait", "poke"):
             with self.subTest(action=action):
-                bot = SimpleNamespace(send_group_msg=AsyncMock(), get_group_member_info=AsyncMock(return_value={}))
+                bot = SimpleNamespace(send_group_msg=AsyncMock(return_value={"message_id": 101}), get_group_member_info=AsyncMock(return_value={}))
                 decision = PlannerDecision(action=action, parts=[])
                 with patch("src.plugins.llm_chat.planner.plan_chat_action", AsyncMock(return_value=decision)) as judge, \
                      patch("src.plugins.llm_chat.planner.execute_planned_side_effect", AsyncMock(return_value=tools.ToolDeliveryResult("戳一戳已发送给 42", "sent"))) as poke, \
@@ -296,7 +296,7 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
                     action="reply" if meme_only else "poke", poke_target_id="84",
                     parts=[ReplyPart("meme", "开心") if meme_only else ReplyPart("text")],
                 )
-                bot = SimpleNamespace(send_group_msg=AsyncMock(), get_group_member_info=AsyncMock(return_value={}))
+                bot = SimpleNamespace(send_group_msg=AsyncMock(return_value={"message_id": 101}), get_group_member_info=AsyncMock(return_value={}))
                 meme = {"id": 1, "description": "开心招手"}
                 tools.set_meme_context(group_id=99, user_id=42, bot=bot)
                 async def send_meme(*args, **kwargs):
@@ -355,7 +355,7 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
             events._poke_inflight.clear()
 
     async def test_group_poke_reply_has_no_at_segment(self):
-        bot = SimpleNamespace(send_group_msg=AsyncMock(), get_group_member_info=AsyncMock(return_value={}))
+        bot = SimpleNamespace(send_group_msg=AsyncMock(return_value={"message_id": 101}), get_group_member_info=AsyncMock(return_value={}))
         with patch("src.plugins.llm_chat.planner.plan_chat_action", AsyncMock(return_value=PlannerDecision(action="reply"))), \
              patch.object(context_builder, "build_context_messages", AsyncMock(return_value=[])), \
              patch.object(chat.memory_manager, "get_history", AsyncMock(return_value=[])), \
@@ -374,7 +374,7 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
         tools.clear_image_context()
 
     async def test_sent_turn_memory_contains_only_bounded_text(self):
-        sender = AsyncMock()
+        sender = AsyncMock(return_value={"message_id": 101})
         turn = await send_response_turn(text="只接这一句。后面是模型多说的。", decision=None,
                                         planned_meme=None, send_text=sender)
         sender.assert_awaited_once_with("只接这一句。后面是模型多说的", "只接这一句。后面是模型多说的")
@@ -389,7 +389,7 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
             model_text = "1. 检查电源。\n2. 重启设备。\n结论：先排查供电。" if detailed else "先重启试试。然后可以检查其他地方。"
             context = AsyncMock(return_value=[])
             saved = AsyncMock()
-            bot = SimpleNamespace(send=AsyncMock())
+            bot = SimpleNamespace(send=AsyncMock(return_value={"message_id": 101}))
             with patch.object(chat.memory_manager, "get_history", AsyncMock(return_value=[])), \
                  patch.object(chat.memory_manager, "get_session_model", return_value="test-model"), \
                  patch.object(chat.memory_manager, "add_message", saved), \
@@ -420,7 +420,7 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
             event = SimpleNamespace(get_plaintext=lambda: "笑死")
             decision = PlannerDecision(parts=[ReplyPart("meme", "funny")])
             meme = {"id": 1, "topic": "funny"}
-            bot = SimpleNamespace(send=AsyncMock())
+            bot = SimpleNamespace(send=AsyncMock(return_value={"message_id": 101}))
             with (
                 patch.object(chat.memory_manager, "get_history", AsyncMock(return_value=[])),
                 patch.object(chat.memory_manager, "get_session_model", return_value="test-model"),
@@ -447,7 +447,7 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_single_delivery_uses_planner_mode_and_retains_paragraphs(self):
         event = SimpleNamespace(get_plaintext=lambda: "看看这个")
         context, saved = AsyncMock(return_value=[]), AsyncMock()
-        bot = SimpleNamespace(send=AsyncMock())
+        bot = SimpleNamespace(send=AsyncMock(return_value={"message_id": 101}))
         with patch.object(chat.memory_manager, "get_history", AsyncMock(return_value=[])), \
              patch.object(chat.memory_manager, "get_session_model", return_value="test-model"), \
              patch.object(chat.memory_manager, "add_message", saved), \
@@ -463,7 +463,7 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_media_followup_guard_preserves_media_memory(self):
         for kind in ["voice", "image"]:
-            sender, saved = AsyncMock(), AsyncMock()
+            sender, saved = AsyncMock(return_value={"message_id": 101}), AsyncMock()
             get_tool = f"get_last_sent_{kind}"
             finalize = getattr(chat, f"_finalize_{kind}_tool_turn")
             with patch.object(tools, get_tool, return_value={"text": "语音本体不缩短", "prompt": "图片本体不缩短"}), \
@@ -475,7 +475,7 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("再解释", saved.await_args.args[2])
 
     async def test_poke_delivery_and_memory_use_short_scene(self):
-        bot = SimpleNamespace(send_private_msg=AsyncMock())
+        bot = SimpleNamespace(send_private_msg=AsyncMock(return_value={"message_id": 101}))
         context, saved = AsyncMock(return_value=[]), AsyncMock()
         with patch("src.plugins.llm_chat.planner.plan_chat_action", AsyncMock(return_value=PlannerDecision(action="reply"))), \
              patch.object(context_builder, "build_context_messages", context), \

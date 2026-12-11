@@ -52,7 +52,7 @@ class ReplyPresentationTests(unittest.IsolatedAsyncioTestCase):
             for detailed in (False, True):
                 with self.subTest(batch=batch, detailed=detailed):
                     decision = PlannerDecision(reply_mode='detailed' if detailed else 'sentence')
-                    bot, saved = SimpleNamespace(send=AsyncMock()), AsyncMock()
+                    bot, saved = SimpleNamespace(send=AsyncMock(return_value={"message_id": 101})), AsyncMock()
                     with (
                         patch.object(chat.memory_manager, 'get_history', AsyncMock(return_value=[])),
                         patch.object(chat.memory_manager, 'get_session_model', return_value='test-model'),
@@ -81,7 +81,7 @@ class ReplyPresentationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_expanded_one_slot_sends_two_complete_paragraphs(self):
         text = clean_response('核心结论。\n\n第一条依据。\n第二条依据。', preserve_paragraphs=True)
-        send = AsyncMock()
+        send = AsyncMock(return_value={"message_id": 101})
         result = await send_response_turn(text=text,
             decision=PlannerDecision(parts=[ReplyPart('text')]), planned_meme=None,
             reply_policy=DETAILED_REPLY, send_text=send, delay_range=(0, 0))
@@ -114,7 +114,7 @@ class ReplyPresentationTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(manager, '_chat_impl', side_effect=call) as calls:
                 result = await manager.run_turn([models.Message('user', '查一下模型定价')], reply_policy=policy)
             self.assertEqual(calls.call_count, 2)
-            send = AsyncMock()
+            send = AsyncMock(return_value={"message_id": 101})
             delivered = await send_response_turn(text=clean_response(str(result), preserve_paragraphs=policy.detailed),
                 decision=PlannerDecision(parts=[ReplyPart('text')]), planned_meme=None,
                 reply_policy=policy, send_text=send, delay_range=(0, 0))

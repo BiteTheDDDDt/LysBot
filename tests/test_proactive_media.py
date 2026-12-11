@@ -25,7 +25,7 @@ class ProactiveMediaTests(unittest.IsolatedAsyncioTestCase):
                 manager = proactive.ProactiveManager()
                 response = ChatResponse("这个位置我看不清\n\n图可以再发一次吗")
                 response.agent_run = SimpleNamespace(should_reply=True, requested_image_from=42, deliver=deliver)
-                receipts = [RuntimeError("发送失败") if part == failed_part else {} for part in (1, 2)]
+                receipts = [RuntimeError("发送失败") if part == failed_part else {"message_id": part} for part in (1, 2)]
                 bot = SimpleNamespace(self_id=999, send_group_msg=AsyncMock(side_effect=receipts))
                 decision = PlannerDecision(parts=[ReplyPart("text"), ReplyPart("text")])
                 with (
@@ -126,7 +126,7 @@ class ProactiveMediaTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_proactive_image_gets_send_context_and_finishes_without_retry(self):
         manager = proactive.ProactiveManager()
-        bot = SimpleNamespace(self_id='999', send_group_msg=AsyncMock())
+        bot = SimpleNamespace(self_id='999', send_group_msg=AsyncMock(return_value={"message_id": 789}))
 
         async def generate_media(*args, **kwargs):
             context = tools._image_context.get()
