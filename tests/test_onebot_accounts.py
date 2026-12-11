@@ -79,6 +79,27 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(get_service_bot(), self.main if ready else None)
             await self.assert_business_access(self.main, ready)
 
+    async def test_exclusive_group_uses_its_member_and_shared_group_has_one_owner(self):
+        from src.onebot_accounts import owned_group_lists
+        await self.accounts.observe(self.bots, 0)
+        routed = [(bot.self_id, g["group_id"]) async for bot, groups in owned_group_lists(self.bots) for g in groups]
+        self.assertEqual(routed, [("11", 1), ("11", 2), ("22", 3)])
+        await account_events(self.spare, message(3))
+        await self.adapter._call_api(self.spare, "send_group_msg", group_id=3, message="ok")
+        await self.adapter._call_api(self.spare, "get_msg", message_id=100)
+        with self.assertRaises(RuntimeError):
+            await self.adapter._call_api(self.spare, "send_private_msg", user_id=33)
+        with self.assertRaises(IgnoredException):
+            await account_events(self.spare, message(2))
+        self.main.get_group_list.side_effect = RuntimeError("timeout")
+        await self.accounts.observe(self.bots, 61)
+        self.assertTrue(self.accounts.can_serve(self.spare, 3))
+        self.main.get_group_list.side_effect = None
+        self.main.get_group_list.return_value.append({"group_id": 3})
+        await self.accounts.observe(self.bots, 122)
+        self.assertTrue(self.accounts.can_serve(self.main, 3))
+        self.assertFalse(self.accounts.can_serve(self.spare, 3))
+
     async def test_switch_after_grace_and_keep_owner_after_restart(self):
         await self.accounts.observe(self.bots, 0)
         self.main.get_status.return_value = {"online": False}
@@ -94,7 +115,7 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(get_service_bot(), self.spare)
         self.assertFalse(self.accounts.owns("11", 2))
         self.assertTrue(self.accounts.can_serve(self.spare, 2))
-        self.assertFalse(self.accounts.can_serve(self.spare, 3))
+        self.assertTrue(self.accounts.can_serve(self.spare, 3))
         await self.assert_business_access(self.spare, True)
         await self.assert_business_access(self.main, False)
         self.spare.get_status.return_value = {"online": False}
@@ -111,7 +132,7 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.accounts.status("11"), expected)
                 self.assertEqual(self.accounts.active, "11")
                 self.assertIsNone(get_service_bot())
-                self.spare.get_group_list.assert_not_awaited()
+                self.assertFalse(self.accounts.can_serve(self.spare, 2))
         self.main.get_status.return_value = {"online": False}
         await self.accounts.observe(self.bots, 240)
         self.assertTrue(self.accounts.can_serve(self.spare, 2))
@@ -125,7 +146,7 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.accounts.status("11"), "degraded")
             self.assertIsNone(get_service_bot())
             await self.assert_business_access(self.main, False)
-        self.spare.get_group_list.assert_not_awaited()
+        self.assertTrue(self.accounts.can_serve(self.spare, 3))
 
     async def test_first_online_account_serves_until_preferred_is_ready(self):
         self.bots.pop("11")
@@ -138,7 +159,7 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
         await self.accounts.observe(self.bots, 10)
         self.assertEqual(self.accounts.active, "11")
         self.assertFalse(self.accounts.awaiting_preferred)
-        self.assertFalse(self.accounts.can_serve(self.main, 1))
+        self.assertTrue(self.accounts.can_serve(self.main, 1))
 
     async def test_forced_offline_during_startup_membership_lookup_prevents_takeover(self):
         async def read_groups(**kwargs):

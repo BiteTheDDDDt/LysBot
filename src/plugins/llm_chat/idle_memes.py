@@ -2,7 +2,7 @@
 import time
 from datetime import datetime
 
-from src.onebot_accounts import active_bots as get_bots
+from src.onebot_accounts import group_service_bots as get_bots, owned_group_lists
 from nonebot import logger, require
 
 from .config import config
@@ -103,16 +103,8 @@ async def share_idle_meme(bot, group_id):
 async def check_idle_groups():
     if not config.enable_proactive or not config.idle_meme_enabled:
         return
-    bots = list(get_bots().values())
-    if not bots:
-        return
-    bot = bots[0]
-    try:
-        groups = await bot.get_group_list()
-    except Exception as error:
-        logger.warning(f"[idle_meme] group list unavailable: {type(error).__name__}")
-        return
-    for group in groups:
+    routed = [(bot, group) async for bot, groups in owned_group_lists(get_bots()) for group in groups]
+    for bot, group in routed:
         try:
             await share_idle_meme(bot, int(group["group_id"]))
         except Exception as error:

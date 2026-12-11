@@ -10,7 +10,7 @@ from io import BytesIO
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
-from src.onebot_accounts import active_bots as get_bots
+from src.onebot_accounts import group_service_bots as get_bots, owned_group_lists
 from nonebot import logger
 from nonebot import require
 from PIL import Image, ImageOps
@@ -554,20 +554,14 @@ async def _send_daily_briefing_impl(
         logger.warning("[每日简报] 当前没有可用的 Bot 实例")
         return
 
-    bot = list(bots.values())[0]  # 获取第一个有效 Bot
-
-    try:
-        groups = await bot.get_group_list()
-    except Exception as e:
-        logger.error(f"[每日简报] 获取群列表失败: {e}")
-        return
+    routed = [(bot, group) async for bot, groups in owned_group_lists(bots) for group in groups]
 
     # 获取过去24小时的时间戳
     window_end = datetime.combine(target_date, time(hour=hour, minute=minute))
     cutoff_time = window_end - timedelta(hours=24)
     avatar_cache: dict[int, bytes | None] = {}
 
-    for group_info in groups:
+    for bot, group_info in routed:
         group_id = group_info.get("group_id")
         if not group_id:
             continue

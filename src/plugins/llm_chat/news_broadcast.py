@@ -11,7 +11,7 @@ from typing import Optional
 from urllib.parse import urlparse
 
 import httpx
-from src.onebot_accounts import active_bots as get_bots
+from src.onebot_accounts import group_service_bots as get_bots, owned_group_lists
 from nonebot import logger, require
 from PIL import Image
 
@@ -1098,14 +1098,9 @@ async def _send_daily_news_broadcast_impl(
     if not bots:
         logger.warning("[新闻播报] 当前没有可用的 Bot 实例")
         return
-    bot = list(bots.values())[0]
-    try:
-        groups = await bot.get_group_list()
-    except Exception as error:
-        logger.error(f"[新闻播报] 获取群列表失败: {error}")
-        return
-    logger.info(f"[新闻播报] 开始处理待播报简报: reason={reason}")
-    await run_daily_news_broadcast(bot, groups, now=effective_now)
+    async for bot, groups in owned_group_lists(bots):
+        await run_daily_news_broadcast(bot, groups, now=effective_now)
+
 
 
 _news_run_lock = asyncio.Lock()

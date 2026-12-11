@@ -15,6 +15,7 @@ from nonebot.exception import IgnoredException
 from nonebot.message import event_preprocessor
 
 
+_event_group = ContextVar("onebot_event_group", default=None)
 _sending_account_alert = ContextVar("sending_account_alert", default=False)
 
 
@@ -54,6 +55,7 @@ class Accounts:
             raise ValueError("Configure two different numeric ONEBOT_PRIMARY_QQ and ONEBOT_STANDBY_QQ")
         self.active = primary
         self.groups = set()
+        self.memberships = {}
         self._sessions: dict[str, AccountSession] = {}
         self._observe_lock = asyncio.Lock()
         self.connections_changed = asyncio.Event()
@@ -71,6 +73,7 @@ class Accounts:
             if self.enabled and state["pair"] == [primary, standby]:
                 self.active = state["active"]
                 self.groups = set(state["groups"])
+                self.memberships = {k: set(v) for k, v in state.get("memberships", {}).items()}
                 self.cutover = state["cutover"]
                 self.pending = state["pending"]
                 self.awaiting_preferred = state.get("awaiting_preferred", False)
@@ -85,6 +88,7 @@ class Accounts:
                 dict(
                     pair=[self.primary, self.standby],
                     active=self.active,
+                    memberships={k: sorted(v) for k, v in self.memberships.items()},
                     groups=sorted(self.groups),
                     blocked=sorted(self.blocked),
                     cutover=self.cutover,
@@ -152,6 +156,15 @@ class Accounts:
             return False
         if not self.enabled:
             return True
+        if self.status(self.active) == AccountStatus.BLOCKED:
+            return False
+        if group is not None and self.active in self.memberships:
+            gid = int(group)
+            if gid in self.memberships[self.active]:
+                return account == self.active
+            other = self.standby if self.active == self.primary else self.primary
+            if gid in self.memberships.get(other, ()):
+                return account == other
         return account == self.active and (not self.cutover or group is None or int(group) in self.served)
 
     def is_current(self, bot):
@@ -178,6 +191,8 @@ class Accounts:
         status = await probe_status(bot)
         # Connection changes and offline notices supersede an outstanding probe.
         if self._sessions.get(bot.self_id) is session:
+            if status == AccountStatus.ONLINE and session.status != status:
+                self.next_refresh = 0
             self._sessions[bot.self_id] = AccountSession(bot, status)
 
     async def _memberships(self, account):
@@ -203,11 +218,18 @@ class Accounts:
                 self.groups = self.served = groups
                 self.awaiting_preferred = True
                 self.save()
-        if self.status(self.active) == AccountStatus.ONLINE and not self.cutover and now >= self.next_refresh:
+        if now >= self.next_refresh and any(self.status(key) == AccountStatus.ONLINE for key in (self.primary, self.standby)):
             self.next_refresh = now + 60
-            groups = await self._memberships(self.active)
-            if groups is not None and groups != self.groups:
-                self.groups = self.served = groups
+            changed = False
+            for key in (self.primary, self.standby):
+                groups = await self._memberships(key)
+                if groups is not None and self.memberships.get(key) != groups:
+                    self.memberships[key] = groups
+                    changed = True
+            if not self.cutover and self.active in self.memberships and self.groups != self.memberships[self.active]:
+                self.groups = self.served = self.memberships[self.active]
+                changed = True
+            if changed:
                 self.save()
         other = self.standby if self.active == self.primary else self.primary
         prefer = self.awaiting_preferred and other == self.primary
@@ -280,6 +302,28 @@ def group_bot_ids(self_id):
     return (current,) if current else ()
 
 
+def group_service_bots():
+    return {key: bot for key, bot in get_bots().items() if accounts.is_online(bot)
+            and (not accounts.enabled or key in (accounts.primary, accounts.standby))}
+
+
+async def owned_group_lists(bots):
+    seen = set()
+    for account, bot in bots.items():
+        try:
+            groups = await bot.get_group_list()
+        except Exception as exc:
+            logger.warning(f"读取后台任务群列表失败: {type(exc).__name__}")
+            continue
+        owned = []
+        for group in groups:
+            gid = group.get("group_id")
+            if gid and gid not in seen and accounts.owns(account, gid):
+                owned.append(group)
+                seen.add(gid)
+        yield bot, owned
+
+
 def active_bots():
     return {key: bot for key, bot in get_bots().items() if accounts.can_serve(bot)}
 
@@ -299,6 +343,7 @@ async def account_events(bot: Bot, event: Event):
         ))
     ):
         raise IgnoredException("event outside service account ownership")
+    _event_group.set((bot, group) if group is not None else None)
 
 
 class AccountAdapter(Adapter):
@@ -317,6 +362,9 @@ class AccountAdapter(Adapter):
         if api not in {"get_status", "get_login_info"} and not accounts.can_serve(bot, data.get("group_id")):
             alert = (api == "send_private_msg" and _sending_account_alert.get()
                      and str(data.get("user_id")) == os.getenv("MASTER_QQ"))
-            if not (accounts.is_online(bot) and (api == "get_group_list" or alert)):
+            context = _event_group.get()
+            group_read = (api in {"get_msg", "get_forward_msg", "get_image"} and context
+                          and context[0] is bot and accounts.can_serve(bot, context[1]))
+            if not (accounts.is_online(bot) and (api == "get_group_list" or group_read or alert)):
                 raise RuntimeError("action outside available service account")
         return await super()._call_api(bot, api, **data)
