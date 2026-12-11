@@ -8,7 +8,8 @@ from nonebot import logger, require
 from .config import PERSONA_PROMPT, config
 from .models import Message, model_manager
 from .agent_runner import deliver_reply
-from .delivery import is_definite_send_failure
+from . import followups
+from .delivery import has_message_receipt, is_definite_send_failure
 from .utils import clean_response
 from .response_safety import INVALID_REPLY
 from .reply_policy import enforce_reply_budget
@@ -100,8 +101,9 @@ async def share_idle_meme(bot, group_id):
             if is_definite_send_failure(error):
                 await _record_idle_state(db, group_id, previous_human, last_delivery)
             raise
-        if not isinstance(receipt, dict) or receipt.get("message_id") is None:
+        if not has_message_receipt(receipt):
             return False
+        followups.record_delivery(group_id, text, receipt)
         await memory_manager.add_message(0, "assistant", text, group_id, model_spec=getattr(response, "model_spec", None))
         proactive_manager.mark_just_spoke(group_id)
         return True
@@ -133,7 +135,9 @@ async def share_idle_meme(bot, group_id):
                 await _record_idle_state(db, group_id, previous_human, last_delivery)
             logger.info(f"[idle_meme] group={group_id} delivery={status}: {result[:100]}")
             return False
-        await memory_manager.add_message(0, "assistant", format_sent_meme_for_memory(sent), group_id)
+        text = format_sent_meme_for_memory(sent)
+        followups.record_delivery(group_id, text, sent)
+        await memory_manager.add_message(0, "assistant", text, group_id)
         proactive_manager.mark_just_spoke(group_id)
         return True
     finally:

@@ -144,13 +144,10 @@ async def restore_context(run):
                 if result.get("status") != "ok" or not result.get("items"):
                     continue
                 fresh = result["items"][0]
-                if old.get("content_hash") and old["content_hash"] != fresh.get("content_hash"):
-                    continue
-                checked[ref] = {
-                    **fresh, "read_state": "original", "context_origin_at": old.get("context_origin_at", updated),
-                }
+                checked[ref] = {**fresh, "read_state": "original"}
             fresh = checked[ref]
-            if fresh:
+            # Each saved turn may have seen a different revision of this same message.
+            if fresh and (not old.get("content_hash") or old["content_hash"] == fresh.get("content_hash")):
                 sources.append({"id": ref, "kind": fresh.get("kind"), "excerpt": fresh.get("excerpt", "")[:900]})
         attempts = [
             call.get("function", {}) for message in state.get("transcript", [])
@@ -181,7 +178,8 @@ async def restore_context(run):
             note["identity"] = None
         for ref in included:
             if ref in checked:
-                run.evidence.setdefault(ref, checked[ref])
+                run.evidence.setdefault(ref, {**checked[ref],
+                    "context_origin_at": evidence.get(ref, {}).get("context_origin_at", updated)})
         notes.append(note)
         remaining -= len(json.dumps(note, ensure_ascii=False))
     if notes:

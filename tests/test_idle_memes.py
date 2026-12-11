@@ -15,6 +15,7 @@ from src.plugins.llm_chat.planner import PlannerDecision, ReplyPart
 
 class IdleMemeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(patch.object(idle.followups, "windows", {}))
         self.db = await aiosqlite.connect(':memory:')
         self.addAsyncCleanup(self.db.close)
         await self.db.execute('CREATE TABLE memes(id INTEGER PRIMARY KEY, topic TEXT)')
@@ -46,6 +47,7 @@ class IdleMemeTests(unittest.IsolatedAsyncioTestCase):
     async def test_successful_idle_send_is_persistent_and_not_repeated_without_humans(self):
         self.assertTrue(await idle.share_idle_meme(self.bot, 98765))
         self.assertFalse(await idle.share_idle_meme(self.bot, 98765))
+        self.assertIsNotNone(idle.followups.quoted_anchor(98765, 2))
         self.pick.assert_awaited_once_with(None, meme_kind='joke')
         self.assertFalse(self.send.await_args.kwargs['allow_reply'])
         self.remember.assert_awaited_once()
@@ -90,6 +92,7 @@ class IdleMemeTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await idle.share_idle_meme(self.bot, 98765))
             self.assertFalse(await idle.share_idle_meme(self.bot, 98765))
         self.assertIn("梦里画过铃", render.await_args.args[0][-1].content)
+        self.assertIsNotNone(idle.followups.quoted_anchor(98765, 8))
         self.bot.send_group_msg.assert_awaited_once()
         self.pick.assert_not_awaited()
 

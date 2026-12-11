@@ -53,7 +53,7 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(card.await_args.args[0], bot)
             self.assertEqual(record.await_args.kwargs['model_spec'], 'test:actual-fallback')
         try:
-            self.assertTrue(followups.active(7) is not None)
+            self.assertIsNotNone(followups.quoted_anchor(7, 99))
             next_run = self.runner()
             await restore_context(next_run)
             note = json.loads(next_run.working_context.split('\n', 1)[1])[0]
@@ -296,6 +296,21 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
             payload = json.loads(r.working_context.split("\n", 1)[1])
             self.assertIsNone(payload[0]["identity"])
             self.assertEqual(payload[0]["sources"], [])
+
+    async def test_shared_message_id_is_checked_against_each_turns_version(self):
+        ref = "h:0:messages:1"
+        for stale_first in (False, True):
+            with self.subTest(stale_first=stale_first):
+                await self.db.execute("DELETE FROM agent_runs")
+                await self.save("stale", age=0 if stale_first else 5, item={**self.item, "content_hash": "obsolete"})
+                await self.save("current", age=5 if stale_first else 0)
+                run = self.runner()
+                await restore_context(run)
+                notes = {note["run_id"]: note for note in json.loads(run.working_context.split("\n", 1)[1])}
+                self.assertFalse(notes["stale"]["sources"])
+                self.assertIsNone(notes["stale"]["identity"])
+                self.assertEqual(notes["current"]["sources"][0]["id"], ref)
+                self.assertEqual(notes["current"]["identity"]["status"], "verified")
 
     async def test_context_is_bounded_and_inherited_evidence_keeps_original_expiry(self):
         for i in range(5):

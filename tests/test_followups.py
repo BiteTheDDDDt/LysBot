@@ -97,7 +97,7 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
                     window = followups.active(7)
                 event = SimpleNamespace(group_id=7, user_id=55, self_id=999, to_me=False, message=Message(message), get_plaintext=lambda: message, sender=SimpleNamespace(card='甲', nickname='甲'))
                 resolved = chat.ResolvedIncomingMessage(plain_text=message)
-                bot = SimpleNamespace(send=AsyncMock())
+                bot = SimpleNamespace(send=AsyncMock(return_value={"message_id": 51}))
 
                 def stored_message(_user_id, role, content, *args, **kwargs):
                     return LLMMessage(role=role, content=content, source_id=1)

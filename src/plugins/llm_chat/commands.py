@@ -470,14 +470,14 @@ async def handle_jrrp(event: MessageEvent, bot: Bot = None):
 
     addressing = QQAddressing(reply_to=getattr(event, "message_id", None) if group_id else None)
     try:
-        await deliver_reply(response_text, final_text, lambda: jrrp_cmd.send(addressing.text(final_text)),
-                            bot=bot, group_id=group_id)
+        receipt = await deliver_reply(response_text, final_text, lambda: jrrp_cmd.send(addressing.text(final_text)),
+                                      bot=bot, group_id=group_id)
     except Exception as e:
         logger.warning(f"[jrrp] 发送回复失败 user={user_id} group={group_id}: {e}")
         return
 
     if group_id:
-        followups.answered(group_id, final_text, direct=True)
+        followups.record_delivery(group_id, final_text, receipt)
     try:
         await _record_command_interaction(
             event=event,
@@ -539,11 +539,10 @@ async def _investigate_recent(bot: Bot, event: MessageEvent, topic: str):
     if not text:
         return
     card = await _command_card("调查真相", text)
-    await deliver_reply(response, text, lambda: dczx_cmd.send(card),
-                        bot=bot, group_id=group_id)
+    receipt = await deliver_reply(response, text, lambda: dczx_cmd.send(card), bot=bot, group_id=group_id)
     if group_id:
         proactive_manager.mark_just_spoke(group_id)
-        followups.answered(group_id, text, direct=True)
+        followups.record_delivery(group_id, text, receipt)
     await _record_command_interaction(event=event, user_text=request, assistant_text=text,
                                       sender_name=sender_name, model_spec=getattr(response, "model_spec", None))
 

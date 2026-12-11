@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
-from nonebot.adapters.onebot.v11 import Adapter
+from nonebot.adapters.onebot.v11 import Adapter, Bot, GroupMessageEvent, Message, MessageSegment
 from nonebot.adapters.onebot.v11.exception import ActionFailed
 from nonebot.exception import IgnoredException
 
@@ -86,7 +86,8 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(routed, [("11", 1), ("11", 2), ("22", 3)])
         await account_events(self.spare, message(3))
         await self.adapter._call_api(self.spare, "send_group_msg", group_id=3, message="ok")
-        await self.adapter._call_api(self.spare, "get_msg", message_id=100)
+        with self.assertRaises(RuntimeError):
+            await self.adapter._call_api(self.spare, "get_msg", message_id=100)
         with self.assertRaises(RuntimeError):
             await self.adapter._call_api(self.spare, "send_private_msg", user_id=33)
         with self.assertRaises(IgnoredException):
@@ -99,6 +100,41 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
         await self.accounts.observe(self.bots, 122)
         self.assertTrue(self.accounts.can_serve(self.main, 3))
         self.assertFalse(self.accounts.can_serve(self.spare, 3))
+
+    async def test_native_reply_uses_exclusive_group_owner_during_adapter_preprocessing(self):
+        self.adapter.driver = Mock(config=Mock(nickname=set()))
+        spare = Bot(self.adapter, "22")
+        self.bots["22"] = spare
+        with patch.object(Adapter, "bot_connect"):
+            self.adapter.bot_connect(spare)
+        self.wire.side_effect = lambda bot, api, **kwargs: {
+            "get_status": {"online": True},
+            "get_group_list": [{"group_id": 2}, {"group_id": 3}],
+            "get_msg": {"time": 1, "message_type": "group", "message_id": 99, "real_id": 99,
+                        "sender": {"user_id": 22}, "message": "原话"},
+        }[api]
+        await self.accounts.observe(self.bots, 0)
+        self.wire.reset_mock()
+
+        def reply(group):
+            content = Message([MessageSegment.reply(99), MessageSegment.text("接上句")])
+            return GroupMessageEvent(time=1, self_id=22, post_type="message", sub_type="normal",
+                                     group_id=group, user_id=33, message_type="group", message_id=100,
+                                     message=content, original_message=content.copy(), raw_message=str(content),
+                                     font=0, sender={"user_id": 33})
+
+        with patch("nonebot.adapters.onebot.v11.bot.handle_event", new_callable=AsyncMock) as dispatch:
+            await spare.handle_event(reply(2))
+            self.wire.assert_not_awaited()
+            dispatch.assert_not_awaited()
+            event = reply(3)
+            await spare.handle_event(event)
+            self.wire.assert_awaited_once_with(spare, "get_msg", message_id=99)
+            dispatch.assert_awaited_once_with(spare, event)
+            self.assertTrue(event.to_me)
+            self.assertEqual(event.reply.message_id, 99)
+        with self.assertRaises(RuntimeError):
+            await self.adapter._call_api(spare, "get_msg", message_id=99)
 
     async def test_failover_then_preferred_recovers_after_restart(self):
         await self.accounts.observe(self.bots, 0)

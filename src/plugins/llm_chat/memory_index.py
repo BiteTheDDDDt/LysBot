@@ -583,13 +583,19 @@ class MemoryIndex:
 
     def _activate_if_complete(self):
         with connect(self.path, operation="memory_index._activate_if_complete") as db:
+            active = dict(db.execute(
+                "SELECT key,value FROM kv_meta WHERE key IN ('memory_active_embedding','memory_active_chunk')"
+            ))
+            if active.get("memory_active_embedding") == self.version and active.get("memory_active_chunk") == CHUNK_VERSION:
+                return
             db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM memory_index_jobs LIMIT 1").fetchone():
+                return
             incomplete = db.execute(
                 "SELECT 1 FROM memory_items WHERE chunk_version=? AND (vector_version<>? OR vector_hash<>content_hash) LIMIT 1",
                 (CHUNK_VERSION, self.version),
             ).fetchone()
-            jobs = db.execute("SELECT 1 FROM memory_index_jobs LIMIT 1").fetchone()
-            if not incomplete and not jobs:
+            if not incomplete:
                 db.execute(
                     "INSERT OR REPLACE INTO kv_meta(key,value) VALUES('memory_active_embedding',?)", (self.version,)
                 )

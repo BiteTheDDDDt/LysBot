@@ -19,6 +19,41 @@ class CaseRegressions(unittest.IsolatedAsyncioTestCase):
         tools.clear_image_context()
         tools.clear_voice_context()
 
+    def test_restore_only_confirmed_text_from_older_runs(self):
+        state = {"actions": {
+            "legacy": {"status": "sent", "text": "旧记录"},
+            "empty": {"status": "sent", "text": "回执是空对象", "receipt": {}},
+            "none": {"status": "sent", "text": "回执是空值", "receipt": None},
+            "delivered": {"status": "sent", "text": "有消息编号", "receipt": {"message_id": -42}},
+        }}
+        self.assertEqual(agent_runner.confirmed_reply(state), "旧记录\n有消息编号")
+
+    async def test_missing_text_receipt_is_unknown_and_not_retried(self):
+        send = AsyncMock(return_value={})
+        run = agent_runner.AgentRunner("group_17")
+        for _ in range(2):
+            with self.assertRaises(agent_runner.DeliveryUncertain):
+                await run.deliver("回答", send)
+        send.assert_awaited_once()
+        self.assertEqual(next(iter(run.actions.values()))["status"], "unknown")
+        self.assertEqual(agent_runner.confirmed_reply({"actions": run.actions}), "")
+
+    async def test_post_send_timeout_keeps_media_receipt_before_tool_returns(self):
+        run = agent_runner.AgentRunner("group_17")
+        run.authorized_media_tool = "generate_image"
+        token = agent_runner.current_run.set(run)
+        try:
+            async def describe_after_delivery(*_):
+                await agent_runner.record_tool_delivery("sent", {"message_id": 5})
+                self.assertTrue(run.media_delivered)
+                raise TimeoutError("description timed out")
+
+            result = await run.execute("generate_image", '{"prompt":"一只鸽子"}', describe_after_delivery)
+            self.assertEqual(json.loads(result), {"delivery_status": "sent", "receipt": {"message_id": 5}})
+            self.assertEqual(next(iter(run.actions.values()))["status"], "sent")
+        finally:
+            agent_runner.current_run.reset(token)
+
     async def test_media_output_plan_authorizes_image_through_run_turn(self):
         from src.plugins.llm_chat.planner import PlannerDecision, ReplyPart
 

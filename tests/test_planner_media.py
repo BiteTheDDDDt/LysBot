@@ -57,6 +57,27 @@ class PlannerMediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(intro.data["text"], "这是第一版")
         self.assertEqual(image[0].type, "image")
 
+    async def test_slow_intro_leaves_time_to_send_ready_image(self):
+        import asyncio
+        from types import SimpleNamespace
+        from src.plugins.llm_chat import agent_runner
+        from src.plugins.llm_chat.delivery import deliver_media
+
+        bot = SimpleNamespace(send_private_msg=AsyncMock(return_value={"message_id": 61}))
+        run = agent_runner.AgentRunner("private_101")
+        run.render_media_intro = lambda: asyncio.sleep(10)
+        token = agent_runner.current_run.set(run)
+        try:
+            with patch.object(run, "remaining", return_value=0.01):
+                status, _ = await asyncio.wait_for(
+                    deliver_media(bot, group_id=None, user_id=101, media_type="image", data=b"image"), 1,
+                )
+            self.assertEqual(status, "sent")
+            bot.send_private_msg.assert_awaited_once()
+            self.assertEqual(bot.send_private_msg.await_args.kwargs["message"][0].type, "image")
+        finally:
+            agent_runner.current_run.reset(token)
+
     async def test_group_addressing_resolves_only_candidates_shown_to_planner(self):
         from src.plugins.llm_chat.proactive import proactive_manager
 

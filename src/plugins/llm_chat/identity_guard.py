@@ -15,7 +15,7 @@ from .memory_index import connect
 from .retrieval import HistorySearch
 
 UNCERTAIN = "现有原话尚未证实称呼和账号的对应关系"
-HISTORY_TOOLS = {"recall_history", "read_history", "query_history"}
+MESSAGE_REF = re.compile(r"h:\d+:messages:\d+")
 
 
 def _accounts(path, sid, items):
@@ -49,27 +49,34 @@ def _accounts(path, sid, items):
     return accounts, by_name
 
 
-async def verify_identity(run, draft, backend, client, kwargs):
+def review_sources(evidence, draft):
+    # Explicitly cited sources and reread originals take precedence over broad
+    # recall hits. Resolve every reference against the current run before use.
+    originals = (item for item in reversed(evidence.values()) if item.get("read_state") == "original")
+    leads = sorted(
+        (item for item in evidence.values() if item.get("read_state") != "original"),
+        key=lambda item: ("QQ:" in item.get("excerpt", ""), "[引用回复]" in item.get("excerpt", "")),
+        reverse=True,
+    )
+    available = dict.fromkeys(
+        ref for item in (*originals, *leads) for ref in item.get("source_ids", [])
+        if isinstance(ref, str) and MESSAGE_REF.fullmatch(ref)
+    )
+    cited = (ref for ref in MESSAGE_REF.findall(draft) if ref in available)
+    return tuple(dict.fromkeys((*cited, *available)))[:12]
+
+
+async def verify_identity(run, draft, backend, client, kwargs, *, refs=None):
     from .model_types import _extract_openai_usage
 
     run.identity_verdict = {"status": "insufficient"}
     if not run.memory_path or run.remaining() < 4:
         return UNCERTAIN, {}
-    # Prefer messages containing relationships over isolated mentions. The
-    # actual content is reread; cached excerpts only select candidate handles.
-    leads = sorted(
-        run.evidence.values(),
-        key=lambda i: ("QQ:" in i.get("excerpt", ""), "[引用回复]" in i.get("excerpt", "")),
-        reverse=True,
-    )
-    refs = list(
-        dict.fromkeys(
-            ref for item in leads for ref in item.get("source_ids", []) if re.fullmatch(r"h:\d+:messages:\d+", ref)
-        )
-    )[:12]
+    if refs is None:
+        refs = review_sources(run.evidence, draft)
     if not refs:
         return UNCERTAIN, {}
-    read = await HistorySearch(run.memory_path).read(run.session_id, ids=refs, limit=12)
+    read = await HistorySearch(run.memory_path).read(run.session_id, ids=list(refs), limit=12)
     if read.get("status") != "ok":
         return UNCERTAIN, {}
     originals = [i for i in read.get("items", []) if i.get("kind") == "messages" and i.get("role") == "user"]
@@ -100,7 +107,6 @@ async def verify_identity(run, draft, backend, client, kwargs):
                 "possible_related_accounts": sorted(candidates),
             }
         )
-        run.evidence[item["id"]] = item
     if not evidence:
         return UNCERTAIN, {}
     prompt = (
@@ -154,6 +160,7 @@ async def verify_identity(run, draft, backend, client, kwargs):
     except (ValueError, TypeError, AttributeError, IndexError):
         return UNCERTAIN, usage
     await run.validate_scope()
+    run.evidence.update((item["id"], item) for item in originals if item["id"] in cited)
     run.identity_verdict = {
         "status": "verified",
         "person_id": uid,

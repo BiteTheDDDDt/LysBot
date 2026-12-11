@@ -5,6 +5,7 @@ from itertools import count
 import json
 
 from .config import config
+from .delivery import has_message_receipt
 
 
 @dataclass
@@ -85,6 +86,11 @@ def answered(group, text, *, direct, closed=False, anchor_id=None, message_ids=(
             previous.message_ids = tuple(message_ids)
     matches[anchor_id] = previous or Window(expires, text[:600], tuple(message_ids), requested_image_from)
     windows[group] = matches
+
+
+def record_delivery(group, text, receipt):
+    if has_message_receipt(receipt):
+        answered(group, text, direct=True, message_ids=(int(receipt["message_id"]),))
 
 
 def context(group, records=None):

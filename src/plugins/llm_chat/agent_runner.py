@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 
 from .config import config
+from .delivery import has_message_receipt
 from .logging_setup import general_logger
 from .response_safety import INVALID_REPLY, is_tool_call_text
 
@@ -64,7 +65,10 @@ class DeliveryUncertain(RuntimeError):
 async def record_tool_delivery(status, receipt):
     run, key = current_run.get(), _current_action.get()
     if run is not None and key in run.actions:
-        run.actions[key].update(status="sent" if status == "sent" else "unknown", receipt=receipt)
+        action = run.actions[key]
+        action.update(status="sent" if status == "sent" else "unknown", receipt=receipt)
+        if action.get("name") in MEDIA_TOOLS:
+            run.media_delivered = True
         await run.checkpoint()
 
 
@@ -335,9 +339,11 @@ class AgentRunner:
             if isinstance(error, asyncio.CancelledError):
                 raise
             raise DeliveryUncertain("发送结果未知，已保留记录且不自动重发") from error
-        self.actions[key].update(
-            status="sent", receipt=receipt if isinstance(receipt, (dict, str, int, type(None))) else str(receipt)
-        )
+        if not has_message_receipt(receipt):
+            self.actions[key]["status"] = "unknown"
+            await self.checkpoint()
+            raise DeliveryUncertain("QQ 未返回消息编号，投递结果未知")
+        self.actions[key].update(status="sent", receipt=receipt)
         await self.checkpoint()
         return receipt
 
@@ -557,10 +563,12 @@ class AgentRunner:
                         _current_action.reset(token)
         except asyncio.TimeoutError:
             if name not in READ_TOOLS:
-                if self.actions[key]["status"] != "sent":
-                    self.actions[key]["status"] = "unknown"
+                action = self.actions[key]
+                if action["status"] == "sent":
+                    return json.dumps({"delivery_status": "sent", "receipt": action.get("receipt")})
+                action["status"] = "unknown"
                 await self.checkpoint()
-            return json.dumps({"status": "unavailable", "error": {"code": "tool_timeout", "retryable": True}})
+            return json.dumps({"status": "unavailable", "error": {"code": "tool_timeout", "retryable": name in READ_TOOLS}})
         except BaseException:
             if name not in READ_TOOLS:
                 if self.actions[key]["status"] != "sent":
@@ -736,15 +744,16 @@ class AgentRunner:
                         continue
                     if tools_enabled and self.session_id.startswith("group_") and not media_attempted_during_call:
                         from .conversation_style import unpack_plan
-                        from .identity_guard import verify_identity
+                        from .identity_guard import review_sources, verify_identity
 
                         proposed = unpack_plan(message.content or "")
                         if proposed and (self.identity_question or (proposed["verify_group_identity"] and proposed["response_mode"] != "social")):
                             self.identity_question = True
-                            if identity_evidence != set(self.evidence):
-                                identity_observation, usage = await verify_identity(self, proposed["content"], backend, client, kwargs)
+                            refs = review_sources(self.evidence, proposed["content"])
+                            if identity_evidence != frozenset(refs):
+                                identity_observation, usage = await verify_identity(self, proposed["content"], backend, client, kwargs, refs=refs)
                                 accumulated_usage = _add_usage(accumulated_usage, usage)
-                                identity_evidence = set(self.evidence)
+                                identity_evidence = frozenset(refs)
                                 if ((self.identity_verdict or {}).get("status") == "insufficient"
                                         and kwargs.get("tools") and tool_round < max_tool_rounds):
                                     formatted.append({"role": "assistant", "content": message.content})
@@ -869,7 +878,7 @@ class AgentRunner:
                     formatted.append(observation)
                     self.transcript.append(observation)
 
-                    media_sent_this_round = image_was_sent_this_round() or voice_was_sent_this_round()
+                    media_sent_this_round = self.media_delivered or image_was_sent_this_round() or voice_was_sent_this_round()
                     media_sent_during_call = media_sent_during_call or media_sent_this_round
                     self.media_delivered |= media_sent_this_round
 
@@ -922,7 +931,7 @@ class AgentRunner:
             error.usage = accumulated_usage
             raise
         except Exception as e:
-            if media_sent_during_call:
+            if media_sent_during_call or (tools_enabled and self.media_delivered):
                 # Never retry the whole model fallback chain after the QQ media
                 # has already been sent; doing so could generate a duplicate.
                 log.warning(f"[adapter] 媒体已发送但最终收尾失败，保留媒体并返回空文字: {e}")
@@ -1034,7 +1043,9 @@ async def deliver_reply(response,text,send, *, bot=None, group_id=None):
         runner = getattr(response, "agent_run", None)
         receipt = await runner.deliver(text, transport) if runner else await transport()
         # Recovered receipts and ambiguous sends must not change the current card.
-        if sent and text and isinstance(receipt, dict) and receipt.get("message_id") is not None:
+        if not has_message_receipt(receipt):
+            raise DeliveryUncertain("QQ 未返回消息编号，投递结果未知")
+        if sent and text:
             await update_group_card_for_response(bot, group_id, response)
         return receipt
 
@@ -1044,4 +1055,6 @@ def confirmed_reply(state):
     return "\n".join(
         action["text"] for action in (state.get("actions") or {}).values()
         if action.get("status") == "sent" and isinstance(action.get("text"), str)
+        # Older records without a receipt field only recorded a delivery status.
+        and ("receipt" not in action or has_message_receipt(action["receipt"]))
     )

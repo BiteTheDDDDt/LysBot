@@ -692,6 +692,12 @@ class SearchStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("fts_backend_unavailable", found["warnings"])
         self.assertTrue(found["items"])
 
+    async def test_active_embedding_poll_does_not_write_again(self):
+        with connect(self.manager._db_path) as reader:
+            before = reader.execute("PRAGMA data_version").fetchone()[0]
+            await asyncio.to_thread(self.index._activate_if_complete)
+            self.assertEqual(reader.execute("PRAGMA data_version").fetchone()[0], before)
+
     async def test_embedding_rebuild_keeps_old_version_until_all_items_are_ready(self):
         from scripts.agentic_search_ops import snapshot as operation_snapshot
 

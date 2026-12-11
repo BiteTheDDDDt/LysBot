@@ -90,12 +90,13 @@ class ModelIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('上游未确认', labels[2])
 
     async def test_only_new_confirmed_text_delivery_updates_card(self):
-        from src.plugins.llm_chat.agent_runner import deliver_reply
+        from src.plugins.llm_chat.agent_runner import DeliveryUncertain, deliver_reply
         response = SimpleNamespace(model_spec='test:actual')
         bot = SimpleNamespace(self_id='42')
         with patch.object(model_identity, 'update_group_card_for_response', AsyncMock()) as update:
             for receipt in [None, {}, {'status': 'ok'}]:
-                await deliver_reply(response, '回答', AsyncMock(return_value=receipt), bot=bot, group_id=7)
+                with self.assertRaises(DeliveryUncertain):
+                    await deliver_reply(response, '回答', AsyncMock(return_value=receipt), bot=bot, group_id=7)
             with self.assertRaises(RuntimeError):
                 await deliver_reply(response, '回答', AsyncMock(side_effect=RuntimeError('failed')), bot=bot, group_id=7)
             response.agent_run = SimpleNamespace(deliver=AsyncMock(return_value={'message_id': 9}))

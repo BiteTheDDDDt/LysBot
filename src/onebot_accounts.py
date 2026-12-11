@@ -10,7 +10,7 @@ from enum import StrEnum
 from pathlib import Path
 
 from nonebot import get_bots, logger
-from nonebot.adapters.onebot.v11 import Adapter, Bot, Event
+from nonebot.adapters.onebot.v11 import Adapter, Bot, Event, MessageEvent
 from nonebot.exception import IgnoredException
 from nonebot.message import event_preprocessor
 
@@ -324,28 +324,43 @@ def active_bots():
     return {key: bot for key, bot in get_bots().items() if accounts.can_serve(bot)}
 
 
+def accepts_event(bot, event):
+    return accounts.can_serve(bot, getattr(event, "group_id", None)) and (
+        not accounts.enabled or (
+            getattr(event, "user_id", None) not in (int(accounts.primary), int(accounts.standby))
+            and event.time > accounts.cutover
+        )
+    )
+
+
 @event_preprocessor
 async def account_events(bot: Bot, event: Event):
     if getattr(event, "notice_type", None) == "bot_offline":
         accounts.forced_offline(bot.self_id)
     elif getattr(event, "notice_type", None) == "bot_status" and getattr(event, "sub_type", None) == "offline":
         accounts.session_offline(bot)
-    group = getattr(event, "group_id", None)
-    if event.post_type != "meta_event" and (
-        not accounts.can_serve(bot, group)
-        or (accounts.enabled and (
-            getattr(event, "user_id", None) in (int(accounts.primary), int(accounts.standby))
-            or event.time <= accounts.cutover
-        ))
-    ):
+    if event.post_type != "meta_event" and not accepts_event(bot, event):
         raise IgnoredException("event outside service account ownership")
-    _event_group.set((bot, group) if group is not None else None)
 
 
 class AccountAdapter(Adapter):
     def bot_connect(self, bot):
         super().bot_connect(bot)
         accounts.connection_opened(bot)
+        # OneBot constructs Bot directly and resolves native replies before NoneBot preprocessors.
+        handle_event = bot.handle_event
+
+        async def handle_scoped_event(event):
+            if isinstance(event, MessageEvent) and not accepts_event(bot, event):
+                return
+            group = getattr(event, "group_id", None)
+            token = _event_group.set((bot, group) if group is not None else None)
+            try:
+                await handle_event(event)
+            finally:
+                _event_group.reset(token)
+
+        bot.handle_event = handle_scoped_event
 
     def bot_disconnect(self, bot):
         if self.bots.get(bot.self_id) is bot:

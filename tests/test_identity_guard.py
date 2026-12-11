@@ -85,6 +85,32 @@ class IdentityGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("tools", sent)
         self.assertEqual(self.run.identity_verdict["person_id"], "20202")
 
+    async def test_cited_and_reread_originals_survive_a_full_page_of_unrelated_hits(self):
+        for msg_id in range(10, 25):
+            text = f"第{msg_id}条闲聊 @WrongBot(QQ:30303)"
+            await self.db.execute(
+                "INSERT INTO messages_detail(id,session_id,role,name,sender_id,content,timestamp) VALUES(?,?,?,?,?,?,?)",
+                (msg_id, "group_7", "user", "甲", 10101, text, "2026-09-01T10:00:00"),
+            )
+            ref = f"h:0:messages:{msg_id}"
+            self.run.evidence[ref] = {"source_ids": [ref], "excerpt": text, "read_state": "excerpt"}
+        await self.db.commit()
+        await self.lead()
+        self.assertEqual(json.loads(await self.verify())["person_id"], "20202")
+        self.run.evidence["h:0:messages:1"]["read_state"] = "excerpt"
+        answer, _ = await verify_identity(
+            self.run, "证据为 h:0:messages:1", self.backend, None, {},
+        )
+        self.assertEqual(json.loads(answer)["person_id"], "20202")
+
+    async def test_addressed_hit_takes_priority_over_plain_mentions_on_a_full_page(self):
+        from src.plugins.llm_chat.identity_guard import review_sources
+
+        evidence = {i: {"source_ids": [f"h:0:messages:{i}"], "excerpt": "今天提到了R姐"}
+                    for i in range(1, 15)}
+        evidence[14]["excerpt"] = "@RiverFox(QQ:20202) R姐要这个吗"
+        self.assertEqual(review_sources(evidence, "R姐是谁")[0], "h:0:messages:14")
+
     async def test_reply_target_resolves_to_account_without_hardcoded_alias(self):
         await self.lead("h:0:messages:4")
         self.run.step.return_value = response(

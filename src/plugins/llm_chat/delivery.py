@@ -21,6 +21,10 @@ IMAGE_REJECTION_DETAILS = {
 }
 
 
+def has_message_receipt(receipt):
+    return isinstance(receipt, dict) and receipt.get("message_id") is not None
+
+
 async def deliver_once(send, *, session_id=None):
     """Return the receipt status or propagate an explicit OneBot rejection."""
     try:
@@ -31,7 +35,7 @@ async def deliver_once(send, *, session_id=None):
             raise
         logger.warning(f"[投递] 回执未确认，不自动重发: {type(error).__name__}: {error}")
         return "unconfirmed", None
-    if not isinstance(receipt, dict) or receipt.get("message_id") is None:
+    if not has_message_receipt(receipt):
         return "unconfirmed", None
     return "sent", receipt
 
@@ -55,14 +59,18 @@ async def deliver_media(bot, *, group_id, user_id, media_type, data, caption: st
     run = current_run.get()
     if run and run.render_media_intro:
         from .memory import memory_manager
+        from .network_retry import remaining_retry_budget
         from .response_safety import INVALID_REPLY
         try:
-            intro, response = await run.render_media_intro()
-            if intro and intro != INVALID_REPLY.rstrip("。"):
-                receipt = await deliver_reply(response, intro, lambda: send(MessageSegment.text(intro)), bot=bot, group_id=group_id)
-                if isinstance(receipt, dict) and receipt.get("message_id") is not None:
-                    await memory_manager.add_message(0 if group_id else user_id, "assistant", intro, group_id,
-                                                     model_spec=getattr(response, "model_spec", None))
+            # The artifact is ready. Give its QQ send the existing delivery budget.
+            intro_budget = min(run.remaining(), remaining_retry_budget()) - config.delivery_timeout
+            async with asyncio.timeout(max(0, intro_budget)):
+                intro, response = await run.render_media_intro()
+                if intro and intro != INVALID_REPLY.rstrip("。"):
+                    receipt = await deliver_reply(response, intro, lambda: send(MessageSegment.text(intro)), bot=bot, group_id=group_id)
+                    if has_message_receipt(receipt):
+                        await memory_manager.add_message(0 if group_id else user_id, "assistant", intro, group_id,
+                                                         model_spec=getattr(response, "model_spec", None))
         except Exception as error:
             logger.warning(f"[投递] 媒体前文字未完成，继续投递已准备的媒体: {type(error).__name__}")
     try:
