@@ -63,7 +63,6 @@ class Accounts:
         self.pending = []
         self.down_since = None
         self.next_refresh = 0
-        self.awaiting_preferred = False
         self.served = set()
         self.outage_reported = False
         if path.exists():
@@ -76,7 +75,6 @@ class Accounts:
                 self.memberships = {k: set(v) for k, v in state.get("memberships", {}).items()}
                 self.cutover = state["cutover"]
                 self.pending = state["pending"]
-                self.awaiting_preferred = state.get("awaiting_preferred", False)
                 self.served = set(state.get("served", self.groups))
                 self.outage_reported = state.get("outage_reported", False)
 
@@ -93,7 +91,6 @@ class Accounts:
                     blocked=sorted(self.blocked),
                     cutover=self.cutover,
                     pending=self.pending,
-                    awaiting_preferred=self.awaiting_preferred,
                     served=sorted(self.served),
                     outage_reported=self.outage_reported,
                 ),
@@ -216,7 +213,6 @@ class Accounts:
             if groups:
                 self.active = self.standby
                 self.groups = self.served = groups
-                self.awaiting_preferred = True
                 self.save()
         if now >= self.next_refresh and any(self.status(key) == AccountStatus.ONLINE for key in (self.primary, self.standby)):
             self.next_refresh = now + 60
@@ -232,7 +228,7 @@ class Accounts:
             if changed:
                 self.save()
         other = self.standby if self.active == self.primary else self.primary
-        prefer = self.awaiting_preferred and other == self.primary
+        prefer = other == self.primary and self.status(other) == AccountStatus.ONLINE
         if self._disconnected(self.active):
             if self.down_since is None:
                 self.down_since = now
@@ -241,13 +237,13 @@ class Accounts:
         due = self.down_since is not None and now - self.down_since >= 90
         if (due or prefer) and self.status(self.active) != AccountStatus.BLOCKED:
             groups = await self._memberships(other)
-            if groups and (common := self.groups & groups):
+            if groups and (common := self.memberships.get(self.active, self.groups) & groups):
                 previous = self.active
+                self.memberships[other] = groups
                 self.active = other
                 self.served = common
                 self.cutover = int(time.time())
                 self.down_since = None
-                self.awaiting_preferred = False
                 reason = "首选账号就绪" if prefer else f"{previous} 已持续离线 90 秒"
                 self.notice(f"{reason}，QQ {other} 已接管群 " + "、".join(map(str, sorted(common))))
         unavailable = self.down_since is not None and now - self.down_since >= 90

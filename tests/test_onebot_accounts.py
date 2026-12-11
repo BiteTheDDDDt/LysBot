@@ -100,7 +100,7 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.accounts.can_serve(self.main, 3))
         self.assertFalse(self.accounts.can_serve(self.spare, 3))
 
-    async def test_switch_after_grace_and_keep_owner_after_restart(self):
+    async def test_failover_then_preferred_recovers_after_restart(self):
         await self.accounts.observe(self.bots, 0)
         self.main.get_status.return_value = {"online": False}
         for t in (1, 90):
@@ -110,7 +110,7 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
         self.spare.send_private_msg.assert_awaited_once()
         self.accounts = Accounts("11", "22", self.path)
         self.bind_accounts()
-        self.main.get_status.return_value = {"online": True}
+        self.main.get_status.return_value = {"online": True, "good": False}
         await self.accounts.observe(self.bots, 120)
         self.assertIs(get_service_bot(), self.spare)
         self.assertFalse(self.accounts.owns("11", 2))
@@ -118,11 +118,19 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.accounts.can_serve(self.spare, 3))
         await self.assert_business_access(self.spare, True)
         await self.assert_business_access(self.main, False)
-        self.spare.get_status.return_value = {"online": False}
+        self.main.get_status.return_value = {"online": True}
+        self.main.get_group_list.side_effect = TimeoutError
         await self.accounts.observe(self.bots, 150)
-        await self.accounts.observe(self.bots, 240)
+        self.assertIs(get_service_bot(), self.spare)
+        self.main.get_group_list.side_effect = None
+        await self.accounts.observe(self.bots, 155)
+        await self.accounts.observe(self.bots, 160)
         self.assertIs(get_service_bot(), self.main)
+        await self.assert_business_access(self.main, True)
+        await self.assert_business_access(self.spare, False)
         self.assertTrue(self.accounts.can_serve(self.main, 1))
+        self.assertTrue(self.accounts.can_serve(self.spare, 3))
+        self.main.send_private_msg.assert_awaited_once()
 
     async def test_startup_waits_for_connected_primary_with_unknown_or_degraded_status(self):
         for start, raw, expected in ((1, {}, "unknown"), (130, {"online": True, "good": False}, "degraded")):
@@ -158,7 +166,6 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
         self.bind_accounts()
         await self.accounts.observe(self.bots, 10)
         self.assertEqual(self.accounts.active, "11")
-        self.assertFalse(self.accounts.awaiting_preferred)
         self.assertTrue(self.accounts.can_serve(self.main, 1))
 
     async def test_forced_offline_during_startup_membership_lookup_prevents_takeover(self):
