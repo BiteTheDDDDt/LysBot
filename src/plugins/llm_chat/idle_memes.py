@@ -26,7 +26,8 @@ from nonebot_plugin_apscheduler import scheduler
 def quiet_enough(latest, human, previous_human, last_delivery, now):
     if not latest or not human or human == previous_human:
         return False
-    return (now - datetime.fromisoformat(latest).timestamp() >= config.idle_meme_threshold
+    return (datetime.fromisoformat(human).timestamp() > last_delivery
+            and now - datetime.fromisoformat(latest).timestamp() >= config.idle_meme_threshold
             and now - last_delivery >= config.idle_meme_cooldown)
 
 

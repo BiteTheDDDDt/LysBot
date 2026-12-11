@@ -185,7 +185,7 @@ class RuntimeConfig(Config):
     aggregation_max_messages: int = 5  # 单次聚合最多处理的消息数
     aggregation_max_wait_seconds: float = 15.0
     idle_meme_threshold: int = 1800
-    idle_meme_cooldown: int = 86400
+    idle_meme_cooldown: int = 8 * 60 * 60
     enable_reply_judge: bool = True  # 是否启用被动发言判断
     meme_max_per_topic: int = 100
 

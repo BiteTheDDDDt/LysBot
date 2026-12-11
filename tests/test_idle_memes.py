@@ -103,6 +103,17 @@ class IdleMemeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(idle.quiet_enough(old, old, None, now - 4000, now))
         self.assertFalse(idle.quiet_enough(None, None, None, 0, now))
 
+    def test_eight_hours_only_reopens_sharing_after_a_new_human_message(self):
+        sent = datetime(2026, 12, 10, 10).timestamp()
+        before = datetime.fromtimestamp(sent - 3600).isoformat()
+        after = datetime.fromtimestamp(sent + 60).isoformat()
+        ready = sent + 8 * 3600
+        self.assertFalse(idle.quiet_enough(after, None, None, 0, ready))
+        self.assertFalse(idle.quiet_enough(after, before, before, sent, ready + 86400))
+        self.assertFalse(idle.quiet_enough(after, before, None, sent, ready))
+        self.assertFalse(idle.quiet_enough(after, after, before, sent, ready - 1))
+        self.assertTrue(idle.quiet_enough(after, after, before, sent, ready))
+
     async def test_disabled_feature_does_not_fetch_groups(self):
         with patch.object(idle.config, 'idle_meme_enabled', False), \
              patch.object(idle, 'get_bots') as bots:
