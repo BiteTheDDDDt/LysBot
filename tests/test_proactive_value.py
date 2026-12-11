@@ -80,13 +80,15 @@ class ProactiveValueTests(unittest.IsolatedAsyncioTestCase):
         generate.assert_not_awaited()
         save.assert_awaited_once_with(0, "assistant", "我也一样", 7)
 
-    async def test_idle_plan_is_one_standalone_joke_or_silence(self):
+    async def test_idle_plan_allows_one_joke_one_text_or_silence(self):
         decision = await self.plan({"action": "reply", "parts": [{"type": "meme"}]}, trigger_kind="idle")
         self.assertEqual((decision.action, decision.meme_part.type, decision.meme_topic), ("reply", "meme", ""))
         decision = await self.plan({"action": "silent"}, trigger_kind="idle")
         self.assertEqual(decision.action, "silent")
+        decision = await self.plan({"action": "reply", "parts": [{"type": "text"}]}, trigger_kind="idle")
+        self.assertEqual(decision.text_part_count, 1)
         with self.assertRaises(ValueError):
-            await self.plan({"action": "reply", "parts": [{"type": "text"}]}, trigger_kind="idle")
+            await self.plan({"action": "reply", "parts": [{"type": "voice"}]}, trigger_kind="idle")
 
     async def test_generation_receives_same_policy(self):
         with (

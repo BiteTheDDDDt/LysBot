@@ -706,6 +706,27 @@ class MemoryManager:
             rows = await cursor.fetchall()
         return "\n".join(f"[{when} messages.id={mid}] {text[:240]}" for mid, when, text in reversed(rows))
 
+    async def self_context(self, session_id):
+        """A small first-person context shared by planning and chat rendering."""
+        quotes = await self.self_perspective(session_id)
+        sections = ["自己说过的话（按时间）：\n" + quotes] if quotes else []
+        if self._db is not None and session_id.startswith("group_") and session_id[6:].isdecimal():
+            async with self._db.execute(
+                "SELECT b.briefing_date,json_extract(b.card_json,'$.dream_motif') FROM daily_briefings b "
+                "JOIN messages_detail m ON m.id=json_extract(b.card_json,'$.dream_source_id') "
+                "WHERE b.group_id=? AND b.sent_as='image' AND json_extract(b.card_json,'$.dream_persona')=? "
+                "AND m.session_id=? AND m.role='assistant' AND m.is_thinking=0 "
+                "AND instr(m.content,json_extract(b.card_json,'$.dream_motif'))>0 "
+                "AND m.id>COALESCE((SELECT CAST(value AS INTEGER) FROM kv_meta WHERE key=?),0) "
+                "AND b.published_at>=? ORDER BY b.published_at DESC LIMIT 1",
+                (int(session_id[6:]), config.persona_file, session_id, "memory_corrected_through:" + session_id,
+                 (datetime.now() - timedelta(days=2)).isoformat()),
+            ) as cursor:
+                dream = await cursor.fetchone()
+            if dream:
+                sections.append(f"最近画过的梦（{dream[0]}，创作意象）：{dream[1]}")
+        return "【自己的近况】\n" + "\n".join(sections) if sections else ""
+
     async def _correction_cutoff(self, session_id):
         db = await self._get_db()
         async with db.execute("SELECT value FROM kv_meta WHERE key=?",

@@ -585,10 +585,10 @@ async def plan_chat_action(
 已经决定接话时，接梗、震惊、无语、自嘲或庆祝，优先用一张贴切的反应图。只发表情也是完整回复，例如 parts=[{"type":"meme","topic":"shock"}]。
 文字和表情各有作用时，按自然顺序一起安排。"""
     if idle:
-        policy = """这是长时间无人发言后的定时机会。看最近互动决定保持安静，还是分享一张独立网络梗图。
-如果最近在认真讨论、有人不欢迎 bot 或此时插话不合适，选择 silent。轻松氛围下可以 reply。
-reply 只允许一张 meme，不加字，不回复旧消息，不 @。topic 可省略，表示从全部网络梗图等概率抽取；
-只有最近的话题或气氛明显适合某类时，才选择相应 topic。"""
+        part_example = '{"type":"text|meme","topic":"仅 meme 时可选"}'
+        policy = """这是群里安静下来的一次空档，没有人在叫你。你可以分享一张独立网络梗图，也可以把自己惦记的事或新想好的点子说一句。
+    选最自然的一种：reply 的 parts 只填一个 text 或 meme。文字的 reason 交代想分享的具体内容，交给 chat 表达；
+    梗图可以不选 topic，从整个网络梗图库随机抽。没什么想说或想发的就 silent。"""
     else:
         policy = f"""先看作者、被回复者和实际对象，再判断怎么参与。群友互相开玩笑、吐槽或争论，不自动视为在评价你。
 对你明确表达的厌烦或希望你少说，应降低参与；普通互损和笑着接梗仍可自然互动。
@@ -646,8 +646,8 @@ QQ表情: {'，'.join(faces or []) or '无'}
 {nearby}当前消息:
 {unsolicited_view(current_message) if proactive else current_message}
 """
-    if proactive and (own := await memory_manager.self_perspective(session_id)):
-        prompt += "\n你在本群先后说过的原话（供判断话题是否相关）：\n" + own
+    if proactive and (own := await memory_manager.self_context(session_id)):
+        prompt += "\n" + own
     if bot_self_id:
         prompt += f"\n你当前发言的 QQ 账号是 {bot_self_id}。"
         if group_id and len(ids := group_bot_ids(bot_self_id)) > 1:
@@ -693,7 +693,9 @@ QQ表情: {'，'.join(faces or []) or '无'}
                 topic = part.get("topic")
                 return PlannerDecision(reason=_coerce_str(payload, "reason"),
                                        parts=[ReplyPart("meme", topic if isinstance(topic, str) and topic in ALLOWED_TOPICS else "")])
-            raise ValueError("Planner 返回无效冷群梗图计划，终止本轮")
+            if isinstance(part, dict) and part.get("type") == "text":
+                return PlannerDecision(reason=_coerce_str(payload, "reason"), parts=[ReplyPart("text")])
+            raise ValueError("Planner 返回无效空档分享计划，终止本轮")
 
         decision = _normalize_decision(payload, default_action, mode)
         if followup_context and not is_direct and decision.action != "silent":

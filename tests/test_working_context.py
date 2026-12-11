@@ -117,6 +117,18 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(config, "persona_file", "another.toml"):
             self.assertFalse(await self.manager.self_perspective(sid))
 
+    async def test_only_confirmed_dream_reaches_current_persona_and_group(self):
+        from src.plugins.llm_chat import briefing
+        card = {"topics": ["夜车"], "portrait_status": "generated", "dream_motif": "站牌长出翅膀"}
+        with patch.object(briefing, "memory_manager", self.manager):
+            await briefing.record_briefing_memory(7, card, sent_as="image_unconfirmed")
+            self.assertFalse(await self.manager.self_context("group_7"))
+            await briefing.record_briefing_memory(7, card, sent_as="image")
+        self.assertIn("站牌长出翅膀", await self.manager.self_context("group_7"))
+        self.assertFalse(await self.manager.self_context("group_8"))
+        with patch.object(config, "persona_file", "another.toml"):
+            self.assertFalse(await self.manager.self_context("group_7"))
+
     async def asyncTearDown(self):
         await self.manager.close()
         MemoryManager._instance = None

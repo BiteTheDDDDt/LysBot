@@ -79,6 +79,20 @@ class IdleMemeTests(unittest.IsolatedAsyncioTestCase):
         row = await (await self.db.execute('SELECT human_at,attempted_at FROM idle_meme_state')).fetchone()
         self.assertEqual(row, (self.old, 0))
 
+    async def test_share_text_during_shorter_pause_without_meme(self):
+        self.old = datetime.fromtimestamp(time.time() - 1900).isoformat()
+        idle.activity.return_value = (self.old, self.old)
+        self.plan.return_value = PlannerDecision(reason="想到了一个站名")
+        self.bot.send_group_msg.return_value = {"message_id": 8}
+        with patch.object(idle, "_resolve_planner_context", AsyncMock(return_value="昨天给站起名")), patch.object(
+            idle.memory_manager, "self_context", AsyncMock(return_value="梦里画过铃")), patch.object(
+            idle.model_manager, "chat", AsyncMock(return_value="就叫末铃吧")) as render:
+            self.assertTrue(await idle.share_idle_meme(self.bot, 98765))
+            self.assertFalse(await idle.share_idle_meme(self.bot, 98765))
+        self.assertIn("梦里画过铃", render.await_args.args[0][-1].content)
+        self.bot.send_group_msg.assert_awaited_once()
+        self.pick.assert_not_awaited()
+
     def test_quiet_interval_requires_no_recent_bot_or_human_activity(self):
         now = time.time()
         old = datetime.fromtimestamp(now - 7300).isoformat()

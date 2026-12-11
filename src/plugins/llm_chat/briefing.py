@@ -264,12 +264,14 @@ async def record_briefing_memory(
 ) -> None:
     ensure_send_allowed(group_id)
     try:
-        await memory_manager.add_message(
+        source = await memory_manager.add_message(
             0,
             "assistant",
             build_briefing_memory_text(card_data, sent_as=sent_as),
             group_id,
         )
+        if sent_as == "image" and card_data.get("dream_motif") and card_data.get("portrait_status") == "generated" and source and source.source_id:
+            card_data = {**card_data, "dream_source_id": source.source_id, "dream_persona": config.persona_file}
     except Exception as e:
         logger.warning(f"[每日简报] 写入记忆失败: group_id={group_id}, error={e}")
     try:

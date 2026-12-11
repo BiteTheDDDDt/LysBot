@@ -5,11 +5,18 @@ from datetime import datetime
 from src.onebot_accounts import group_service_bots as get_bots, owned_group_lists
 from nonebot import logger, require
 
-from .config import config
+from .config import PERSONA_PROMPT, config
+from .models import Message, model_manager
+from .agent_runner import deliver_reply
+from .delivery import is_definite_send_failure
+from .utils import clean_response
+from .response_safety import INVALID_REPLY
+from .reply_policy import enforce_reply_budget
+from nonebot.adapters.onebot.v11 import MessageSegment
 from .conversation import serialized_turn, tracked_job
 from .memory import memory_manager
 from .memes import meme_manager
-from .planner import plan_chat_action
+from .planner import plan_chat_action, _resolve_planner_context
 from .proactive import proactive_manager
 
 require("nonebot_plugin_apscheduler")
@@ -45,8 +52,6 @@ async def share_idle_meme(bot, group_id):
 
     if not config.enable_proactive or not config.idle_meme_enabled:
         return False
-    if meme_manager.is_on_cooldown(group_id):
-        return False
     # Use local time consistently with message timestamps. Avoid waking quiet groups overnight.
     if not 9 <= datetime.now().hour < 23:
         return False
@@ -61,11 +66,50 @@ async def share_idle_meme(bot, group_id):
         session_id=f"group_{group_id}", group_id=group_id, current_message="",
         mode="proactive", is_direct=False, trigger_kind="idle", bot_self_id=str(bot.self_id),
     )
+    logger.info(f"[idle_share] group={group_id} choice={decision.action} parts={[p.type for p in decision.parts]}")
+    if decision.action == "silent":
+        await _record_idle_state(db, group_id, human, last_delivery)
+        return False
+
+    async def claim():
+        await _record_idle_state(db, group_id, human, time.time())
+        if tuple(await activity(group_id)) == (latest, human):
+            return True
+        await _record_idle_state(db, group_id, previous_human, last_delivery)
+        return False
+
     if not decision.meme_part:
-        if decision.action == "silent":
-            await _record_idle_state(db, group_id, human, last_delivery)
+        sid = f"group_{group_id}"
+        history = await _resolve_planner_context(session_id=sid, fallback_context="", hide_image_observations=True)
+        own = await memory_manager.self_context(sid)
+        response = await model_manager.chat([
+            Message(role="system", content=PERSONA_PROMPT + "\n群聊现在空闲，写一句你准备主动分享的话。"),
+            Message(role="user", content=f"{history}\n{own}\n本次分享意图：{decision.reason}"),
+        ], role="chat", caller="idle_share:text", session_id=sid)
+        cleaned = clean_response(response)
+        if cleaned == INVALID_REPLY:
+            return False
+        text = enforce_reply_budget(cleaned)
+        if not text or not await claim():
+            return False
+        try:
+            receipt = await deliver_reply(response, text, lambda: bot.send_group_msg(
+                group_id=group_id, message=MessageSegment.text(text)), bot=bot, group_id=group_id)
+        except Exception as error:
+            if is_definite_send_failure(error):
+                await _record_idle_state(db, group_id, previous_human, last_delivery)
+            raise
+        if not isinstance(receipt, dict) or receipt.get("message_id") is None:
+            return False
+        await memory_manager.add_message(0, "assistant", text, group_id, model_spec=getattr(response, "model_spec", None))
+        proactive_manager.mark_just_spoke(group_id)
+        return True
+
+    if meme_manager.is_on_cooldown(group_id):
         return False
     picked = await meme_manager.pick_random(decision.meme_topic or None, meme_kind="joke")
+    if not picked and decision.meme_topic:
+        picked = await meme_manager.pick_random(None, meme_kind="joke")
     if not picked:
         return False
     meme_id, path, description = picked
@@ -76,10 +120,7 @@ async def share_idle_meme(bot, group_id):
     token = _meme_context.set(None)
     try:
         set_meme_context(group_id, 0, bot)
-        # Keep a durable claim for unknown outcomes, including interruption during delivery.
-        await _record_idle_state(db, group_id, human, time.time())
-        if tuple(await activity(group_id)) != (latest, human):
-            await _record_idle_state(db, group_id, previous_human, last_delivery)
+        if not await claim():
             return False
         result = await send_picked_meme({"id": meme_id, "file_path": path, "topic": row[0],
                                       "description": description, "reason": decision.reason}, allow_reply=False)

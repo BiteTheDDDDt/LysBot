@@ -178,8 +178,9 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
                 "本轮送达已选择转交任务。用一句话直接交代原请求，按需确认收话人和任务内容。"
             )))
     from .memory import memory_manager
-    if runner.memory_path and session_id and (own := await memory_manager.self_perspective(session_id)):
-        background.append(Message(role="user", is_reference=True, content="你在本会话先后说过的原话："+own))
+    own = await memory_manager.self_context(session_id) if runner.memory_path and session_id else ""
+    if own:
+        planning_messages.append(Message(role="user", is_reference=True, content=own))
     if background:
         planning_messages.append(_planning_background(background))
     if runner.working_context:
@@ -257,6 +258,8 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         rendering_messages.append(Message(role="system", content=(
             "用一句群聊口语说明交接里的失败原因，讲清发生在哪一步，说完就停。"
         )))
+    if own:
+        rendering_messages.append(Message(role="user", is_reference=True, content=own))
     if request is not None:
         label = "群聊触发消息：" if optional_participation else "用户本轮问题："
         rendering_messages.append(Message(role="user", content=label + request.content))
