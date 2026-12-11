@@ -29,6 +29,34 @@ class PlannerMediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([segment.type for segment in message], ["at", "text", "image"])
         self.assertEqual(message[0].data["qq"], "202")
 
+    async def test_media_intro_is_delivered_before_image(self):
+        from types import SimpleNamespace
+        from src.plugins.llm_chat import agent_runner, models
+        from src.plugins.llm_chat.delivery import deliver_media
+        from src.plugins.llm_chat.reply_policy import select_reply_policy
+
+        decision = planner._normalize_decision({"action": "reply", "parts": ["text", "image"]}, "reply")
+        policy = select_reply_policy([], decision=decision)
+        manager = models.ModelManager()
+        bot = SimpleNamespace(send_private_msg=AsyncMock(return_value={"message_id": 7}))
+
+        async def respond(messages, **kwargs):
+            if kwargs["role"] == "chat":
+                return models.ChatResponse("这是第一版", model_spec="test:chat")
+            await deliver_media(bot, group_id=None, user_id=101, media_type="image", data=b"image")
+            agent_runner.current_run.get().media_delivered = True
+            return models.ChatResponse("完成")
+
+        with patch.object(manager, "_chat_impl", side_effect=respond), patch(
+            "src.plugins.llm_chat.memory.memory_manager.add_message", AsyncMock()
+        ):
+            result = await manager.run_turn([models.Message("user", "先介绍，再发图")], reply_policy=policy,
+                                            required_tool=decision.required_tool, media_followup=decision.media_followup)
+        self.assertEqual(str(result), "")
+        intro, image = [call.kwargs["message"] for call in bot.send_private_msg.await_args_list]
+        self.assertEqual(intro.data["text"], "这是第一版")
+        self.assertEqual(image[0].type, "image")
+
     async def test_group_addressing_resolves_only_candidates_shown_to_planner(self):
         from src.plugins.llm_chat.proactive import proactive_manager
 
@@ -90,7 +118,7 @@ class PlannerMediaTests(unittest.IsolatedAsyncioTestCase):
             patch.object(planner, "_resolve_planner_context", AsyncMock(return_value="")),
             patch.object(planner.model_manager, "chat", AsyncMock()) as model,
         ):
-            for anchor, expected in (("17", "reply"), ("99", "silent")):
+            for anchor, expected in (("17", "reply"), ("99", "reply")):
                 model.return_value = json.dumps({
                     "action": "reply", "followup_target": "bot",
                     "followup_evidence": "问旧方案的限制", "followup_anchor_id": anchor,
@@ -101,7 +129,7 @@ class PlannerMediaTests(unittest.IsolatedAsyncioTestCase):
                     followup_anchors=(17, 19),
                 )
                 self.assertEqual(decision.action, expected)
-                self.assertEqual(decision.followup_anchor, 17 if expected == "reply" else None)
+                self.assertEqual(decision.followup_anchor, 17 if anchor == "17" else None)
 
     def test_planner_log_preview_keeps_recent_context_visible(self):
         prompt = (

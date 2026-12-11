@@ -12,7 +12,7 @@ from test_tool_rounds import FakeToolMessage, make_response, make_tool_call
 
 
 class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
-    async def test_voice_failure_explanation_uses_known_cause_and_falls_back_on_markup(self):
+    async def test_voice_failure_explanation_uses_known_cause_and_rejects_markup(self):
         from src.plugins.llm_chat.model_types import MediaFailureResponse
         from src.plugins.llm_chat.response_safety import INVALID_REPLY
 
@@ -21,21 +21,26 @@ class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
         for rendered, expected in ((explanation, explanation), (INVALID_REPLY, cause), ('{"error":"tts"}', cause)):
             with self.subTest(rendered=rendered):
                 manager = models.ModelManager()
-                plan = MediaFailureResponse(cause, explain=True)
+                plan = MediaFailureResponse(cause)
                 with patch.object(manager, "_chat_impl", side_effect=[plan, models.ChatResponse(rendered)]) as call:
-                    result = await manager.run_turn([models.Message("user", "发个语音")], required_tool="send_voice")
+                    if rendered == explanation:
+                        result = await manager.run_turn([models.Message("user", "发个语音")], required_tool="send_voice")
+                        self.assertEqual(str(result), expected)
+                    else:
+                        with self.assertRaises(ValueError):
+                            await manager.run_turn([models.Message("user", "发个语音")], required_tool="send_voice")
                 chat_call = call.await_args_list[-1]
                 self.assertEqual(chat_call.kwargs["role"], "chat")
                 self.assertIsNone(chat_call.kwargs["required_tool"])
                 self.assertTrue(any(cause in msg.content for msg in chat_call.args[0]))
-                self.assertEqual(str(result), expected)
 
-    async def test_voice_api_failure_is_delivered_without_chat_rendering(self):
+    async def test_voice_api_failure_is_delivered_through_chat_rendering(self):
         from src.plugins.llm_chat import tools
 
         manager = models.ModelManager()
         adapter = models.OpenAICompatibleAdapter("openai:test", "dummy", "https://example.test/v1", "test")
         chat = AsyncMock()
+        chat.chat.return_value = models.ChatResponse("这次没合成出语音")
         voice_call = make_tool_call("voice", "send_voice", {"text": "老吴？"})
         try:
             with (
@@ -47,9 +52,9 @@ class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(tools, "execute_tool", AsyncMock(return_value="send_voice 生成失败：Gemini 没有返回音频")) as execute,
             ):
                 result = await manager.run_turn([models.Message("user", "发个语音")], required_tool="send_voice")
-            self.assertEqual(str(result), "语音生成或发送失败，请稍后再试。")
+            self.assertEqual(str(result), "这次没合成出语音")
             execute.assert_awaited_once()
-            chat.chat.assert_not_awaited()
+            chat.chat.assert_awaited_once()
         finally:
             await adapter.client.close()
 
@@ -384,7 +389,7 @@ class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
                 models.Message("system", DETAILED_REPLY.system_hint() + "保留人设"), models.Message("user", "好了？")
             ], reply_policy=DETAILED_REPLY)
         self.assertFalse(result.reply_policy.detailed)
-    async def test_prepared_factual_answer_survives_renderer_failure_or_deadline(self):
+    async def test_renderer_failure_or_deadline_never_publishes_planner_draft(self):
         from src.plugins.llm_chat.agent_runner import current_run
         from src.plugins.llm_chat.reply_policy import SHORT_REPLY
         for timeout in (False, True):
@@ -406,12 +411,8 @@ class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
                     raise RuntimeError("renderer unavailable")
                 with patch.object(manager, "_chat_impl", side_effect=call), \
                      patch.object(models.config, "chat_turn_timeout", 0.1):
-                    result = await manager.run_turn([models.Message("user", "更新了吗")], reply_policy=SHORT_REPLY)
-                self.assertEqual(str(result), "第二赛段已开播，尚未全部上线")
-                self.assertEqual(result.agent_run.status, "complete")
-                self.assertTrue(result.reply_policy.detailed)
-                self.assertEqual(result.usage["total_tokens"], 7)
-                self.assertTrue(result.caller.endswith(":render_fallback"))
+                    with self.assertRaises((RuntimeError, TimeoutError)):
+                        await manager.run_turn([models.Message("user", "更新了吗")], reply_policy=SHORT_REPLY)
 
     async def test_internal_plan_is_never_used_as_fallback(self):
         manager = models.ModelManager()

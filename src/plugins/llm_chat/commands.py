@@ -1,5 +1,4 @@
 """命令处理"""
-import re
 import asyncio
 from nonebot import logger, on_command
 from nonebot.permission import SUPERUSER
@@ -21,7 +20,7 @@ from .proactive import proactive_manager
 from . import usage_db
 from .conversation import serialized_turn, session_key
 from .daily_luck import daily_luck_score
-from .qq_addressing import MessageTarget, QQAddressing
+from .qq_addressing import QQAddressing
 
 
 async def _command_card(title: str, text: str) -> Message:
@@ -439,11 +438,8 @@ async def handle_jrrp(event: MessageEvent, bot: Bot = None):
     # Keep scoring deterministic; the ordinary planner owns personalization.
     prompt = f"""
 用户 {sender_name}(QQ:{user_id}) 查询今日人品，算法已给定今日固定分数 {jrrp_value}（0—100）。
-报出 {jrrp_value} 分，接一句像群友现场说的短评。根据这人的近况挑一个角度，互损、羡慕、自嘲或共情都可以。
-个性化是本轮短评的优先目标：先从本人近况、稳定偏好、约定或群内个人梗中选一个贴切角度，与今日分数自然结合。预取资料缺少本人内容、太泛或旧梗已重复时，planner 应按本人用户ID检索近期原始发言，再按需要用话题或时间缩小范围、展开原文；不能仅因为分数已有答案就跳过素材查找。已有贴切素材则无需重复检索，找不到合适素材或检索失败时再写通用短评，不为个性化硬套无关旧事。参考之前的评语避免重复同一个梗；群友互动可以提供语境，但他人的经历不能归给本人。
-采用资料时在 content 中保留短引文、日期/来源ID及与评语的关系，作为供追问复用的后台依据。chat 直接写短评，把素材自然融进笑点，不要习惯性先用“你之前说／你上次提到”复述原话再评论；只有回扣原话本身构成笑点时才引用。旧计划和偏好不自动代表今天发生的事。分数来自算法，素材只影响评语；用户未追问时无需讲解算法，也不要自行添加及格线。
-本轮任务是报分与评论，使用检索补充素材，不执行媒体、戳人或记忆修改等额外动作。
-旧发言用于找贴切的笑点或感想。关心和建议留给对方本轮正在表达的处境，单独查询人品时以短评收住。
+结合今天的分数和贴切的近况写一句群聊短评，可以自然带上分数。
+预取素材不合适时，可按本人用户 ID 检索原话。评语用到的依据留在交接里，方便追问；分数由算法决定。
 """
 
     messages = [
@@ -458,32 +454,21 @@ async def handle_jrrp(event: MessageEvent, bot: Bot = None):
         sid = memory_manager._get_session_id(0 if group_id else user_id, group_id)
         response_text = await model_manager.run_turn(messages, role="chat", caller="commands:jrrp", session_id=sid, reply_policy=policy)
         final_text = enforce_reply_budget(clean_response(str(response_text or "")), policy)
-        run = getattr(response_text, "agent_run", None)
-        if run:
-            # Reuse the existing short-lived working context, including for
-            # personalization that did not require any tool calls.
-            # Keep the planner's actual selected evidence and tool observations.
-            # A candidate snapshot must not overwrite the explanation of what was used.
-            run.planning_result += f"\nJRRP算法分数={jrrp_value}，与聊天内容无因果关系。"
-            await run.checkpoint()
     except Exception as e:
         logger.warning(f"[jrrp] 生成评论失败 user={user_id} group={group_id}: {e}")
         final_text = ""
 
+    run = getattr(response_text, "agent_run", None)
+    if run:
+        run.planning_result += f"\nJRRP算法分数={jrrp_value}，与聊天内容无因果关系。"
+        await run.checkpoint()
+
     if not final_text:
         if hasattr(response_text, "model_spec"):
             response_text.model_spec = None  # Preserve run bookkeeping, but do not attribute template text.
-        final_text = f"你今天的人品值是 {jrrp_value}！今天先不写评语。"
-    elif not re.search(rf"(?<!\d){jrrp_value}(?!\d)", final_text):
-        if hasattr(response_text, "model_spec"):
-            response_text.model_spec = None
-        final_text = f"今日人品 {jrrp_value}，今天先拿这个分数开局"
+        final_text = f"今日人品 {jrrp_value}"
 
-    addressing = QQAddressing()
-    if group_id:
-        names = tuple(name for name in (event.sender.card, event.sender.nickname) if name)
-        addressing = QQAddressing(mention=user_id, candidates=(MessageTarget(None, user_id, "", names),))
-        final_text = addressing.strip_repeated_mentions(final_text)
+    addressing = QQAddressing(reply_to=getattr(event, "message_id", None) if group_id else None)
     try:
         await deliver_reply(response_text, final_text, lambda: jrrp_cmd.send(addressing.text(final_text)),
                             bot=bot, group_id=group_id)

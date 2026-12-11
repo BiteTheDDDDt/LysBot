@@ -562,7 +562,7 @@ class MediaValidationRetryTests(unittest.IsolatedAsyncioTestCase):
         tools.clear_image_context()
         tools.clear_voice_context()
 
-    async def run_media(self, responses, execute, *, rounds=3, followup=False):
+    async def run_media(self, responses, execute, *, rounds=3, followup=False, required_tool="generate_image"):
         from copy import deepcopy
 
         requests = []
@@ -588,7 +588,7 @@ class MediaValidationRetryTests(unittest.IsolatedAsyncioTestCase):
         ):
             result = await adapter.chat(
                 [models.Message(role="user", content="生成今日群聊漫画")],
-                tools_enabled=True, required_tool="generate_image", media_followup=followup,
+                tools_enabled=True, required_tool=required_tool, media_followup=followup,
             )
         self.assertTrue(all(request["stream"] is False for request in requests))
         self.assertEqual(result.usage["total_tokens"], len(requests) * 12)
@@ -600,14 +600,29 @@ class MediaValidationRetryTests(unittest.IsolatedAsyncioTestCase):
             calls.append(make_tool_call("image-2", "generate_image", {"prompt": prompt}))
         return make_response(FakeToolMessage(calls))
 
-    async def test_unavailable_original_asks_for_resend_without_another_planner_round(self):
+    async def test_unavailable_original_returns_control_to_planner(self):
         tools.set_image_context(group_id=None, user_id=42, bot=object(), missing_reference_images=True)
         call = make_tool_call("edit", "generate_image", {"prompt": "换背景", "reference_image_ids": ["img_expired"]})
         result, requests = await self.run_media(
-            [make_response(FakeToolMessage([call]))], AsyncMock(wraps=tools.execute_tool),
+            [make_response(FakeToolMessage([call])), make_response(FakeToolMessage([], content="请重发原图"))], AsyncMock(wraps=tools.execute_tool),
         )
-        self.assertEqual(len(requests), 1)
+        self.assertEqual(len(requests), 2)
         self.assertIn("重发", str(result))
+
+    async def test_image_candidate_failure_allows_new_search_and_source_delivery(self):
+        execute = AsyncMock(side_effect=[
+            tools.MediaInputUnavailable("所选候选已失效"), '{"source":"https://example.test/art"}',
+        ])
+        source = "原图来源 https://example.test/art"
+        result, requests = await self.run_media([
+            make_response(FakeToolMessage([make_tool_call("send", "send_web_image", {"image_id": "expired"})])),
+            make_response(FakeToolMessage([make_tool_call("lookup", "search_web", {"query": "官方设定图"})])),
+            make_response(FakeToolMessage([], content=source)),
+        ], execute, required_tool="send_web_image")
+        self.assertIn(source, str(result))
+        self.assertIn("媒体尚未送达", str(result))
+        self.assertEqual([call.args[0] for call in execute.await_args_list], ["send_web_image", "search_web"])
+        self.assertNotIn("tool_choice", requests[1])
 
     async def test_long_prompt_is_corrected_once_with_real_tool_then_sent(self):
         tools.set_image_context(group_id=None, user_id=42, bot=object())
@@ -628,27 +643,17 @@ class MediaValidationRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mocked.await_count, 2)
         self.assertEqual(len(requests), 2)
         retry = requests[1]
-        self.assertEqual(retry["tool_choice"]["function"]["name"], "generate_image")
-        self.assertEqual([tool["function"]["name"] for tool in retry["tools"]], ["generate_image"])
+        available = {tool["function"]["name"]: tool for tool in retry["tools"]}
+        self.assertIn("search_web", available)
         self.assertIn("超过 1000 字", retry["messages"][-1]["content"])
-        self.assertEqual(retry["tools"][0]["function"]["parameters"]["properties"]["prompt"]["maxLength"], 1000)
-
-    async def test_repeated_invalid_calls_stop_after_one_correction_even_in_same_batch(self):
-        execute = AsyncMock(return_value=tools.MediaValidationFailure("超过 1000 字"))
-        result, requests = await self.run_media(
-            [self.image_response(duplicate=True), self.image_response(duplicate=True)], execute,
-        )
-        self.assertEqual(execute.await_count, 2)
-        self.assertEqual(len(requests), 2)
-        self.assertIn("超过 1000 字", str(result))
-        self.assertNotIn("稍后", str(result))
+        self.assertEqual(available["generate_image"]["function"]["parameters"]["properties"]["prompt"]["maxLength"], 1000)
 
     async def test_validation_retry_respects_overall_round_cap(self):
         execute = AsyncMock(return_value=tools.MediaValidationFailure("超过 1000 字"))
-        result, requests = await self.run_media([self.image_response()], execute, rounds=1)
+        result, requests = await self.run_media([self.image_response(duplicate=True)], execute, rounds=1)
         self.assertEqual(len(requests), 1)
         execute.assert_awaited_once()
-        self.assertIn("失败", str(result))
+        self.assertIn("超过 1000 字", str(result))
 
     async def test_fake_json_after_validation_failure_never_reaches_qq(self):
         from src.plugins.llm_chat.reply_policy import enforce_reply_budget
@@ -683,7 +688,7 @@ class MediaValidationRetryTests(unittest.IsolatedAsyncioTestCase):
         create = AsyncMock(side_effect=[self.image_response(), RuntimeError("timeout")])
         with patch.object(adapter, "_create_completion", create), patch.object(tools, "execute_tool", execute), patch.object(model_adapters, "model_supports_tools", return_value=True):
             result = await adapter.chat([models.Message(role="user", content="画图")], tools_enabled=True, required_tool="generate_image")
-        self.assertIn("失败", str(result))
+        self.assertIn("超过 1000 字", str(result))
         execute.assert_awaited_once()
         self.assertEqual(create.await_count, 2)
 

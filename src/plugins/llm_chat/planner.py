@@ -1,6 +1,5 @@
 """Lightweight action planner for group chat turns."""
 import json
-import random
 import re
 from dataclasses import dataclass, field
 from typing import Optional
@@ -347,18 +346,7 @@ def _legacy_parts(
 
     part_types = LEGACY_RESPONSE_PARTS.get(legacy_shape)
     if part_types is None and legacy_meme_action:
-        if mode == "proactive":
-            part_types = random.choices(
-                [["meme"], ["meme", "text"], ["text", "meme"]],
-                weights=[35, 45, 20],
-                k=1,
-            )[0]
-        else:
-            part_types = random.choices(
-                [["meme"], ["meme", "text"], ["text", "meme"]],
-                weights=[20, 55, 25],
-                k=1,
-            )[0]
+        part_types = ["meme"]
     if not part_types:
         return []
     return [
@@ -395,7 +383,7 @@ def _parse_reply_parts(
                 continue
             if part_type == "meme":
                 if topic not in ALLOWED_TOPICS:
-                    topic = top_level_topic or "funny"
+                    topic = top_level_topic
             else:
                 topic = ""
             parsed.append(ReplyPart(part_type, topic))
@@ -412,17 +400,12 @@ def _parse_reply_parts(
         -1,
     )
     if media_index >= 0:
-        # Generated media is sent during the Chat LLM tool loop. The only
-        # currently meaningful visible continuation is one text part after it.
-        media_part = parsed[media_index]
-        has_followup = any(
-            part.type == "text"
-            for part in parsed[media_index + 1:]
-        )
-        return [
-            media_part,
-            *([ReplyPart("text")] if has_followup else []),
-        ]
+        media = parsed[media_index]
+        text_index = next((i for i, part in enumerate(parsed) if part.type == "text"), None)
+        if text_index is None:
+            return [media]
+        text = parsed[text_index]
+        return [text, media] if text_index < media_index else [media, text]
 
     if action in NON_REPLY_ACTIONS:
         return []
@@ -598,7 +581,7 @@ wait 用于对方明显还没说完，系统会重新读取最近对话。close 
 poke 是独立动作。结合语境选目标，主动模式只用 sender；被戳也可以接话、发表情或沉默。
 reason 记录哪句原话或互动让这个动作合适。收到语气反馈时先理解对方想怎样聊；有具体误解、冒犯或失误时才需要回应那件事。
 parts 是暂定的可见输出，最多两项。需要回答问题或补充具体信息时用 text。{reaction_policy}
-群成员的当前 QQ 头像可以按人从 QQ 读取，改头像可直接规划 image。找公开网站上的已有照片、作品图片或实物图用 web_image；创作或改图用 image，发语音用 voice。媒体放第一项，之后可暂定一条文字；能力询问、引用中的请求或讨论既有媒体仍用 text。
+群成员的当前 QQ 头像可以按人从 QQ 读取，改头像可直接规划 image。找公开网站上的已有照片、作品图片或实物图用 web_image；创作或改图用 image，发语音用 voice。媒体可单发，也可按需要在前或后安排一条文字；能力询问、引用中的请求或讨论既有媒体仍用 text。
 语音意图：{VOICE_INTENT_POLICY}
 {REPLY_MODE_GUIDANCE}
 {UNSOLICITED_IMAGE_POLICY if proactive or not is_direct else ""}
@@ -633,7 +616,7 @@ wait_seconds 上限：{config.planner_wait_max_seconds}
   "wait_seconds": 0,
   "poke_target_id": "QQ号或 sender，仅 poke",
   "followup_target": "bot|other|unclear，仅隐式延续",
-  "followup_evidence": "隐式延续与哪条 bot 消息对应"
+  "followup_anchor_id": "接续的发言编号，适用时填写"
 }}
 silent、wait、repeat 的 parts 为 []，close 只用一个 text，poke 可只戳或配合 parts。
 当前模式: {mode}，触发类型: {trigger_kind}
@@ -684,31 +667,16 @@ QQ表情: {'，'.join(faces or []) or '无'}
         payload = _extract_json_object(result)
         if not isinstance(payload, dict) or not isinstance(payload.get("action"), str) or payload["action"] not in actions:
             raise ValueError("Planner 返回无效动作，终止本轮")
-        if idle:
-            if payload["action"] == "silent":
-                return PlannerDecision(action="silent", reason=_coerce_str(payload, "reason"))
-            parts = payload.get("parts")
-            part = parts[0] if isinstance(parts, list) and len(parts) == 1 else None
-            if isinstance(part, dict) and part.get("type") == "meme":
-                topic = part.get("topic")
-                return PlannerDecision(reason=_coerce_str(payload, "reason"),
-                                       parts=[ReplyPart("meme", topic if isinstance(topic, str) and topic in ALLOWED_TOPICS else "")])
-            if isinstance(part, dict) and part.get("type") == "text":
-                return PlannerDecision(reason=_coerce_str(payload, "reason"), parts=[ReplyPart("text")])
-            raise ValueError("Planner 返回无效空档分享计划，终止本轮")
-
         decision = _normalize_decision(payload, default_action, mode)
         if followup_context and not is_direct and decision.action != "silent":
-            evidence = payload.get("followup_evidence")
             target = payload.get("followup_target")
-            anchor = next((key for key in followup_anchors if str(key) == str(payload.get("followup_anchor_id"))),
-                          followup_anchors[0] if len(followup_anchors) == 1 else None)
-            if target != "bot" or not isinstance(evidence, str) or not evidence.strip():
-                decision = PlannerDecision(action="silent", reason="未确认当前消息在回应 bot 的具体发言", parts=[])
-            elif followup_anchors and anchor is None:
-                decision = PlannerDecision(action="silent", reason="未能定位本轮接续的 bot 发言", parts=[])
+            if target in ("other", "unclear"):
+                decision = PlannerDecision(action="silent", reason=decision.reason, parts=[])
             else:
-                decision.followup_anchor = anchor
+                decision.followup_anchor = next(
+                    (key for key in followup_anchors if str(key) == str(payload.get("followup_anchor_id"))),
+                    followup_anchors[0] if len(followup_anchors) == 1 else None,
+                )
         unavailable = [part.type for part in decision.parts if part.type in allowed_media and not allowed_media[part.type]]
         if unavailable:
             decision.parts = [ReplyPart("text")]
@@ -722,9 +690,6 @@ QQ表情: {'，'.join(faces or []) or '无'}
             decision.addressing = select_addressing(
                 payload, candidates, bot_self_id=bot_self_id, allow_reply=config.enable_targeted_reply,
             )
-            if decision.addressing.handoff:
-                decision.action = "reply"
-                decision.parts = [ReplyPart("text")]
         logger.info(
             f"[planner] mode={mode} group={group_id} action={decision.action} "
             f"topic={decision.topic_state} parts={decision.parts_label} "

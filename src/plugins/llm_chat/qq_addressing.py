@@ -86,7 +86,7 @@ class QQAddressing:
         else:
             hint += "这句面向群里正在聊的话题；QQ 引用只标记接的是哪句。"
         if self.handoff:
-            hint += "本条是转达请求，直接向上述收话人交代任务，用一条消息说清。"
+            hint += "把交接中的任务直接交代给收话人。"
         if self.mentions and allow_inline:
             names = self._display_names()
             slots = {marker: names.get(user_id, f"第{index}位待通知的对象")

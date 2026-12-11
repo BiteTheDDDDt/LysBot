@@ -109,7 +109,7 @@ class AgentRunner:
         self.revise_output = False  # The staged planner can revise delivery after a tool result.
         self.text_parts = None
         self.media_delivered = False
-        self.render_fallback = None
+        self.render_media_intro = None
         self.context_run_ids = []
         self.working_context = ""
         self.context_questions: list[str] = []
@@ -368,13 +368,10 @@ class AgentRunner:
         if kwargs.get("tools"):
             # A link may arrive after the initial request was prepared.
             from .tools import get_chat_tools
-            handoff = getattr(getattr(self.reply_policy, "addressing", None), "handoff", ())
-            excluded = {"search_web", "read_web"} if handoff else {"read_web"}
-            kwargs["tools"] = [t for t in kwargs["tools"] if t["function"]["name"] not in excluded]
-            if not handoff:
-                reader = next((t for t in get_chat_tools() if t["function"]["name"] == "read_web"), None)
-                if reader:
-                    kwargs["tools"].append(reader)
+            kwargs["tools"] = [t for t in kwargs["tools"] if t["function"]["name"] != "read_web"]
+            reader = next((t for t in get_chat_tools() if t["function"]["name"] == "read_web"), None)
+            if reader:
+                kwargs["tools"].append(reader)
         if closing_research and kwargs.get("tools"):
             kwargs["tools"] = [t for t in kwargs["tools"]
                                if t["function"]["name"] not in READ_TOOLS | {"report_progress"}]
@@ -664,7 +661,7 @@ class AgentRunner:
     ):
         from .model_types import ChatResponse, MediaFailureResponse, _add_usage, _extract_openai_usage
         from .model_adapters import _strip_fake_tool_calls
-        from .tools import (MediaValidationFailure, MediaInputUnavailable, MediaExecutionFailure,
+        from .tools import (MediaValidationFailure, MediaExecutionFailure,
                             execute_tool, image_was_sent_this_round, voice_was_sent_this_round)
 
         client, kwargs, formatted, supports_tools, selected_tools = backend.prepare_request(
@@ -688,8 +685,8 @@ class AgentRunner:
         required_tool_attempted = False
         required_tool_forced = False
         media_attempted_during_call = False
-        media_retry_pending = False
-        media_validation_retries = 0
+        identity_evidence = None
+        identity_observation = ""
         media_failure_reply = (
             "语音生成或发送失败，请稍后再试。" if required_tool == "send_voice" else "图片生成或发送失败，请稍后再试。"
         )
@@ -718,10 +715,6 @@ class AgentRunner:
                 )
 
                 if not has_real_tool_calls:
-                    if media_retry_pending:
-                        # A textual imitation is not a corrected function call.
-                        log.warning("[adapter] 参数修正轮未返回真实工具调用，结束媒体请求")
-                        return MediaFailureResponse(media_failure_reply, usage=accumulated_usage)
                     if required_tool and not required_tool_attempted:
                         if required_tool_forced or tool_round >= max_tool_rounds:
                             raise RuntimeError(f"模型未按要求调用 required_tool={required_tool}")
@@ -741,6 +734,25 @@ class AgentRunner:
                             _extract_openai_usage(response),
                         )
                         continue
+                    if tools_enabled and self.session_id.startswith("group_") and not media_attempted_during_call:
+                        from .conversation_style import unpack_plan
+                        from .identity_guard import verify_identity
+
+                        proposed = unpack_plan(message.content or "")
+                        if proposed and (self.identity_question or (proposed["verify_group_identity"] and proposed["response_mode"] != "social")):
+                            self.identity_question = True
+                            if identity_evidence != set(self.evidence):
+                                identity_observation, usage = await verify_identity(self, proposed["content"], backend, client, kwargs)
+                                accumulated_usage = _add_usage(accumulated_usage, usage)
+                                identity_evidence = set(self.evidence)
+                                if ((self.identity_verdict or {}).get("status") == "insufficient"
+                                        and kwargs.get("tools") and tool_round < max_tool_rounds):
+                                    formatted.append({"role": "assistant", "content": message.content})
+                                    formatted.append({"role": "user", "content": identity_observation +
+                                                      "。沿已有候选查找能说明对应关系的原话；没有新线索时交接现有依据与疑点。"})
+                                    response = await self.step(backend, client, kwargs)
+                                    accumulated_usage = _add_usage(accumulated_usage, _extract_openai_usage(response))
+                                    continue
                     break
                 if not supports_tools:
                     log.warning(f"[adapter] 忽略 {backend.model_name} 在未授权情况下返回的 tool_calls")
@@ -786,8 +798,7 @@ class AgentRunner:
                 reads_before_media = bool(READ_TOOLS.intersection(tool_names) and MEDIA_TOOLS.intersection(tool_names))
                 media_attempted = False
                 media_sent_this_round = False
-                retryable_media_tool = None
-                media_retry_pending = False
+                preflight_failure = False
 
                 # Only independent read calls share a batch; side effects retain
                 # the ordered media validation/defer path below.
@@ -827,11 +838,9 @@ class AgentRunner:
                             media_attempted = True
                             if isinstance(tool_result, MediaExecutionFailure):
                                 media_failure_reply = tool_result
-                            elif isinstance(tool_result, MediaInputUnavailable):
-                                media_failure_reply = str(tool_result)
                             elif isinstance(tool_result, MediaValidationFailure):
-                                retryable_media_tool = func_name
-                                media_failure_reply = "媒体请求失败，尚未生成或发送：" + str(tool_result)
+                                preflight_failure = True
+                                media_failure_reply = str(tool_result)
                             if func_name == required_tool:
                                 required_tool_attempted = True
 
@@ -865,36 +874,15 @@ class AgentRunner:
                     self.media_delivered |= media_sent_this_round
 
                 kwargs["messages"] = formatted
-                if (
-                    retryable_media_tool == self.authorized_media_tool
-                    and retryable_media_tool is not None
-                    and not media_sent_during_call
-                    and media_validation_retries < 1
-                    and tool_round < max_tool_rounds
-                ):
-                    # Only a preflight rejection proves no quota/delivery side
-                    # effect occurred. Allow one correction within the round cap.
-                    media_validation_retries += 1
-                    media_retry_pending = True
-                    kwargs["tools"] = [
-                        item for item in selected_tools if item["function"]["name"] == retryable_media_tool
-                    ]
-                    kwargs["tool_choice"] = {
-                        "type": "function",
-                        "function": {"name": retryable_media_tool},
-                    }
-                    log.info(
-                        f"[adapter] 媒体参数校验失败，允许一次修正 "
-                        f"tool={retryable_media_tool} round={tool_round}/{max_tool_rounds}"
-                    )
-                elif media_attempted:
+                if preflight_failure and tool_round >= max_tool_rounds:
+                    return MediaFailureResponse(media_failure_reply, usage=accumulated_usage)
+                if media_attempted and not preflight_failure:
                     kwargs.pop("tools", None)
                     kwargs.pop("tool_choice", None)
                     if not media_sent_during_call:
                         # Do not ask the model to invent a failure explanation,
                         # or fall back and risk a second billable generation.
-                        return MediaFailureResponse(media_failure_reply, usage=accumulated_usage,
-                                                    explain=isinstance(media_failure_reply, MediaExecutionFailure))
+                        return MediaFailureResponse(media_failure_reply, usage=accumulated_usage)
                     if media_sent_this_round and not (self.revise_output or media_followup):
                         # No text part follows the media: the side effect itself
                         # completes the reply. Avoid another model request.
@@ -1003,9 +991,11 @@ class AgentRunner:
                 self.reply_mode = plan["reply_mode"]
                 self.text_parts = plan["text_parts"]
                 self.answer_draft = plan["answer_draft"]
-                self.identity_question = plan["verify_group_identity"] and self.response_mode != "social"
+                self.identity_question |= plan["verify_group_identity"] and self.response_mode != "social"
                 content = plan["content"]
         if is_tool_call_text(content):
+            if media_attempted_during_call and not media_sent_during_call:
+                return MediaFailureResponse(media_failure_reply, usage=accumulated_usage)
             log.warning(f"[adapter] 拦截正文中的工具调用格式 spec={backend.model_name}")
             turn = current_run.get()
             media_delivered = self.media_delivered or (turn is not None and turn.media_delivered)
@@ -1019,19 +1009,10 @@ class AgentRunner:
                 f"[adapter] 已剥离伪工具调用文本 spec={backend.model_name} "
                 f"原长度={len(content or '')} 清理后={len(cleaned)}"
             )
-        from .identity_guard import UNCERTAIN, verify_identity
-
-        if (self.identity_question and self.response_mode != "social"
-                and self.session_id.startswith("group_") and not media_attempted_during_call):
-            try:
-                cleaned, verification_usage = await verify_identity(self, cleaned, backend, client, kwargs)
-                accumulated_usage = _add_usage(accumulated_usage, verification_usage)
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:  # noqa: BLE001 -- a failed verifier must never publish the unverified identity.
-                log.warning(f"[identity_guard] run={self.id} unavailable={type(error).__name__}")
-                self.identity_verdict = {"status": "unavailable", "error": type(error).__name__}
-                cleaned = UNCERTAIN
+        if identity_observation:
+            cleaned += "\n身份核验记录（人物对应关系以此为准）：" + identity_observation
+        if required_tool_attempted and not media_sent_during_call:
+            cleaned += "\n媒体尚未送达。本轮工具反馈：" + str(media_failure_reply)
         return ChatResponse(
             cleaned,
             getattr(message, "reasoning_details", None),

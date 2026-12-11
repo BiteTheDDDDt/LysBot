@@ -78,7 +78,7 @@ class IdentityGuardTests(unittest.IsolatedAsyncioTestCase):
     async def test_wrong_draft_and_legacy_assertion_cannot_supply_review_evidence(self):
         await self.lead()
         await self.lead("h:0:important_info:1")
-        self.assertEqual(await self.verify(), "是RiverFox。")
+        self.assertEqual(json.loads(await self.verify())["name"], "RiverFox")
         sent = self.run.step.await_args.args[2]
         payload = json.loads(sent["messages"][1]["content"])
         self.assertNotIn("旧记忆错误断言", json.dumps(payload["evidence"], ensure_ascii=False))
@@ -90,11 +90,13 @@ class IdentityGuardTests(unittest.IsolatedAsyncioTestCase):
         self.run.step.return_value = response(
             {**self.verdict, "evidence_ids": ["h:0:messages:4"], "relation": "reply_address", "answer": "WrongBot"}
         )
-        self.assertEqual(await self.verify(), "是RiverFox。")
+        self.assertEqual(json.loads(await self.verify())["name"], "RiverFox")
         self.run.user_question = "R姐的QQ号是谁"
         self.run.step.return_value = response({**self.verdict, "show_account": True,
             "evidence_ids": ["h:0:messages:4"], "relation": "reply_address"})
-        self.assertEqual(await self.verify(), "是 QQ 20202。")
+        verified = json.loads(await self.verify())
+        self.assertTrue(verified["show_account"])
+        self.assertEqual(verified["person_id"], "20202")
 
     async def test_requested_explanation_keeps_only_the_cited_original_quote(self):
         await self.lead()
@@ -102,13 +104,13 @@ class IdentityGuardTests(unittest.IsolatedAsyncioTestCase):
         quote = {"id": "h:0:messages:1", "text": "R姐要这个吗"}
         self.run.step.return_value = response({**self.verdict, "evidence_quote": quote})
         answer = await self.verify()
-        self.assertEqual(answer, "是RiverFox。依据是群里这句原话：「R姐要这个吗」")
+        self.assertEqual(json.loads(answer)["quote"], "R姐要这个吗")
         await self.run.finish("complete", answer)
         self.assertEqual(self.run.final_answer["evidence_ids"], ["h:0:messages:1"])
         self.run.step.return_value = response({
             **self.verdict, "evidence_quote": {**quote, "text": "不存在的说法"},
         })
-        self.assertEqual(await self.verify(), "是RiverFox。")
+        self.assertEqual(json.loads(await self.verify())["name"], "RiverFox")
 
     async def test_invalid_or_unrelated_account_and_citation_fail_closed(self):
         await self.lead()
@@ -151,6 +153,9 @@ class IdentityGuardTests(unittest.IsolatedAsyncioTestCase):
         manager = models.ModelManager()
         completions = AsyncMock(
             side_effect=[
+                make_response(FakeToolMessage([], content=json.dumps({
+                    "response_mode": "factual", "verify_group_identity": True, "content": "已有候选但缺少原话",
+                }))),
                 make_response(FakeToolMessage([make_tool_call("a", "recall_history", {"exact_phrase": "R姐"})])),
                 make_response(FakeToolMessage([], content=json.dumps({
                     "response_mode": "factual", "verify_group_identity": True, "content": "一般指WrongBot",
@@ -166,13 +171,14 @@ class IdentityGuardTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(adapter, "_create_completion", completions),
                 patch.object(tools, "execute_tool", AsyncMock(return_value=json.dumps(found))),
             ):
-                completions.side_effect = [*completions.side_effect, make_response(FakeToolMessage([], content="又猜错人"))]
+                completions.side_effect = [*completions.side_effect, make_response(FakeToolMessage([], content="原来喊的是 RiverFox 啊"))]
                 answer = await manager.run_turn(
                     [models.Message(role="user", content="R姐是谁", sender_id=10101)], role="chat", session_id="group_7"
                 )
-            self.assertEqual(str(answer), "是RiverFox。")
+            self.assertEqual(str(answer), "原来喊的是 RiverFox 啊")
+            self.assertIn("RiverFox", answer.agent_run.planning_result)
             self.assertEqual(answer.agent_run.identity_verdict["status"], "verified")
-            self.assertEqual(completions.await_count, 4)
+            self.assertEqual(completions.await_count, 5)
         finally:
             await adapter.client.close()
 

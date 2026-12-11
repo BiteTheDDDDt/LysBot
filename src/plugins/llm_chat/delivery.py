@@ -39,7 +39,7 @@ async def deliver_once(send, *, session_id=None):
 async def deliver_media(bot, *, group_id, user_id, media_type, data, caption: str = "", addressing: QQAddressing = QQAddressing()):
     """Send an already generated artifact, independently from its producer."""
     from nonebot.adapters.onebot.v11 import Message, MessageSegment
-    from .agent_runner import record_tool_delivery
+    from .agent_runner import current_run, deliver_reply, record_tool_delivery
     from .conversation import session_key
     if media_type not in {"image", "voice"}:
         raise ValueError(f"Unsupported media type: {media_type}")
@@ -47,12 +47,26 @@ async def deliver_media(bot, *, group_id, user_id, media_type, data, caption: st
     message = addressing.prefix(include_reply=media_type != "image") + segment if group_id else Message([segment])
     if caption:
         message.append(MessageSegment.text("\n" + caption))
-    async def send():
+    async def send(payload):
         if group_id:
-            return await bot.send_group_msg(group_id=group_id, message=message)
-        return await bot.send_private_msg(user_id=user_id, message=message)
+            return await bot.send_group_msg(group_id=group_id, message=payload)
+        return await bot.send_private_msg(user_id=user_id, message=payload)
+
+    run = current_run.get()
+    if run and run.render_media_intro:
+        from .memory import memory_manager
+        from .response_safety import INVALID_REPLY
+        try:
+            intro, response = await run.render_media_intro()
+            if intro and intro != INVALID_REPLY.rstrip("。"):
+                receipt = await deliver_reply(response, intro, lambda: send(MessageSegment.text(intro)), bot=bot, group_id=group_id)
+                if isinstance(receipt, dict) and receipt.get("message_id") is not None:
+                    await memory_manager.add_message(0 if group_id else user_id, "assistant", intro, group_id,
+                                                     model_spec=getattr(response, "model_spec", None))
+        except Exception as error:
+            logger.warning(f"[投递] 媒体前文字未完成，继续投递已准备的媒体: {type(error).__name__}")
     try:
-        status, receipt = await deliver_once(send, session_id=session_key(user_id, group_id))
+        status, receipt = await deliver_once(lambda: send(message), session_id=session_key(user_id, group_id))
     except asyncio.CancelledError:
         await record_tool_delivery("unconfirmed", None)
         raise

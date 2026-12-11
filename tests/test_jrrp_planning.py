@@ -68,7 +68,7 @@ class JrrpPlanningTests(unittest.IsolatedAsyncioTestCase):
                  patch.object(adapter, '_create_completion', AsyncMock(side_effect=[
                      make_response(FakeToolMessage([query])),
                      make_response(FakeToolMessage([], content=plan)),
-                     make_response(FakeToolMessage([], content='49分，车还没买，预算先被你开跑了')),
+                     make_response(FakeToolMessage([], content='车还没买，预算先被你开跑了')),
                  ])) as completion, \
                  patch.object(tools, 'execute_tool', AsyncMock(return_value=json.dumps({
                      'status': 'ok', 'items': [{'id': 'h:0:messages:81', 'kind': 'messages',
@@ -81,6 +81,6 @@ class JrrpPlanningTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('准备买车', saved[0].planning_result)
             self.assertIn('h:0:messages:81', saved[0].planning_result)
             self.assertIn('与聊天内容无因果关系', saved[0].planning_result)
-            send.assert_awaited_once_with('49分，车还没买，预算先被你开跑了')
+            send.assert_awaited_once_with('车还没买，预算先被你开跑了')
         finally:
             await adapter.client.close()

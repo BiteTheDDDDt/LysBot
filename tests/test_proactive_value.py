@@ -87,8 +87,9 @@ class ProactiveValueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(decision.action, "silent")
         decision = await self.plan({"action": "reply", "parts": [{"type": "text"}]}, trigger_kind="idle")
         self.assertEqual(decision.text_part_count, 1)
-        with self.assertRaises(ValueError):
-            await self.plan({"action": "reply", "parts": [{"type": "voice"}]}, trigger_kind="idle")
+        decision = await self.plan({"action": "reply", "parts": [{"type": "voice"}]}, trigger_kind="idle")
+        self.assertTrue(decision.media_unavailable)
+        self.assertEqual(decision.text_part_count, 1)
 
     async def test_generation_receives_same_policy(self):
         with (

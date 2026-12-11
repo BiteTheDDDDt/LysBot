@@ -23,7 +23,7 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         from src.plugins.llm_chat import commands, followups
         class GroupEvent(SimpleNamespace):
             pass
-        event = GroupEvent(user_id=101, group_id=7, sender=SimpleNamespace(card='', nickname='甲'))
+        event = GroupEvent(message_id=77, user_id=101, group_id=7, sender=SimpleNamespace(card='', nickname='甲'))
         async def generate(messages, **kwargs):
             run = agent_runner.AgentRunner(kwargs['session_id'])
             await run.start(messages)
@@ -45,8 +45,8 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
             bot = SimpleNamespace(self_id='42')
             await commands.handle_jrrp(event, bot)
             message = send.await_args.args[0]
-            self.assertEqual(message[0].type, 'at')
-            self.assertEqual(message[0].data['qq'], '101')
+            self.assertEqual(message[0].type, 'reply')
+            self.assertEqual(str(message[0].data['id']), '77')
             self.assertTrue(all(segment.is_text() for segment in message[1:]))
             self.assertEqual(message.extract_plain_text().strip(), '49，跟那个模型一样凑合用')
             self.assertEqual(card.await_args.args[2].model_spec, 'test:actual-fallback')

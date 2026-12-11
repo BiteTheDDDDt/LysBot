@@ -141,8 +141,8 @@ class CLIProxyAPIStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.usage["total_tokens"], 16)
         self.assertEqual(len(requests), 2)
         self.assertTrue(all(request["stream"] for request in requests))
-        self.assertEqual(requests[1]["tool_choice"]["function"]["name"], "send_voice")
-        self.assertEqual([tool["function"]["name"] for tool in requests[1]["tools"]], ["send_voice"])
+        self.assertIn("send_voice", [tool["function"]["name"] for tool in requests[1]["tools"]])
+        self.assertNotIn("tool_choice", requests[1])
         self.assertTrue(all(body.closed for body in bodies))
 
     async def test_media_generation_failure_stops_without_another_stream(self):

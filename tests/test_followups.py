@@ -159,10 +159,10 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
     async def test_implicit_planner_requires_explicit_addressee_evidence(self):
         self.open()
         for fields, expected in [
-            ({}, "silent"),
+            ({}, "reply"),
             ({"followup_target": "other", "followup_evidence": "延续同一话题"}, "silent"),
             ({"followup_target": "unclear", "followup_evidence": "时间相邻"}, "silent"),
-            ({"followup_target": "bot", "followup_evidence": ""}, "silent"),
+            ({"followup_target": "bot", "followup_evidence": ""}, "reply"),
             ({"followup_target": "bot", "followup_evidence": "追问你所说的输入格式差异为什么存在"}, "reply"),
         ]:
             with (

@@ -14,7 +14,7 @@ import re
 from .memory_index import connect
 from .retrieval import HistorySearch
 
-UNCERTAIN = "这我还真没对上号。"
+UNCERTAIN = "现有原话尚未证实称呼和账号的对应关系"
 HISTORY_TOOLS = {"recall_history", "read_history", "query_history"}
 
 
@@ -161,14 +161,11 @@ async def verify_identity(run, draft, backend, client, kwargs):
         "relation": verdict["relation"],
         "model": backend.model_name,
     }
-    # Do not let a verifier return the right ID but a hallucinated display name.
-    answer = (
-        f"是 QQ {uid}。" if verdict.get("show_account") is True else f"是{accounts[uid]}。"
-    )
+    result = {**run.identity_verdict, "name": accounts[uid], "show_account": verdict.get("show_account") is True}
     quote = verdict.get("evidence_quote")
     if isinstance(quote, dict) and quote.get("id") in cited:
         original = run.evidence[quote["id"]]["content"]
         excerpt = quote.get("text")
         if isinstance(excerpt, str) and 0 < len(excerpt.strip()) <= 240 and excerpt in original:
-            answer += f"依据是群里这句原话：「{excerpt.strip()}」"
-    return answer, usage
+            result["quote"] = excerpt.strip()
+    return json.dumps(result, ensure_ascii=False), usage

@@ -78,12 +78,12 @@ class ConversationStyleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_serious_identity_without_search_cannot_escape_verification(self):
         answer, calls = await self.answer("factual", "认真问，本群R姐是谁", identity=True)
-        self.assertEqual(answer, identity_guard.UNCERTAIN)
+        self.assertIn(identity_guard.UNCERTAIN, answer)
         self.assertEqual(calls, 1)
 
     async def test_mixed_question_still_checks_real_identity(self):
         answer, calls = await self.answer("mixed", "R姐到底谁，群里隐藏大佬是吧", identity=True)
-        self.assertEqual(answer, identity_guard.UNCERTAIN)
+        self.assertIn(identity_guard.UNCERTAIN, answer)
         self.assertEqual(calls, 1)
 
     async def test_public_person_question_does_not_require_group_history(self):
@@ -92,7 +92,7 @@ class ConversationStyleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_planner_can_verify_identity_followup_without_trigger_phrase(self):
         answer, calls = await self.answer("factual", "那他的QQ号呢", identity=True)
-        self.assertEqual(answer, identity_guard.UNCERTAIN)
+        self.assertIn(identity_guard.UNCERTAIN, answer)
         self.assertEqual(calls, 1)
 
     def test_invalid_envelope_cannot_select_social_mode(self):

@@ -24,6 +24,7 @@ class ReplyPolicy:
     text_parts: int | None = None
     addressing: QQAddressing | None = field(default=None, compare=False)
     implicit_followup: bool = False
+    text_before_media: bool = False
 
     @property
     def optional_participation(self) -> bool:
@@ -100,7 +101,8 @@ def _select_reply_policy(
 def select_reply_policy(current_messages, *, scene="chat", decision=None):
     policy = _select_reply_policy(current_messages, scene=scene, decision=decision)
     if decision:
-        return replace(policy, addressing=decision.addressing, implicit_followup=decision.followup_anchor is not None)
+        return replace(policy, addressing=decision.addressing, implicit_followup=decision.followup_anchor is not None,
+                       text_before_media=bool(decision.required_tool and decision.parts[0].type == "text"))
     return policy
 
 

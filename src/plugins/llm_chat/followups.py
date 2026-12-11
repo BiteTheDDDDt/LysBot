@@ -96,7 +96,7 @@ def context(group, records=None):
         "这是未引用、未@的潜在接话。先判断当前在跟谁说，再看内容。"
         "对方回应你近期发言中的具体问题、邀请或梗，或补充、纠正、反馈同一件事时，可以自然续上。"
         "不同群友也可以接住你的话，判断依据是具体内容。话题相同或时间相邻只能辅助判断；群友也可能是在彼此交流。"
-        "填写 followup_target=bot|other|unclear。选 bot 时填写对应的 followup_anchor_id，并在 followup_evidence 写清具体对应；"
+        "填写 followup_target=bot|other|unclear。选 bot 时填写对应的 followup_anchor_id，（能确定时填写）；"
         "对象是别人或不清楚时旁听。确定在接你的话后，对照那条已发回复：这次回答会多解决哪个问题、补哪条观点，或接住哪个笑点？"
         "若只能换个例子重说同一结论，或对方已接过你的提醒继续讨论，选 silent。"
         "几句连着说的内容当成一轮来听，有一个值得回应的点就只接那个点。"

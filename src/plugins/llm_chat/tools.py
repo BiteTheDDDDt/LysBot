@@ -20,6 +20,7 @@ from .capabilities import (
     READ_WEB_TOOL as READ_WEB_TOOL, QUERY_HISTORY_TOOL as QUERY_HISTORY_TOOL,
     MEMORY_TOOLS as MEMORY_TOOLS,
 )
+from .diagnostics import api_failure
 from .delivery import deliver_media, deliver_once
 from .qq_addressing import QQAddressing
 from .image_references import ImageReference, image_reference_store
@@ -499,7 +500,6 @@ async def send_picked_meme(planned: Optional[Dict[str, Any]], allow_reply: bool 
 async def send_voice(text: str, emotion: str = "neutral") -> str:
     """Generate a Gemini TTS clip and immediately send it as a QQ record message."""
     from .config import config
-    from .diagnostics import api_failure
     from .tts import EMOTION_PROMPTS, TTSGenerationError, generate_speech
 
     ctx = _voice_context.get() or {}
@@ -532,7 +532,7 @@ async def send_voice(text: str, emotion: str = "neutral") -> str:
     cooldown = max(0.0, float(config.google_tts_cooldown))
     remaining = cooldown - (time.monotonic() - _voice_last_sent_at.get(scope_key, 0.0))
     if remaining > 0:
-        return f"send_voice 暂时冷却中，请约 {remaining:.0f} 秒后再试"
+        return MediaExecutionFailure(f"语音还在冷却，约 {remaining:.0f} 秒后可用")
 
     try:
         speech = await generate_speech(transcript, emotion=emotion)
@@ -608,7 +608,7 @@ async def search_web_images(query: str) -> str:
     found = await search_images(query.strip())
     catalog = ctx.setdefault("web_images", {})
     catalog.update({image.id: image for image in found})
-    return json.dumps({"status": "ok", "items": [{"id": image.id, "title": image.title, "source": image.source}
+    return json.dumps({"status": "ok", "items": [{"id": image.id, "title": image.title, "source": image.source, "url": image.url}
                                                 for image in found]}, ensure_ascii=False)
 
 
@@ -620,7 +620,7 @@ async def send_web_image(image_id: str) -> str:
         return MediaInputUnavailable("这次无法再发送图片")
     image = ctx.get("web_images", {}).get(image_id) if isinstance(image_id, str) else None
     if not image:
-        return MediaInputUnavailable("没找到符合要求的图片")
+        return MediaInputUnavailable("该图片 ID 不在本轮搜索结果中，可重选候选或重新搜索")
     try:
         data = await download_preview(image)
     except (OSError, ValueError, httpx.HTTPError) as error:
@@ -728,17 +728,17 @@ async def generate_image(
     cooldown = max(0.0, float(config.image_gen_cooldown))
     remaining = cooldown - (time.monotonic() - _image_last_sent_at.get(scope_key, 0.0))
     if remaining > 0:
-        return f"generate_image 暂时冷却中，请约 {remaining:.0f} 秒后再试"
+        return MediaExecutionFailure(f"生图还在冷却，约 {remaining:.0f} 秒后可用")
 
     try:
         reference_args = {"reference_images": originals} if originals else {}
         generated = await generate_image_bytes(clean_prompt, orientation=orientation, **reference_args)
     except ImageGenerationError as exc:
         logger.warning(f"[generate_image] 生成失败 scope={scope_key}: {exc}")
-        return f"generate_image 生成失败：{exc}"
+        return MediaExecutionFailure("图片生成失败：" + str(api_failure(exc, operation="image.generate")["code"]))
     except Exception as exc:
         logger.exception(f"[generate_image] 未预期的生成错误 scope={scope_key}")
-        return f"generate_image 生成失败：{exc}"
+        return MediaExecutionFailure("图片生成失败：" + str(api_failure(exc, operation="image.generate")["code"]))
 
     try:
         delivery_status, send_result = await deliver_media(
@@ -746,7 +746,7 @@ async def generate_image(
             addressing=ctx.get("addressing", QQAddressing()))
     except Exception as exc:
         logger.error(f"[generate_image] QQ投递明确失败 scope={scope_key}: {exc}")
-        return f"generate_image 发送失败：{exc}"
+        return MediaExecutionFailure("图片已生成，但 QQ 投递失败")
 
     _image_last_sent_at[scope_key] = time.monotonic()
     if len(_image_last_sent_at) > 1000:

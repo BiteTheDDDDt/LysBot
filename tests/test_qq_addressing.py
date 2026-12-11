@@ -106,8 +106,8 @@ class AddressingTests(unittest.IsolatedAsyncioTestCase):
             decision=PlannerDecision(addressing=address, parts=[ReplyPart("text"), ReplyPart("text")]),
             planned_meme=None, send_text=send, group_chat=True,
         )
-        send.assert_awaited_once()
-        self.assertEqual([segment.data["qq"] for segment in send.await_args.args[1] if segment.type == "at"],
+        self.assertEqual(send.await_count, 2)
+        self.assertEqual([seg.data["qq"] for call in send.await_args_list for seg in call.args[1] if seg.type == "at"],
                          ["202", "303"])
 
         address.revise({"handoff_user_ids": []})
@@ -160,7 +160,7 @@ class AddressingTests(unittest.IsolatedAsyncioTestCase):
                 await adapter.chat([models.Message("user", "让搭档去找份资料")], tools_enabled=True)
             sent = create.await_args.args[1]
             self.assertEqual([tool["function"]["name"] for tool in sent["tools"]],
-                             ["recall_history", "get_group_facts"])
+                             ["recall_history", "search_web", "get_group_facts", "read_web"])
         finally:
             agent_runner.current_run.reset(token)
 
@@ -261,7 +261,7 @@ class AddressingTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("搭档", content)
             self.assertIn("⟦at1⟧", content)
             self.assertIn("正文直接对这些收话人说", content)
-            self.assertIn("本条是转达请求", content)
+            self.assertIn("交代给收话人", content)
             self.assertNotIn("mention_user_ids", content)
             self.assertNotIn("reply_to_message_id", content)
             self.assertNotIn("以下是真实事件候选ID", content)
