@@ -629,7 +629,7 @@ QQ表情: {'，'.join(faces or []) or '无'}
 {nearby}当前消息:
 {unsolicited_view(current_message) if proactive else current_message}
 """
-    if proactive and (own := await memory_manager.self_context(session_id)):
+    if group_id and (own := await memory_manager.self_context(session_id, live_only=not proactive)):
         prompt += "\n" + own
     if bot_self_id:
         prompt += f"\n你当前发言的 QQ 账号是 {bot_self_id}。"

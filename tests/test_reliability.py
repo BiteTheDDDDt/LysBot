@@ -41,7 +41,11 @@ class MemoryReliabilityTests(unittest.IsolatedAsyncioTestCase):
             bot.get_status.return_value = {"online": False, "good": True}
             self.assertIs(await health.check_onebot_online(), False)
             bot.get_status.return_value = {"online": True}
+            bot.get_version_info.return_value = {"app_version": "test-node"}
             self.assertIs(await health.check_onebot_online(), True)
+            self.assertIs(await health.check_onebot_online(), True)
+            self.assertEqual(accounts.gateway_versions["123"], "test-node")
+            bot.get_version_info.assert_awaited_once()
             bot.get_status.return_value = {"online": True, "good": False}
             self.assertIsNone(await health.check_onebot_online())
             bot.get_status.return_value = {"online": "true"}
@@ -342,6 +346,20 @@ class MemoryReliabilityTests(unittest.IsolatedAsyncioTestCase):
 
 
 class TurnReliabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mute_cancels_waiting_plans_and_prevents_late_sends_after_lift(self):
+        from src.plugins.llm_chat import chat
+        group = 72408
+        waiting = asyncio.create_task(asyncio.sleep(30))
+        chat.planner_wait_tasks[group] = waiting
+        with conversation.session_scope(f"group_{group}"):
+            chat.pause_group_replies(group)
+            with self.assertRaises(conversation.TurnSuperseded):
+                conversation.ensure_send_allowed(group)
+        await asyncio.gather(waiting, return_exceptions=True)
+        self.assertTrue(waiting.cancelled())
+        with conversation.session_scope(f"group_{group}"):
+            conversation.ensure_send_allowed(group)
+
     async def test_same_session_serializes_but_other_sessions_progress(self):
         entered, release = asyncio.Event(), asyncio.Event()
         order = []

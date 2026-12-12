@@ -11,7 +11,10 @@ from nonebot.adapters.onebot.v11.exception import ActionFailed
 from nonebot.exception import IgnoredException
 
 from lysbot import get_service_bot
-from src.onebot_accounts import Accounts, AccountAdapter, account_events, active_bots
+from src.onebot_accounts import (
+    Accounts, AccountAdapter, account_events, active_bots, group_is_muted, group_mute_context,
+    owned_group_lists,
+)
 
 
 def make_bot(account, groups):
@@ -19,6 +22,9 @@ def make_bot(account, groups):
         self_id=account,
         get_status=AsyncMock(return_value={"online": True, "good": True}),
         get_group_list=AsyncMock(return_value=[{"group_id": i} for i in groups]),
+        get_group_member_info=AsyncMock(return_value={"user_id": int(account), "role": "member",
+                                                     "shut_up_timestamp": 0}),
+        get_group_info=AsyncMock(return_value={"group_all_shut": 0}),
         send_private_msg=AsyncMock(),
     )
 
@@ -26,6 +32,11 @@ def make_bot(account, groups):
 def message(group):
     return Mock(group_id=group, user_id=33, time=int(time.time()) + 1,
                 post_type="message", notice_type=None)
+
+
+def mute(when, duration=3600, target=11):
+    return Mock(post_type="notice", notice_type="group_ban", time=when, group_id=2,
+                user_id=target, operator_id=44, duration=duration, sub_type="ban" if duration else "lift_ban")
 
 
 class AccountTests(unittest.IsolatedAsyncioTestCase):
@@ -358,6 +369,93 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
         self.wire.reset_mock()
         self.assertEqual(self.accounts.status("11"), "online")
         await self.assert_business_access(self.main, True)
+
+    async def test_dual_account_mute_records_once_and_stops_only_group_speech(self):
+        await self.accounts.observe(self.bots, 0)
+        await account_events(self.main, message(2))
+        stop = self.accounts.on_group_muted = Mock()
+        start = int(time.time())
+        with self.assertRaises(IgnoredException):
+            await account_events(self.spare, mute(start))
+        await account_events(self.main, mute(start))
+        stop.assert_called_once_with(2)
+        event = message(2)
+        await account_events(self.main, event)
+        self.assertTrue(event._llm_listen_only)
+        self.assertIn("44", group_mute_context(2))
+        self.assertFalse(group_mute_context(1))
+        self.assertTrue(self.accounts.can_serve(self.main, 2))
+        self.assertFalse(self.accounts.can_serve(self.spare, 2))
+        for api in ("send_group_msg", "send_msg", "send_group_forward_msg", "group_poke", "send_poke"):
+            with self.assertRaises(RuntimeError):
+                await self.adapter._call_api(self.main, api, group_id=2)
+        self.wire.assert_not_awaited()
+        await self.adapter._call_api(self.main, "get_group_info", group_id=2)
+        await self.adapter._call_api(self.main, "send_group_msg", group_id=1)
+        await self.adapter._call_api(self.main, "send_private_msg", user_id=33)
+        groups = [g["group_id"] async for _, rows in owned_group_lists(self.bots) for g in rows]
+        self.assertEqual(groups, [1, 3])
+        self.assertEqual(self.accounts.active, "11")
+        self.main.send_private_msg.assert_not_awaited()
+        with patch("time.time", return_value=start + 3600):
+            self.assertFalse(group_is_muted(2))
+            self.assertIn("到期", group_mute_context(2))
+            await self.adapter._call_api(self.main, "send_group_msg", group_id=2)
+        with patch("time.time", return_value=start + 3600 + 86400):
+            self.assertFalse(group_mute_context(2))
+
+    async def test_group_mute_respects_roles_independent_bans_and_early_lift(self):
+        await self.accounts.observe(self.bots, 0)
+        await account_events(self.main, message(2))
+        start = int(time.time()) - 10
+        self.accounts.group_notice(self.main, mute(start, target=33))
+        self.accounts.group_notice(self.main, mute(start, target=22))
+        self.assertFalse(group_is_muted(2))
+        self.accounts.group_notice(self.main, mute(int(time.time()), target=0))
+        self.assertTrue(group_is_muted(2))
+        self.accounts.group_notice(self.main, Mock(notice_type="group_admin", group_id=2, user_id=11, sub_type="set"))
+        self.assertFalse(group_is_muted(2))
+        self.accounts.group_notice(self.main, mute(start))
+        self.accounts.group_notice(self.main, mute(int(time.time()), 0, target=0))
+        self.assertTrue(group_is_muted(2))
+        self.accounts.group_notice(self.main, mute(start + 2, 0))
+        self.accounts.group_notice(self.spare, mute(start))
+        self.assertFalse(group_is_muted(2))
+        self.assertIn("解除", group_mute_context(2))
+        self.assertNotIn("全员", group_mute_context(2))
+
+    async def test_single_account_reconciles_after_disconnect_without_polling_per_message(self):
+        self.bots.pop("22")
+        self.accounts = Accounts("", "", self.path)
+        self.bind_accounts()
+        await self.accounts.observe(self.bots, 0)
+        self.main.get_group_member_info.return_value["shut_up_timestamp"] = int(time.time()) + 500
+        await asyncio.gather(*(account_events(self.main, message(2)) for _ in range(4)))
+        self.main.get_group_member_info.assert_awaited_once()
+        self.assertTrue(group_is_muted(2))
+        self.accounts = Accounts("", "", self.path)
+        self.bind_accounts()
+        await self.accounts.observe(self.bots, 0)
+        self.main.get_group_member_info.side_effect = TimeoutError
+        await account_events(self.main, message(2))
+        self.assertTrue(group_is_muted(2))
+        self.main.get_group_member_info.side_effect = None
+        self.main.get_group_member_info.return_value["shut_up_timestamp"] = 0
+        self.accounts.connection_closed(self.main)
+        self.accounts.connection_opened(self.main)
+        await self.accounts.observe(self.bots, 1)
+        await account_events(self.main, message(2))
+        self.assertFalse(group_is_muted(2))
+        self.assertIn("解除", group_mute_context(2))
+
+    async def test_live_mute_beats_in_flight_refresh(self):
+        await self.accounts.observe(self.bots, 0)
+        async def stale_member(**params):
+            self.accounts.group_notice(self.spare, mute(int(time.time())))
+            return {"user_id": 11, "shut_up_timestamp": 0}
+        self.main.get_group_member_info.side_effect = stale_member
+        await account_events(self.main, message(2))
+        self.assertTrue(group_is_muted(2))
 
     async def test_block_stops_non_message_writes_and_still_allows_status_diagnostics(self):
         await self.accounts.observe(self.bots, 0)

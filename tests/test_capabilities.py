@@ -12,6 +12,17 @@ from src.plugins.llm_chat import capabilities, conversation, tools
 
 
 class CapabilityTests(unittest.TestCase):
+    def test_unknown_mute_values_are_distinct_from_unmuted(self):
+        from src.group_speech import all_muted, mute_until
+
+        self.assertIsNone(all_muted({}))
+        self.assertIsNone(all_muted({"group_all_shut": "unknown"}))
+        self.assertIs(all_muted({"group_all_shut": 0}), False)
+        self.assertIs(all_muted({"group_all_shut": True}), True)
+        self.assertEqual(mute_until({"shut_up_timestamp": "0"}), 0)
+        for value in (None, -1, False, "unknown", 2**32):
+            self.assertIsNone(mute_until({"shut_up_timestamp": value}))
+
     def test_every_declared_tool_has_one_schema_and_execution_owner(self):
         names = [item["function"]["name"] for item in tools.AVAILABLE_TOOLS]
         self.assertEqual(len(names), len(set(names)))
@@ -95,7 +106,8 @@ class TaskOwnershipTests(unittest.IsolatedAsyncioTestCase):
         members = [{"group_id": group, "user_id": uid, "nickname": name, "role": "member"}
                    for group, uid, name in [(7, 21, "Alex B"), (7, 20, "Alex A"), (8, 22, "Alex C")]]
         bot = SimpleNamespace(self_id=999, get_group_member_list=AsyncMock(return_value=members),
-                              get_group_info=AsyncMock(return_value={"group_id": 7, "group_name": "测试群", "member_count": 10}),
+                              get_group_info=AsyncMock(return_value={"group_id": 7, "group_name": "测试群",
+                                                                     "member_count": 10, "group_all_shut": -1}),
                               call_api=AsyncMock(return_value=[{"notice_id": "a", "publish_time": 5,
                                                                 "message": {"text": "周六活动"}}]))
         token = current_session_id.set("group_7")
@@ -106,6 +118,7 @@ class TaskOwnershipTests(unittest.IsolatedAsyncioTestCase):
             return json.loads(await tools.execute_tool("get_group_facts", {"scope": scope, **args}))
         group = await read("group")
         self.assertEqual(group["items"][0]["member_count"], 10)
+        self.assertIn("全员禁言开启", group["items"][0]["excerpt"])
         first = await read("members", query="aleX", role="member", limit=1)
         self.assertEqual((first["total"], first["items"][0]["user_id"]), (2, "20"))
         second = await read("members", query="alex", offset=first["next_offset"], limit=1)
@@ -136,6 +149,8 @@ class TaskOwnershipTests(unittest.IsolatedAsyncioTestCase):
             own = json.loads(await tools.execute_tool("get_group_facts", {"scope": "bot"}))
             self.assertEqual(own["items"][0]["display_name"], "磷叶石 [GPT-6.1 Sol]")
             self.assertTrue(own["items"][0]["is_bot"])
+            self.assertIsNone(own["items"][0]["shut_up_timestamp"])
+            self.assertIn("个人禁言状态未知", own["items"][0]["excerpt"])
             bot.get_group_member_info.assert_awaited_once_with(group_id=7, user_id=999, no_cache=True)
             roles = json.loads(await tools.execute_tool("get_group_facts", {"scope": "leadership"}))
             self.assertEqual([item["role"] for item in roles["items"]], ["owner", "admin"])
@@ -150,6 +165,29 @@ class TaskOwnershipTests(unittest.IsolatedAsyncioTestCase):
         finally:
             tools.clear_poke_context()
             current_session_id.reset(token)
+
+    async def test_member_and_bot_mutes_are_refreshed_and_expire(self):
+        from datetime import UTC, datetime
+
+        from src.plugins.llm_chat.model_types import current_session_id
+
+        expiry = int(datetime.now(UTC).timestamp()) + 3600
+        expiry_text = datetime.fromtimestamp(expiry, UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        lookup = AsyncMock()
+        bot = SimpleNamespace(self_id=999, get_group_member_info=lookup)
+        self.addCleanup(current_session_id.reset, current_session_id.set("group_7"))
+        tools.set_poke_context(7, 42, bot)
+        self.addCleanup(tools.clear_poke_context)
+        for scope, target, until in [("bot", 999, expiry), ("member", 42, 1), ("bot", 999, 0)]:
+            lookup.return_value = {"group_id": 7, "user_id": target, "nickname": "甲", "shut_up_timestamp": until}
+            result = json.loads(await tools.get_group_facts(scope, target if scope == "member" else ""))
+            lookup.assert_awaited_with(group_id=7, user_id=target, no_cache=True)
+            item = result["items"][0]
+            self.assertEqual(item["shut_up_timestamp"], until)
+            expected = f"个人禁言至 {expiry_text}" if until == expiry else "无个人禁言"
+            self.assertIn(expected, item["excerpt"])
+        lookup.return_value = None
+        self.assertEqual(json.loads(await tools.get_group_facts("bot"))["status"], "unavailable")
 
     async def test_tool_error_does_not_leak_activity_or_arguments(self):
         async def failing(query):

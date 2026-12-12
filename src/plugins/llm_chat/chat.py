@@ -26,7 +26,7 @@ from .reply_policy import (
     MEDIA_REPLY, constrain_plan, current_request_text, enforce_reply_budget,
     select_reply_policy,
 )
-from src.onebot_accounts import group_bot_ids
+from src.onebot_accounts import group_bot_ids, group_is_muted
 
 from .planner import PlannerDecision, execute_planned_side_effect, plan_chat_action
 from .qq_addressing import MessageTarget, QQAddressing
@@ -135,6 +135,16 @@ def _cancel_planner_wait(group_id: int) -> None:
         task.cancel()
 
 
+def pause_group_replies(group_id: int) -> None:
+    """Drop pending speech without erasing received messages or confirmed deliveries."""
+    from . import followups
+    from .conversation import invalidate
+    invalidate(session_key(0, group_id))
+    _cancel_planner_wait(group_id)
+    proactive_manager.cancel_wait(group_id)
+    followups.windows.pop(group_id, None)
+
+
 async def _resume_after_planner_wait(
     *,
     bot: Bot,
@@ -166,6 +176,7 @@ async def _resume_after_planner_wait(
                 f"({replan_index}/{max_replans})"
             )
             await asyncio.sleep(delay)
+            ensure_send_allowed(group_id)
 
             recent_context = proactive_manager.get_recent_messages_text(
                 group_id,
@@ -644,6 +655,14 @@ async def add_to_aggregation_buffer(bot: Bot, event: GroupMessageEvent,
 group_message_listener = on_message(priority=5, block=False)
 
 
+async def _listen_only(event: GroupMessageEvent) -> bool:
+    return bool(getattr(event, "_llm_listen_only", False) or group_is_muted(event.group_id))
+
+
+# Capture muted traffic before priority-1 commands, including /jrrp.
+muted_group_listener = on_message(rule=Rule(_listen_only), priority=0, block=True)
+
+
 def _group_message_direction(
     event: GroupMessageEvent,
     message: str,
@@ -766,6 +785,7 @@ async def close_incoming_tasks() -> None:
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
+@muted_group_listener.handle()
 @group_message_listener.handle()
 async def record_group_message(bot: Bot, event: GroupMessageEvent):
     sid = session_key(event.user_id, event.group_id)
@@ -980,6 +1000,8 @@ async def _enrich_group_record(bot, event, resolved, stored_message, sender_name
     logger.info(f"[群聊记忆] 消息已保存")
     event._llm_memory_content = formatted_content
     ensure_current_session()
+    if await _listen_only(event):
+        return
 
     from .image_observations import unsolicited_view
     proactive_content = unsolicited_view(formatted_content)
@@ -1036,6 +1058,8 @@ async def should_respond(event: MessageEvent) -> bool:
 
     # 群聊判断触发条件
     if isinstance(event, GroupMessageEvent):
+        if await _listen_only(event):
+            return False
         message = event.get_plaintext().strip()
         targets_bot, directed_elsewhere = _group_message_direction(event, message)
         return targets_bot or bool((message or getattr(event, "_llm_image_followups", None))

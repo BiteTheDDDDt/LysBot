@@ -418,6 +418,7 @@ jrrp_cmd = on_command("jrrp", aliases={"今日人品", "-jrrp"}, priority=1, blo
 
 
 @jrrp_cmd.handle()
+@serialized_turn(lambda event, bot=None: session_key(event.user_id, getattr(event, "group_id", None)))
 async def handle_jrrp(event: MessageEvent, bot: Bot = None):
     """查询今日人品并获取大模型评论"""
     user_id = event.user_id

@@ -170,7 +170,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         if addressing.candidates:
             planning_messages.append(planning_address_message)
     from .memory import memory_manager
-    own = await memory_manager.self_context(session_id) if runner.memory_path and session_id else ""
+    own = await memory_manager.self_context(session_id, live_only=not runner.memory_path) if session_id else ""
     if own:
         planning_messages.append(Message(role="user", is_reference=True, content=own))
     if background:

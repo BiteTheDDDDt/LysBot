@@ -1,6 +1,7 @@
 """Live OneBot group and member data scoped to the current conversation."""
-from datetime import datetime
+from datetime import UTC, datetime
 
+from src.group_speech import all_muted, mute_until
 from src.onebot_accounts import group_bot_ids
 
 
@@ -16,8 +17,9 @@ async def group_details(bot, group_id):
               "group_create_time", "group_level", "group_all_shut")
     item = {k: row[k][:1000] if isinstance(row[k], str) else row[k] for k in fields if row.get(k) is not None}
     observed = _observed()
+    mode = {True: "开启", False: "关闭", None: "状态未知"}[all_muted(row)]
     item.update(id=f"qq:group:{group_id}", kind="group_facts", read_state="live", group_id=str(group_id),
-                observed_at=observed, excerpt=row["group_name"])
+                observed_at=observed, excerpt=f"{row['group_name']} · 全员禁言{mode}")
     return {"status": "ok", "items": [item], "observed_at": observed}
 
 
@@ -34,6 +36,15 @@ def member_item(row, scope, self_id, observed):
         for key in ("title", "level", "join_time", "last_sent_time"):
             if row.get(key):
                 item[key] = row[key]
+        until = mute_until(row)
+        item["shut_up_timestamp"] = until
+        if until is None:
+            item["excerpt"] += " · 个人禁言状态未知"
+        elif until > datetime.fromisoformat(observed).timestamp():
+            local_end = datetime.fromtimestamp(until, UTC).astimezone()
+            item["excerpt"] += f" · 个人禁言至 {local_end:%Y-%m-%d %H:%M:%S}"
+        else:
+            item["excerpt"] += " · 无个人禁言"
     return item
 
 

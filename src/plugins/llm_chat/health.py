@@ -22,7 +22,17 @@ def check_database() -> bool:
 
 
 async def check_onebot_online() -> bool | None:
-    await accounts.observe(dict(get_bots()), time.monotonic())
+    bots = dict(get_bots())
+    await accounts.observe(bots, time.monotonic())
+    # Record the gateway build once per connection, independently of QQ readiness.
+    for key, bot in bots.items():
+        if accounts.is_online(bot) and key not in accounts.gateway_versions:
+            try:
+                info = await bot.get_version_info(_timeout=2)
+            except Exception:
+                info = None
+            if accounts.is_current(bot):
+                accounts.gateway_versions[key] = str(info.get("app_version") or "") if isinstance(info, dict) else ""
     return service_online(accounts.statuses())
 
 
@@ -46,6 +56,7 @@ def write_health(database_ok: bool, error: str = "") -> None:
         "database_ok": database_ok, "onebot_connected": bool(connected),
         "qq_online": service_online(statuses),
         "account_statuses": statuses,
+        "gateway_versions": accounts.gateway_versions,
         "blocked_qq": sorted(key for key, state in statuses.items() if state == AccountStatus.BLOCKED),
         **({"active_qq": accounts.active, "standby_connected": accounts.standby in connected} if accounts.enabled else {}),
         "error": error,

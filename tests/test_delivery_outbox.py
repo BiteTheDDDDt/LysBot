@@ -29,7 +29,7 @@ class DeliveryOutboxTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "history.db"
         self.outbox = DeliveryOutbox(self.path)
-        self.bot = SimpleNamespace(send_group_msg=AsyncMock(return_value={"message_id": 42}))
+        self.bot = SimpleNamespace(self_id="999", send_group_msg=AsyncMock(return_value={"message_id": 42}))
         self.key = "briefing:71:2026-10-17"
         conversation.start()
 

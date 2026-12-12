@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import Optional
 
+from src.onebot_accounts import group_is_muted
+
 
 class TurnSuperseded(asyncio.CancelledError):
     """A control command invalidated this turn before its next side effect."""
@@ -154,6 +156,8 @@ def memory_write_allowed(session_id: str) -> bool:
 
 def ensure_send_allowed(group_id: Optional[int] = None) -> None:
     ensure_current_session()
+    if group_is_muted(group_id):
+        raise TurnSuperseded()
 
 
 def serialized_turn(key_fn, *, background: bool = False):

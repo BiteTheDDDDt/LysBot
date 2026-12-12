@@ -359,8 +359,8 @@ GROUP_FACTS_TOOL = {
     "type": "function",
     "function": {
         "name": "get_group_facts",
-        "description": "读取当前群的 QQ 实时资料。group 查群名、人数和群简介等；notices 按发布时间查群公告；members 浏览或搜索成员，返回匹配总数和分页位置；"
-        "leadership 查群主与管理员；bot 查当前值班号的群名片；member 按 QQ 号读取成员详细资料；"
+        "description": "读取当前群的 QQ 实时资料。group 查群名、人数、群简介和全员禁言；notices 按发布时间查群公告；members 浏览或搜索成员，返回匹配总数和分页位置；"
+        "leadership 查群主与管理员；bot 查当前值班号，member 按 QQ 号查成员，均含群名片和个人禁言状态；"
         "avatar 取成员头像的图片引用。成员查询返回的本群账号可用于送达，图片引用可用于后续操作。",
         "parameters": {"type": "object", "properties": {
             "scope": {"type": "string", "enum": ["group", "members", "notices", "bot", "leadership", "member", "avatar"]},

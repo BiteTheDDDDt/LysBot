@@ -44,6 +44,9 @@ _driver = _nb.get_driver()
 
 @_driver.on_startup
 async def _llm_chat_start_background_workers():
+    from src.onebot_accounts import accounts
+    from .chat import pause_group_replies
+    accounts.on_group_muted = pause_group_replies
     from .model_identity import refresh_proxy_model_identity
     await refresh_proxy_model_identity()
     from .memory import memory_manager

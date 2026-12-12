@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -97,10 +98,36 @@ async def exercise(root, directory, model_port, requests):
                                "role": "member", "title": ""},
                 }
                 health = directory / "data" / "health.json"
+                state = directory / "data" / "onebot-accounts.json"
+                ban = {"time": int(time.time()), "self_id": 999, "post_type": "notice",
+                       "notice_type": "group_ban", "group_id": 7, "user_id": 999, "operator_id": 77,
+                       "sub_type": "ban", "duration": 60}
+                muted = True
 
                 async def send_when_online():
+                    nonlocal muted
                     while not (health.exists() and json.loads(health.read_text(encoding="utf-8")).get("qq_online") is True):
                         await asyncio.sleep(0.1)
+                    await connection.send(json.dumps(ban))
+                    def speech():
+                        return json.loads(state.read_text(encoding="utf-8"))["group_speech"].get("999:7", {})
+                    while not state.exists() or not speech().get("until"):
+                        await asyncio.sleep(0.05)
+                    await connection.send(json.dumps(dict(event, message_id=2)))
+                    await connection.send(json.dumps(dict(event, message_id=3, raw_message="/jrrp",
+                                                           message=[{"type": "text", "data": {"text": "/jrrp"}}])))
+                    db = sqlite3.connect(environment["LLM_CHAT_DATABASE_PATH"])
+                    try:
+                        while db.execute("SELECT count(*) FROM messages_detail WHERE session_id='group_7' "
+                                         "AND role='user'").fetchone()[0] < 2:
+                            await asyncio.sleep(0.05)
+                    finally:
+                        db.close()
+                    assert not requests, "Muted traffic should be recorded without planning"
+                    await connection.send(json.dumps(dict(ban, duration=0, sub_type="lift_ban")))
+                    while not speech().get("lifted"):
+                        await asyncio.sleep(0.05)
+                    muted = False
                     await connection.send(json.dumps(event))
 
                 reply = None
@@ -116,16 +143,20 @@ async def exercise(root, directory, model_port, requests):
                             data = {"online": True, "good": True}
                         elif name == "get_group_list":
                             data = [{"group_id": 7, "group_name": "测试群"}]
+                        elif name == "get_group_info":
+                            data = {"group_id": 7, "group_all_shut": 0}
                         elif name == "get_group_member_info":
                             params = action["params"]
                             if int(params["user_id"]) == 999:
                                 assert int(params["group_id"]) == 7 and params["no_cache"] is True
                                 data = {"user_id": 999, "nickname": "磷叶石", "card": "磷叶石 [smoke-live-model]", "role": "member"}
+                                data["shut_up_timestamp"] = ban["time"] + 60 if muted else 0
                             else:
                                 data = {"user_id": 42, "nickname": "测试成员", "card": "测试成员"}
                         elif name == "get_group_member_list":
                             data = [{"user_id": 42, "nickname": "测试成员", "card": "测试成员"}]
                         elif name in {"send_group_msg", "send_msg"}:
+                            assert not muted
                             data = {"message_id": 123}
                             reply = action.get("params", {}).get("message")
                         await connection.send(json.dumps({"status": "ok", "retcode": 0,
@@ -135,6 +166,7 @@ async def exercise(root, directory, model_port, requests):
                 assert any(message.get("role") == "tool" and "smoke-live-model" in str(message.get("content"))
                            for item in requests for message in item.get("messages", [])), "Live group facts were not read"
                 assert requests, "Model endpoint was not called"
+                assert any("由 QQ 77 解除" in str(item) for item in requests), "Mute history missing after lift"
                 assert all(item["model"] == "smoke-general" for item in requests)
                 for item in requests:
                     names = {tool["function"]["name"] for tool in item.get("tools", [])}
@@ -152,7 +184,6 @@ async def exercise(root, directory, model_port, requests):
                             break
                         await asyncio.sleep(0.1)
                 assert snapshot["qq_online"] is False
-                state = directory / "data" / "onebot-accounts.json"
                 assert "999" in json.loads(state.read_text(encoding="utf-8"))["blocked"]
                 print(f"PASS: real startup, OneBot message/reply, {len(requests)} general-model calls, live group card read, master extension executed, forced offline persisted")
         except Exception:

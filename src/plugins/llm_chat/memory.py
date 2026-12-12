@@ -9,6 +9,8 @@ from dataclasses import dataclass, asdict, replace
 from datetime import date, datetime, timedelta
 import time
 
+from src.onebot_accounts import group_mute_context
+
 from .models import Message, model_manager
 from .memory_queries import MemoryQueries
 from .digest_repository import DigestRepository
@@ -706,11 +708,15 @@ class MemoryManager:
             rows = await cursor.fetchall()
         return "\n".join(f"[{when} messages.id={mid}] {text[:240]}" for mid, when, text in reversed(rows))
 
-    async def self_context(self, session_id):
+    async def self_context(self, session_id, *, live_only=False):
         """A small first-person context shared by planning and chat rendering."""
-        quotes = await self.self_perspective(session_id)
-        sections = ["自己说过的话（按时间）：\n" + quotes] if quotes else []
-        if self._db is not None and session_id.startswith("group_") and session_id[6:].isdecimal():
+        group_id = int(session_id[6:]) if session_id.startswith("group_") and session_id[6:].isdecimal() else None
+        sections = []
+        if group_id and (status := group_mute_context(group_id)):
+            sections.append(status)
+        if not live_only and (quotes := await self.self_perspective(session_id)):
+            sections.append("自己说过的话（按时间）：\n" + quotes)
+        if not live_only and self._db is not None and group_id:
             async with self._db.execute(
                 "SELECT b.briefing_date,json_extract(b.card_json,'$.dream_motif') FROM daily_briefings b "
                 "JOIN messages_detail m ON m.id=json_extract(b.card_json,'$.dream_source_id') "
@@ -719,7 +725,7 @@ class MemoryManager:
                 "AND instr(m.content,json_extract(b.card_json,'$.dream_motif'))>0 "
                 "AND m.id>COALESCE((SELECT CAST(value AS INTEGER) FROM kv_meta WHERE key=?),0) "
                 "AND b.published_at>=? ORDER BY b.published_at DESC LIMIT 1",
-                (int(session_id[6:]), config.persona_file, session_id, "memory_corrected_through:" + session_id,
+                (group_id, config.persona_file, session_id, "memory_corrected_through:" + session_id,
                  (datetime.now() - timedelta(days=2)).isoformat()),
             ) as cursor:
                 dream = await cursor.fetchone()

@@ -5,7 +5,7 @@ import json
 import os
 import time
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 
@@ -13,6 +13,8 @@ from nonebot import get_bots, logger
 from nonebot.adapters.onebot.v11 import Adapter, Bot, Event, MessageEvent
 from nonebot.exception import IgnoredException
 from nonebot.message import event_preprocessor
+
+from .group_speech import GroupSpeech
 
 
 _event_group = ContextVar("onebot_event_group", default=None)
@@ -57,6 +59,7 @@ class Accounts:
         self.groups = set()
         self.memberships = {}
         self._sessions: dict[str, AccountSession] = {}
+        self.gateway_versions: dict[str, str] = {}
         self._observe_lock = asyncio.Lock()
         self.connections_changed = asyncio.Event()
         self.cutover = 0
@@ -65,8 +68,13 @@ class Accounts:
         self.next_refresh = 0
         self.served = set()
         self.outage_reported = False
+        self.speech: dict[str, GroupSpeech] = {}
+        self._speech_refresh = {}
+        self._speech_locks = {}
+        self.on_group_muted = None
         if path.exists():
             state = json.loads(path.read_text(encoding="utf-8"))
+            self.speech = {key: GroupSpeech(**row) for key, row in state.get("group_speech", {}).items()}
             for account in state["blocked"]:
                 self._sessions[account] = AccountSession(None, AccountStatus.BLOCKED)
             if self.enabled and state["pair"] == [primary, standby]:
@@ -93,6 +101,7 @@ class Accounts:
                     pending=self.pending,
                     served=sorted(self.served),
                     outage_reported=self.outage_reported,
+                    group_speech={key: asdict(value) for key, value in self.speech.items()},
                 ),
                 ensure_ascii=False,
             ),
@@ -118,6 +127,7 @@ class Accounts:
         return session.status if session else AccountStatus.UNKNOWN
 
     def connection_opened(self, bot):
+        self.gateway_versions.pop(bot.self_id, None)
         status = AccountStatus.BLOCKED if self.status(bot.self_id) == AccountStatus.BLOCKED else AccountStatus.UNKNOWN
         self._sessions[bot.self_id] = AccountSession(bot, status)
         self.connections_changed.set()
@@ -125,6 +135,7 @@ class Accounts:
     def connection_closed(self, bot):
         session = self._sessions.get(bot.self_id)
         if session and session.bot is bot:
+            self.gateway_versions.pop(bot.self_id, None)
             status = AccountStatus.BLOCKED if session.status == AccountStatus.BLOCKED else AccountStatus.OFFLINE
             self._sessions[bot.self_id] = AccountSession(None, status)
             self.connections_changed.set()
@@ -175,6 +186,73 @@ class Accounts:
     def can_serve(self, bot, group=None):
         return self.is_online(bot) and self.owns(bot.self_id, group)
 
+    def group_speech(self, group):
+        for key in self._sessions:
+            if self.owns(key, group) and (state := self.speech.get(f"{key}:{group}")):
+                return state
+        return GroupSpeech()
+
+    def _set_speech(self, account, group, state):
+        key = f"{account}:{group}"
+        previous = self.speech.get(key, GroupSpeech())
+        if previous == state:
+            return
+        self.speech[key] = state
+        now = int(time.time())
+        if self.owns(account, group) and state.muted(now) and not previous.muted(now) and self.on_group_muted:
+            self.on_group_muted(group)
+        self.save()
+
+    def group_notice(self, bot, event):
+        if not self.is_current(bot):
+            return
+        identities = (self.primary, self.standby) if self.enabled else (bot.self_id,)
+        if bot.self_id not in identities:
+            return
+        group = event.group_id
+        for account in identities:
+            if event.user_id and str(event.user_id) != account:
+                continue
+            previous = self.speech.get(f"{account}:{group}", GroupSpeech())
+            if event.notice_type == "group_admin":
+                updated = replace(previous, role="admin" if event.sub_type == "set" else "member")
+            else:
+                updated = previous.notice(event)
+            self._set_speech(account, group, updated)
+
+    async def refresh_speech(self, bot, group):
+        """Reconcile once on first use after (re)connection. Coalesce concurrent arrivals."""
+        key = f"{bot.self_id}:{group}"
+        if not self.can_serve(bot, group):
+            return
+        if time.monotonic() < self._speech_refresh.get(key, 0):
+            return
+        async with self._speech_locks.setdefault(key, asyncio.Lock()):
+            if time.monotonic() < self._speech_refresh.get(key, 0):
+                return
+            previous = self.speech.get(key)
+
+            async def read(action, **params):
+                try:
+                    result = await action(group_id=group, no_cache=True, _timeout=5, **params)
+                    if isinstance(result, dict) and str(result.get("group_id", group)) == str(group):
+                        return result
+                except Exception as exc:
+                    logger.warning(f"群发言状态刷新失败: {type(exc).__name__}")
+                return {}
+
+            member, info = await asyncio.gather(
+                read(bot.get_group_member_info, user_id=int(bot.self_id)), read(bot.get_group_info),
+            )
+            if not self.can_serve(bot, group) or self.speech.get(key) is not previous:
+                return  # A newer notice or another connection won the race.
+            if str(member.get("user_id")) != bot.self_id:
+                member = {}
+            now = int(time.time())
+            state = (previous or GroupSpeech()).reconcile(member, info, now)
+            self._set_speech(bot.self_id, group, state)
+            self._speech_refresh[key] = float("inf") if member and info else time.monotonic() + 60
+
     async def observe(self, bots, now):
         async with self._observe_lock:
             await asyncio.gather(*(self._probe(bot) for bot in bots.values()))
@@ -190,6 +268,8 @@ class Accounts:
         if self._sessions.get(bot.self_id) is session:
             if status == AccountStatus.ONLINE and session.status != status:
                 self.next_refresh = 0
+                self._speech_refresh = {k: v for k, v in self._speech_refresh.items()
+                                        if not k.startswith(f"{bot.self_id}:")}
             self._sessions[bot.self_id] = AccountSession(bot, status)
 
     async def _memberships(self, account):
@@ -303,6 +383,14 @@ def group_service_bots():
             and (not accounts.enabled or key in (accounts.primary, accounts.standby))}
 
 
+def group_is_muted(group_id):
+    return bool(group_id and accounts.group_speech(group_id).muted(int(time.time())))
+
+
+def group_mute_context(group_id: int) -> str:
+    return accounts.group_speech(group_id).context(int(time.time())) if group_id else ""
+
+
 async def owned_group_lists(bots):
     seen = set()
     for account, bot in bots.items():
@@ -315,8 +403,10 @@ async def owned_group_lists(bots):
         for group in groups:
             gid = group.get("group_id")
             if gid and gid not in seen and accounts.owns(account, gid):
-                owned.append(group)
                 seen.add(gid)
+                await accounts.refresh_speech(bot, int(gid))
+                if not group_is_muted(gid):
+                    owned.append(group)
         yield bot, owned
 
 
@@ -335,12 +425,26 @@ def accepts_event(bot, event):
 
 @event_preprocessor
 async def account_events(bot: Bot, event: Event):
-    if getattr(event, "notice_type", None) == "bot_offline":
+    if getattr(event, "notice_type", None) in ("group_ban", "group_admin"):
+        accounts.group_notice(bot, event)
+        if accounts.can_serve(bot, event.group_id):
+            return
+    elif getattr(event, "notice_type", None) == "bot_offline":
         accounts.forced_offline(bot.self_id)
     elif getattr(event, "notice_type", None) == "bot_status" and getattr(event, "sub_type", None) == "offline":
         accounts.session_offline(bot)
     if event.post_type != "meta_event" and not accepts_event(bot, event):
         raise IgnoredException("event outside service account ownership")
+    group = getattr(event, "group_id", None)
+    if group and (event.post_type == "message" or getattr(event, "notice_type", None) == "notify"):
+        await accounts.refresh_speech(bot, group)
+        if not accounts.can_serve(bot, group):
+            raise IgnoredException("group ownership changed during permission check")
+        if group_is_muted(group):
+            if event.post_type == "message":
+                event._llm_listen_only = True
+            else:
+                raise IgnoredException("muted in this group")
 
 
 class AccountAdapter(Adapter):
@@ -370,7 +474,7 @@ class AccountAdapter(Adapter):
     async def _call_api(self, bot, api, **data):
         if not accounts.is_current(bot):
             raise RuntimeError("action from an expired account connection")
-        if api not in {"get_status", "get_login_info"} and not accounts.can_serve(bot, data.get("group_id")):
+        if api not in {"get_status", "get_login_info", "get_version_info"} and not accounts.can_serve(bot, data.get("group_id")):
             alert = (api == "send_private_msg" and _sending_account_alert.get()
                      and str(data.get("user_id")) == os.getenv("MASTER_QQ"))
             context = _event_group.get()
@@ -378,4 +482,9 @@ class AccountAdapter(Adapter):
                           and context[0] is bot and accounts.can_serve(bot, context[1]))
             if not (accounts.is_online(bot) and (api == "get_group_list" or group_read or alert)):
                 raise RuntimeError("action outside available service account")
+        group = data.get("group_id")
+        if group and api != "send_private_msg" and (api.startswith("send_") or api == "group_poke"):
+            await accounts.refresh_speech(bot, int(group))
+            if not accounts.can_serve(bot, group) or group_is_muted(group):
+                raise RuntimeError("group delivery unavailable")
         return await super()._call_api(bot, api, **data)

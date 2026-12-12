@@ -224,6 +224,7 @@ class BriefingDeliveryTests(unittest.IsolatedAsyncioTestCase):
         Image.new("RGB", (1536, 1024), (255, 0, 0)).save(raw, format="PNG")
         for success in (True, False):
             bot = SimpleNamespace(
+                self_id="999",
                 get_group_list=AsyncMock(return_value=[{"group_id": 123, "group_name": "测试群"}]),
                 send_group_msg=AsyncMock(return_value={"message_id": 1}),
             )
@@ -287,6 +288,7 @@ class BriefingDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_recovery_defers_generation_and_never_regenerates_a_delivered_briefing(self):
         now = datetime(2026, 10, 21)
         bot = SimpleNamespace(
+            self_id="999",
             get_group_list=AsyncMock(return_value=[{"group_id": 123}]),
             send_group_msg=AsyncMock(return_value={"message_id": 1}),
         )

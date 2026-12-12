@@ -117,6 +117,40 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(config, "persona_file", "another.toml"):
             self.assertFalse(await self.manager.self_perspective(sid))
 
+    async def test_mute_experience_is_group_local_and_reaches_both_planners_and_chat_once(self):
+        from unittest.mock import AsyncMock
+
+        from src import onebot_accounts
+        from src.group_speech import GroupSpeech
+        from src.plugins.llm_chat import memory, planner
+
+        now = int(time.time())
+        state = GroupSpeech(since=now - 3601, until=now - 1, operator=123)
+        note = state.context(now)
+        self.assertIn("到期", note)
+        with (
+            patch.object(onebot_accounts.accounts, "group_speech",
+                         side_effect=lambda gid: state if gid == 7 else GroupSpeech()),
+            patch.object(memory, "memory_manager", self.manager),
+            patch.object(planner, "memory_manager", self.manager),
+            patch.object(planner, "_resolve_planner_context", AsyncMock(return_value="")),
+        ):
+            self.assertFalse(await self.manager.self_context("group_8"))
+            self.assertFalse(await self.manager.self_context("private_7"))
+            with patch.object(planner.model_manager, "chat", return_value='{"action":"silent"}') as decide:
+                for mode in ("passive", "proactive"):
+                    await planner.plan_chat_action(session_id="group_7", group_id=7, current_message="刚才呢", mode=mode)
+                    self.assertEqual(decide.await_args.args[0][0].content.count(note), 1)
+
+            manager = models.ModelManager()
+            with patch.object(agent_runner, "_runtime_path", None), patch.object(
+                manager, "_chat_impl", return_value=models.ChatResponse("刚解禁")
+            ) as call:
+                await manager.run_turn([models.Message("user", "刚才呢")], session_id="group_7")
+                self.assertEqual([c.kwargs["role"] for c in call.await_args_list], ["planner", "chat"])
+                for c in call.await_args_list:
+                    self.assertEqual(sum(m.content.count(note) for m in c.args[0] if m.is_reference), 1)
+
     async def test_only_confirmed_dream_reaches_current_persona_and_group(self):
         from src.plugins.llm_chat import briefing
         card = {"topics": ["夜车"], "portrait_status": "generated", "dream_motif": "站牌长出翅膀"}
