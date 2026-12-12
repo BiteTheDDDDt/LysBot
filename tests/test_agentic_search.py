@@ -698,6 +698,59 @@ class SearchStorageTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.to_thread(self.index._activate_if_complete)
             self.assertEqual(reader.execute("PRAGMA data_version").fetchone()[0], before)
 
+    async def test_upgrade_polls_only_pending_items_even_with_exhausted_failures(self):
+        from src.plugins.llm_chat.memory_index import CHUNK_VERSION, MAX_ATTEMPTS
+        path = self.manager._db_path
+        with connect(path) as db:
+            db.execute("DROP INDEX idx_memory_vectors_pending")
+            db.execute("CREATE INDEX idx_memory_items_vector ON memory_items(vector_retry_at,vector_version,id)")
+            db.execute("UPDATE memory_items SET vector_hash=content_hash, vector_version=?", (self.index.version,))
+            db.executemany(
+                """INSERT INTO memory_items(session_id,generation,kind,source_id,part,content,content_hash,
+                       metadata_json,chunk_version,vector_version,vector_hash,vector_attempts)
+                   VALUES('group_9',0,'messages',?,'0','text','abc','{}',?,?,?,?)""",
+                ((i, CHUNK_VERSION, self.index.version, 'abc' if i % 2 else 'stale', 0 if i % 2 else MAX_ATTEMPTS)
+                 for i in range(10000)),
+            )
+        await asyncio.to_thread(self.index._prepare_vectors)
+        with connect(path) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM sqlite_master WHERE name='idx_memory_items_vector'").fetchone())
+            generation_before = db.execute("PRAGMA schema_version").fetchone()[0]
+            await asyncio.to_thread(self.index._prepare_vectors)
+            self.assertEqual(generation_before, db.execute("PRAGMA schema_version").fetchone()[0])
+            # At most 2,000 VM instructions per poll, independent of completed history.
+            @contextmanager
+            def bounded(*args, **kwargs):
+                with connect(*args, **kwargs) as reader:
+                    reader.set_progress_handler(lambda: 1, 2000)
+                    yield reader
+
+            with patch("src.plugins.llm_chat.memory_index.connect", bounded):
+                self.assertEqual(self.index._pending_vectors(), [])
+                db.execute("UPDATE memory_items SET vector_attempts=0 WHERE session_id='group_9' AND source_id=2")
+                db.commit()
+                rows = self.index._pending_vectors()
+                self.assertEqual([(r["session_id"], r["source_id"]) for r in rows], [("group_9", 2)])
+
+    async def test_committed_vector_reenters_queue_on_edit_and_obeys_retry_time(self):
+        vector = struct.pack("<512f", 1, *([0] * 511))
+        rows = await asyncio.to_thread(self.index._pending_vectors)
+        await asyncio.to_thread(self.index._commit_vectors, rows, [vector] * len(rows))
+        self.assertFalse(self.index._pending_vectors())
+        with connect(self.manager._db_path) as db:
+            db.execute("UPDATE messages_detail SET content='修改后的内容' WHERE id=1")
+        self.assertTrue(await asyncio.to_thread(self.index._project_one))
+        pending = self.index._pending_vectors()
+        self.assertEqual(len(pending), 1)
+        self.assertIn("修改后的内容", pending[0]["content"])
+        self.index._defer_vectors(pending, TimeoutError())
+        self.assertFalse(self.index._pending_vectors())
+        with patch("time.time", return_value=time.time() + 60):
+            retry = self.index._pending_vectors()
+        self.assertEqual([r["id"] for r in retry], [pending[0]["id"]])
+        self.index._commit_vectors(retry, [vector])
+        self.assertFalse(self.index._pending_vectors())
+
     async def test_embedding_rebuild_keeps_old_version_until_all_items_are_ready(self):
         from scripts.agentic_search_ops import snapshot as operation_snapshot
 
@@ -714,10 +767,15 @@ class SearchStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(initial["active_embedding_version"], self.index.version)
         pending = await asyncio.to_thread(rebuilt._pending_vectors)
         await asyncio.to_thread(rebuilt._commit_vectors, pending[:1], [vector])
+        with connect(self.manager._db_path) as db:
+            db.execute("UPDATE memory_items SET vector_attempts=8 WHERE vector_version<>?", (rebuilt.version,))
+        self.assertFalse(rebuilt._pending_vectors())
         await asyncio.to_thread(rebuilt._activate_if_complete)
         snapshot = self.search._snapshot("group_7")
         self.assertEqual(snapshot[1], self.index.version)
         self.assertGreater(operation_snapshot(self.manager._db_path, self.index.version)["vectors_ready"], 0)
+        with connect(self.manager._db_path) as db:
+            db.execute("UPDATE memory_items SET vector_attempts=0 WHERE vector_version<>?", (rebuilt.version,))
         await asyncio.to_thread(rebuilt._commit_vectors, pending[1:], [vector] * len(pending[1:]))
         await asyncio.to_thread(rebuilt._activate_if_complete)
         self.assertEqual(self.search._snapshot("group_7")[1], rebuilt.version)

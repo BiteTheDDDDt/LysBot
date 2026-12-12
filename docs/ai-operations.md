@@ -34,6 +34,8 @@ docker compose exec bot python scripts/doctor.py --json --runtime
 
 配置通过不等于模型服务请求成功，诊断明确返回 `network_verified=false`。实际 QQ 回复与运行健康状态分别验证。
 
+日常健康检查每分钟只读一次消息表的最新主键，空库也能通过。整库 `PRAGMA quick_check(1)` 由独立任务按进程本地时间每天 04:00 执行。首次启动登记下次检查时间，错过时在服务恢复后补检。状态保存在数据目录的 `database-integrity.json`，也可从 `health.json` 的 `database_integrity` 读取。首次巡检前 `ok` 为 null，检查失败会使 `database_ok` 为 false，后续普通探针成功也会保留故障信息，直到下次巡检成功。排障时可用 `scripts/database_maintenance.py` 手动检查数据库。
+
 ## NapCat 自动接入
 
 ```bash

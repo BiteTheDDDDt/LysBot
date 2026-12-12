@@ -1,7 +1,7 @@
 """Rebuildable SQLite search projections; canonical writes enqueue via triggers.
 
 Connections used here belong to the worker thread, never to the chat writer.
-Embedding HTTP calls run outside SQLite transactions and are versioned by model.
+Local embedding runs outside SQLite transactions and is versioned by model.
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-
 
 from .logging_setup import memory_logger as log
 
@@ -73,7 +72,6 @@ SCHEMA = [
         vector_retry_at REAL NOT NULL DEFAULT 0, vector_attempts INTEGER NOT NULL DEFAULT 0,
         vector_error TEXT, UNIQUE(session_id,generation,kind,source_id,part,chunk_version))""",
     "CREATE INDEX IF NOT EXISTS idx_memory_items_scope ON memory_items(session_id,generation,kind,event_start)",
-    "CREATE INDEX IF NOT EXISTS idx_memory_items_vector ON memory_items(vector_retry_at,vector_version,id)",
     """CREATE TABLE IF NOT EXISTS memory_links (
         item_id INTEGER NOT NULL, source_kind TEXT NOT NULL, source_id INTEGER NOT NULL,
         relation TEXT NOT NULL DEFAULT 'derived_from', PRIMARY KEY(item_id,source_kind,source_id,relation))""",
@@ -268,6 +266,9 @@ class MemoryIndex:
         self.task = None
         self.settings = embedding_settings()
         self.version = embedding_version(self.settings)
+        # SQLite needs the same literal predicate in the partial index and its reads.
+        # The version is our local settings digest (16 hex digits), never user input.
+        self._unembedded = f"(vector_version<>'{self.version}' OR vector_hash<>content_hash)"
         self.vector_available = False
         self.last_error = None
         self._closing = False
@@ -326,24 +327,40 @@ class MemoryIndex:
 
     def _prepare_vectors(self):
         with connect(self.path, vectors=True) as db:
-            known = db.execute("SELECT 1 FROM kv_meta WHERE key=?", ("memory_embedding:" + self.version,)).fetchone()
             db.execute(f"""CREATE VIRTUAL TABLE IF NOT EXISTS memory_vec_{self.version} USING vec0(
                 item_id INTEGER PRIMARY KEY, embedding float[{int(self.settings["dimension"])}] distance_metric=cosine,
                 session_id TEXT PARTITION KEY, +content_hash TEXT)""")
-            db.execute(
-                "INSERT OR REPLACE INTO kv_meta(key,value) VALUES(?,?)",
+            registered = db.execute(
+                """INSERT INTO kv_meta(key,value) VALUES(?,?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value""",
                 ("memory_embedding:" + self.version, encode(self.settings)),
-            )
+            ).rowcount
             # First installation may serve partial vectors with explicit coverage.
             db.execute("INSERT OR IGNORE INTO kv_meta(key,value) VALUES('memory_active_embedding',?)", (self.version,))
             db.execute("INSERT OR IGNORE INTO kv_meta(key,value) VALUES('memory_active_chunk',?)", (CHUNK_VERSION,))
-            if not known:
-                # Failures belong to the previous backend/version, not the new one.
+            if registered:
+                # Reset only failures from the previous version. Keep new messages first.
                 db.execute(
-                    "UPDATE memory_items SET vector_attempts=0,vector_retry_at=0,vector_error=NULL WHERE vector_version<>?",
+                    """UPDATE memory_items SET vector_attempts=0,vector_retry_at=0,vector_error=NULL
+                    WHERE vector_version<>? AND (vector_attempts>0 OR vector_retry_at>0 OR vector_error IS NOT NULL)""",
                     (self.version,),
                 )
+            self._prepare_pending_index(db)
             self._retire_vector_tables(db)
+
+    def _prepare_pending_index(self, db):
+        # The index is the durable work queue. SQLite enqueues edits and removes
+        # completed/deleted rows in the same transaction as the underlying change.
+        # Keep exhausted failures visible to activation but out of retry polling.
+        sql = (
+            "CREATE INDEX idx_memory_vectors_pending ON memory_items("
+            f"chunk_version,(vector_attempts<{MAX_ATTEMPTS}),vector_retry_at,id) WHERE {self._unembedded}"
+        )
+        previous = db.execute("SELECT sql FROM sqlite_master WHERE name='idx_memory_vectors_pending'").fetchone()
+        if not previous or previous[0] != sql:
+            db.execute("DROP INDEX IF EXISTS idx_memory_vectors_pending")
+            db.execute(sql)
+        db.execute("DROP INDEX IF EXISTS idx_memory_items_vector")
 
     def _retire_vector_tables(self, db) -> None:
         """Drop vector tables that are neither current nor still serving searches.
@@ -510,9 +527,9 @@ class MemoryIndex:
             return [
                 dict(r)
                 for r in db.execute(
-                    """SELECT * FROM memory_items WHERE chunk_version=? AND vector_attempts<8 AND vector_retry_at<=?
-                AND (vector_version<>? OR vector_hash<>content_hash) ORDER BY vector_retry_at,id LIMIT ?""",
-                    (CHUNK_VERSION, time.time(), self.version, max(1, min(10, EMBEDDING_BATCH_SIZE)) * 3),
+                    f"""SELECT * FROM memory_items WHERE chunk_version=? AND (vector_attempts<{MAX_ATTEMPTS})=1
+                    AND vector_retry_at<=? AND {self._unembedded} ORDER BY vector_retry_at,id LIMIT ?""",
+                    (CHUNK_VERSION, time.time(), max(1, min(10, EMBEDDING_BATCH_SIZE)) * 3),
                 )
             ]
 
@@ -592,8 +609,8 @@ class MemoryIndex:
             if db.execute("SELECT 1 FROM memory_index_jobs LIMIT 1").fetchone():
                 return
             incomplete = db.execute(
-                "SELECT 1 FROM memory_items WHERE chunk_version=? AND (vector_version<>? OR vector_hash<>content_hash) LIMIT 1",
-                (CHUNK_VERSION, self.version),
+                f"SELECT 1 FROM memory_items WHERE chunk_version=? AND {self._unembedded} LIMIT 1",
+                (CHUNK_VERSION,),
             ).fetchone()
             if not incomplete:
                 db.execute(
@@ -607,18 +624,16 @@ class MemoryIndex:
         from .web_search import expire_cache, purge_cache
 
         with connect(self.path, operation="memory_index._purge") as db:
-            for row in db.execute("SELECT key FROM kv_meta WHERE key LIKE 'memory_purge:%' AND value='pending'"):
+            pending = db.execute("SELECT key FROM kv_meta WHERE key LIKE 'memory_purge:%' AND value='pending'").fetchall()
+            for row in pending:
                 sid = row[0].split(":", 1)[1]
                 purge_cache(self.path, sid, generation(db, sid))
         if time.time() - self._last_cache_sweep > 300:
             expire_cache(self.path)
             self._last_cache_sweep = time.time()
-        if not self.vector_available:
+        if not pending or not self.vector_available:
             return
         with connect(self.path, vectors=True) as db:
-            pending = db.execute(
-                "SELECT key FROM kv_meta WHERE key LIKE 'memory_purge:%' AND value='pending'"
-            ).fetchall()
             tables = _vector_tables(db)
             for row in pending:
                 sid = row[0].split(":", 1)[1]

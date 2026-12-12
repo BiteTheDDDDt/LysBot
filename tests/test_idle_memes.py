@@ -10,7 +10,50 @@ import nonebot
 nonebot.init()
 
 from src.plugins.llm_chat import idle_memes as idle, tools
+from src.plugins.llm_chat.memory_schema import initialize_schema
 from src.plugins.llm_chat.planner import PlannerDecision, ReplyPart
+
+
+class IdleActivityTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.db = await aiosqlite.connect(":memory:")
+        self.addAsyncCleanup(self.db.close)
+        await initialize_schema(self.db)
+        self.enterContext(patch.object(idle.memory_manager, "_get_db", AsyncMock(return_value=self.db)))
+
+    async def test_latest_visible_message_and_latest_human_are_group_local(self):
+        await self.db.executemany(
+            "INSERT INTO messages_detail(session_id, role, timestamp, is_thinking, content) VALUES (?,?,?,?,'x')",
+            [
+                ("group_1", "assistant", "2026-12-12T11:00", 0),
+                ("group_1", "user", "2026-12-12T10:00", 0),
+                ("group_1", "user", "2026-12-12T12:00", 1),
+                ("group_2", "assistant", "2026-12-12T13:00", 0),
+                ("group_3", "user", "2026-12-12T14:00", 0),
+            ],
+        )
+        self.assertEqual(await idle.activity(1), ("2026-12-12T11:00", "2026-12-12T10:00"))
+        self.assertEqual(await idle.activity(2), ("2026-12-12T13:00", None))
+        self.assertEqual(await idle.activity(3), ("2026-12-12T14:00", "2026-12-12T14:00"))
+        self.assertEqual(await idle.activity(4), (None, None))
+
+    async def test_idle_probe_stops_after_recent_matches_in_a_long_history(self):
+        await self.db.executemany(
+            "INSERT INTO messages_detail(session_id, role, timestamp, content) VALUES ('group_1','user',?,'x')",
+            ((f"2026-12-12T10:{n // 60:02}:{n % 60:02}",) for n in range(3000)),
+        )
+        # Use SQLite work units rather than a timing threshold sensitive to CI load.
+        steps = 0
+
+        def count_steps():
+            nonlocal steps
+            steps += 1000
+            return 0
+
+        await self.db.set_progress_handler(count_steps, 1000)
+        latest = "2026-12-12T10:49:59"
+        self.assertEqual(await idle.activity(1), (latest, latest))
+        self.assertLess(steps, 3000)
 
 
 class IdleMemeTests(unittest.IsolatedAsyncioTestCase):

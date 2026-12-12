@@ -61,6 +61,8 @@ MODEL_FALLBACK="google:gemini-3.5-flash-lite | openrouter:nvidia/nemotron-3-ultr
 
 向量、FTS5、原文、摘要和来源关系均保存在 SQLite 中。缺少权重或索引未就绪时保留关键词查询。模型身份或策略在将来版本变化时需要重建索引，不能把同维度视作兼容。
 
+SQLite 部分索引记录需要生成或更新向量的条目，内容变更、计算完成和删除都会自动更新待办。首次升级时会读一遍记忆条目建立索引，已有的有效向量直接复用。日常轮询只查询到期的待办，重试耗尽的条目仍会阻止不完整的新版本接管检索。
+
 默认数据目录是 `data/`。Compose 把它挂载到 `/app/data`，权重在 `data/models/`；可以通过 `LLM_CHAT_DATABASE_PATH` 继续使用旧部署的独立数据库卷。查询状态：
 
 ```bash

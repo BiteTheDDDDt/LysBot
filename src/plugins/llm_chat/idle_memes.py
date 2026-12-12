@@ -34,9 +34,13 @@ def quiet_enough(latest, human, previous_human, last_delivery, now):
 
 async def activity(group_id):
     db = await memory_manager._get_db()
+    # Each lookup can stop at the first matching timestamp in idx_md_session_ts.
     async with db.execute(
-        "SELECT MAX(timestamp),MAX(CASE WHEN role='user' THEN timestamp END) "
-        "FROM messages_detail WHERE session_id=? AND is_thinking=0",
+        """SELECT
+            (SELECT timestamp FROM messages_detail WHERE session_id=?1 AND is_thinking=0
+             ORDER BY timestamp DESC LIMIT 1),
+            (SELECT timestamp FROM messages_detail WHERE session_id=?1 AND is_thinking=0 AND role='user'
+             ORDER BY timestamp DESC LIMIT 1)""",
         (f"group_{group_id}",),
     ) as cur:
         return await cur.fetchone()
