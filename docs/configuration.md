@@ -61,6 +61,10 @@ MODEL_FALLBACK="google:gemini-3.5-flash-lite | openrouter:nvidia/nemotron-3-ultr
 
 向量、FTS5、原文、摘要和来源关系均保存在 SQLite 中。缺少权重或索引未就绪时保留关键词查询。模型身份或策略在将来版本变化时需要重建索引，不能把同维度视作兼容。
 
+Planner 可直接通过 `query_history` 编写 SQLite 只读查询，限定在当前会话的 `messages`、`summaries`、`facts` 视图。支持联表、CTE、窗口函数和自定义统计。传空 SQL 可取字段说明。语义检索可用 `recall_history`，根据消息编号核对上下文可用 `read_history`。三者可以独立使用或多轮组合。
+
+`recall_history` 的词法匹配默认命中任意词，多词都要出现时传 `match_mode=all`，连续原话用 `exact_phrase`。FTS5 按正文词频和独立昵称字段做 BM25 排序，混合模式先融合候选编号，再按页核对原始来源。当新旧索引切换、消息尚未入索引或倒排候选不足时，保留原文查询。升级旧版 FTS5 时后台从新到旧分批补建，重启可继续，不会重算有效向量。状态输出的 `fts_rebuild_before_id` 表示下一批的编号上界，完成后为空。
+
 SQLite 部分索引记录需要生成或更新向量的条目，内容变更、计算完成和删除都会自动更新待办。首次升级时会读一遍记忆条目建立索引，已有的有效向量直接复用。日常轮询只查询到期的待办，重试耗尽的条目仍会阻止不完整的新版本接管检索。
 
 默认数据目录是 `data/`。Compose 把它挂载到 `/app/data`，权重在 `data/models/`；可以通过 `LLM_CHAT_DATABASE_PATH` 继续使用旧部署的独立数据库卷。查询状态：

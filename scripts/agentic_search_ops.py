@@ -22,12 +22,14 @@ def snapshot(path, target_version=None):
         active_version = active[0] if active else ""
         target_version = target_version if target_version is not None else active_version
         jobs = db.execute("SELECT count(*),sum(attempts>0),sum(attempts>=8) FROM memory_index_jobs").fetchone()
+        cursor = db.execute("SELECT value FROM kv_meta WHERE key='memory_fts_before'").fetchone()
         items = db.execute(
             "SELECT count(*),sum(vector_version=? AND vector_version<>'' AND vector_hash=content_hash),sum(vector_error IS NOT NULL),sum(vector_attempts>=8) FROM memory_items",
             (target_version,),
         ).fetchone()
         return {
             "projection_jobs": jobs[0],
+            "fts_rebuild_before_id": int(cursor[0]) if cursor else None,
             "projection_errors": jobs[1] or 0,
             "items": items[0],
             "vectors_ready": items[1] or 0,
@@ -51,7 +53,7 @@ def import_index(database, source):
     is stopped. One transaction excludes changed/deleted source projections and
     enqueues every new/changed canonical row for catch-up.
     """
-    from src.plugins.llm_chat.memory_index import BLOCK_SIZE, SOURCE_TABLES, connect
+    from src.plugins.llm_chat.memory_index import BLOCK_SIZE, FTS_CURSOR, SOURCE_TABLES, connect
 
     fields = {
         "messages": "session_id,role,name,sender_id,content,timestamp,is_thinking",
@@ -102,8 +104,13 @@ def import_index(database, source):
         db.execute(
             "INSERT INTO memory_links SELECT * FROM staged.memory_links WHERE item_id IN (SELECT id FROM memory_items)"
         )
-        db.execute("""INSERT INTO memory_fts(rowid,text,session_id)
-            SELECT rowid,text,session_id FROM staged.memory_fts WHERE rowid IN (SELECT id FROM memory_items)""")
+        if "names" in {r[1] for r in db.execute("PRAGMA staged.table_info(memory_fts)")}:
+            db.execute("""INSERT INTO memory_fts(rowid,text,names,session_id)
+                SELECT rowid,text,names,session_id FROM staged.memory_fts WHERE rowid IN (SELECT id FROM memory_items)""")
+            db.execute("INSERT OR REPLACE INTO kv_meta SELECT key,value FROM staged.kv_meta WHERE key=?", (FTS_CURSOR,))
+        else:
+            db.execute("""INSERT OR REPLACE INTO kv_meta(key,value)
+                SELECT ?,max(id)+1 FROM memory_items HAVING max(id) IS NOT NULL""", (FTS_CURSOR,))
         db.execute("""INSERT INTO memory_index_jobs(session_id,kind,source_id,generation,revision,attempts,retry_at,priority,lease_until,error,created_at)
             SELECT j.session_id,j.kind,j.source_id,j.generation,j.revision,j.attempts,j.retry_at,10,0,j.error,j.created_at
             FROM staged.memory_index_jobs j LEFT JOIN kv_meta k ON k.key='memory_generation:'||j.session_id
@@ -192,7 +199,7 @@ async def backfill(args):
         while True:
             state = await asyncio.to_thread(snapshot, args.database, index.version)
             print(json.dumps({"elapsed_seconds": round(time.monotonic() - start), **state}), flush=True)
-            if state["projection_jobs"] == 0 and (
+            if state["projection_jobs"] == 0 and state["fts_rebuild_before_id"] is None and (
                 args.lexical_only
                 or (state["items"] == state["vectors_ready"] and state["active_embedding_version"] == index.version)
             ):

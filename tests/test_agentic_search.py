@@ -83,7 +83,7 @@ class SearchStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(read["status"], "ok")
 
     async def test_request_source_ids_are_scoped_and_resolved_once(self):
-        tools.set_poke_context(7, 101, history_request_texts=["最终买了 RTX 4090，没买 5090", "绝密跨群内容 RTX 5090"])
+        tools.set_poke_context(7, 101, history_request_ids=(3, 5))
         try:
             runner = AgentRunner("group_7")
             runner.memory_path = self.manager._db_path

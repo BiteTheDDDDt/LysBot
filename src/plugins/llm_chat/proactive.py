@@ -330,6 +330,7 @@ class ProactiveManager:
         try:
             logger.info(f"[主动发言] 触发判断: {trigger_reason}, 群: {group_id}")
 
+            current_source_ids = (source_id,) if source_id is not None else ()
             planner_decision = await plan_chat_action(
                 session_id=f"group_{group_id}",
                 group_id=group_id,
@@ -342,7 +343,7 @@ class ProactiveManager:
                 default_action="silent",
                 repeat_candidate=repeat_candidate,
                 current_targets=current_targets,
-                current_source_ids=(source_id,) if source_id is not None else (),
+                current_source_ids=current_source_ids,
             )
             if planner_decision.action == "wait":
                 self._schedule_wait_replan(
@@ -396,7 +397,7 @@ class ProactiveManager:
                 )
 
                 set_poke_context(group_id=group_id, user_id=user_id, bot=bot,
-                                 current_user_text=request_text, history_request_texts=[message])
+                                 current_user_text=request_text, history_request_ids=current_source_ids)
                 addressing = planner_decision.addressing
                 set_meme_context(group_id=group_id, user_id=user_id, bot=bot, addressing=addressing)
                 set_voice_context(group_id=group_id, user_id=user_id, bot=bot, addressing=addressing)

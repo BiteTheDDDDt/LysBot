@@ -82,3 +82,19 @@ docker compose exec bot python scripts/database_maintenance.py snapshot /app/dat
 - 更新代码由 AI 构建并替换对应 bot 服务；生产数据、`.env` 和私人插件留在部署侧。
 - 测试通过 `scripts/run_tests.py` 和 `scripts/smoke_test.py` 验证。后者始终使用临时源码副本与本地模拟服务，不读取项目 `.env` 或加载私人扩展。
 - 需要扩展功能时使用 `lysbot` API 与 NoneBot 生命周期，不要求用户再学习另一套插件平台。
+
+## 离线检索对照
+
+在仓库根目录使用合成消息和独立空目录运行。下列命令不联网。默认读取 `data/models/bge-small-zh-v1.5`，也可给 `prepare` 和 `retrieve` 都传入 `--model-directory`。没有本地模型时 `prepare` 会报告 `missing_model`，此时可跑原文、全文和双字对照。已有结果会断点续跑，切换代码版本时给 `run` 换个新目录。
+
+```bash
+run=data/agentic-eval/run-a
+python scripts/evaluate_agentic_search.py prepare --database "$run/history.db"
+for variant in like fts keyword semantic hybrid
+do
+  python scripts/evaluate_agentic_search.py retrieve --database "$run/history.db" --variant "$variant" --output "$run/results.jsonl"
+done
+python scripts/evaluate_agentic_search.py bigrams --database "$run/history.db"
+```
+
+五组依次测原文子串、FTS5、原文与 FTS5、向量、混合检索。每题用固定查询词查一次，按前 8 个结果关联的全部原消息 ID 计算所需来源的覆盖比例。`source_recall_at_8` 是各题比例的平均值，`complete` 是来源全齐的题数。统计题、无标准来源题和报错题不参与平均，先确认 `errors` 为 0。该指标只衡量首轮召回。另一个 `bigrams` 实验在内存中单测 FTS5 的称呼命中率和索引数据块字节数，不能用来推算整个生产库大小。

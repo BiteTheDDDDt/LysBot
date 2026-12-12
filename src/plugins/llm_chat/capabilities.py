@@ -175,7 +175,7 @@ RECALL_HISTORY_TOOL = {
                 "match_mode": {
                     "type": "string",
                     "enum": ["all", "any"],
-                    "description": "all=所有关键词都命中，any=命中任意关键词；默认 all。",
+                    "description": "词法匹配默认 any（任意词），all 要求全部关键词命中。需要连续原话可用 exact_phrase。",
                 },
                 "sort": {
                     "type": "string",
@@ -245,7 +245,7 @@ QUERY_HISTORY_TOOL = {
         "name": "query_history",
         "description": "自由编写 SQLite SELECT：支持 JOIN、CTE、子查询、窗口函数、JSON、自定义分组统计。仅当前会话视图，自动隔离，无需群号。sql "
         "留空获取字段说明和示例。messages(id,source_id,sender_id,name,role,content,timestamp)；summaries(id,source_id,content,time_range,created_at,provenance_json)；facts(id,source_id,user_id,info_type,content,created_at,provenance_json)。参数可用 "
-        ":name 或 ?。语义查询先 recall_history，再结合发现的 ID、人物、时间自由查询。SQL 结果用 columns+rows 返回；选择 "
+        ":name 或 ?。可直接写 SQL 自定义筛选、关联和统计，也可与 recall_history 的语义线索组合。SQL 结果用 columns+rows 返回；选择 "
         "source_id 列时自动核验并附最多 8 条原消息短片段到 items，更多原文用 read_history。语法错误会返回原因，可修正重查；耗时 8 "
         "秒，长结果请自行缩小条件和稳定排序翻页。",
         "parameters": {

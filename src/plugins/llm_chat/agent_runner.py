@@ -141,18 +141,25 @@ class AgentRunner:
             def load():
                 with connect(self.memory_path) as db:
                     from .memory_changes import correction_epoch
-                    self.memory_correction_epoch = correction_epoch(db, self.session_id)
-                    for text in context.get("history_request_texts", [])[:30]:
-                        if not isinstance(text, str) or not text:
-                            continue
-                        row = db.execute("SELECT id FROM messages_detail WHERE session_id=? AND role='user' AND content=? ORDER BY id DESC LIMIT 1",
-                                         (self.session_id, text)).fetchone()
-                        if row:
-                            self.request_source_ids.append(row[0])
-                    return generation(db, self.session_id)
+                    # Read the generation and the original request IDs from one snapshot.
+                    # A later message can repeat the same text or amend an image caption.
+                    db.execute("BEGIN")
+                    ids = list(dict.fromkeys(
+                        i for i in context.get("history_request_ids", ()) if type(i) is int and i > 0
+                    ))[:30]
+                    if ids:
+                        placeholders = ",".join("?" for _ in ids)
+                        rows = db.execute(
+                            f"SELECT id FROM messages_detail WHERE session_id=? AND role='user' "
+                            f"AND is_thinking=0 AND id IN ({placeholders})",
+                            (self.session_id, *ids),
+                        )
+                        live = {row[0] for row in rows}
+                        ids = [i for i in ids if i in live]
+                    return generation(db, self.session_id), correction_epoch(db, self.session_id), ids
 
             try:
-                self.memory_generation = await asyncio.to_thread(load)
+                self.memory_generation, self.memory_correction_epoch, self.request_source_ids = await asyncio.to_thread(load)
             except Exception as error:  # noqa: BLE001 -- persistence failure must not lose the current user turn.
                 general_logger.warning(f"[agent_start] memory unavailable: {type(error).__name__}")
         active_runs[self.session_id] = self

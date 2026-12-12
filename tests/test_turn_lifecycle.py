@@ -44,6 +44,40 @@ class TurnLifecycleTests(unittest.IsolatedAsyncioTestCase):
                       tools.clear_image_context, tools.clear_voice_context):
             clear()
 
+    async def test_current_sources_follow_single_merged_private_and_proactive_turns(self):
+        from src.plugins.llm_chat import proactive
+
+        sent = []
+
+        async def capture(*args, **kwargs):
+            sent.append(tools._poke_context.get()["history_request_ids"])
+            return ""
+
+        first, second = event("一样"), event("一样", user_id=84, message_id=2)
+        first._llm_memory_source_id, second._llm_memory_source_id = 201, 205
+        batch = [chat.PendingMessage(item.user_id, "甲", "一样", item) for item in (first, second)]
+        with (
+            chat_dependencies(),
+            patch.object(chat, "plan_chat_action", AsyncMock(return_value=PlannerDecision())),
+            patch.object(chat.model_manager, "run_turn", side_effect=capture),
+            patch.object(chat, "_finish_response_turn", AsyncMock()),
+        ):
+            with patch.object(chat, "GroupMessageEvent", SimpleNamespace):
+                await chat.handle_single_chat(object(), first, "一样", [], [], PlannerDecision())
+                await chat.handle_merged_chat(object(), 9701, batch)
+            with patch.object(chat, "PrivateMessageEvent", SimpleNamespace):
+                chat.memory_manager.add_message.return_value = models.Message("user", "一样", source_id=207)
+                await chat.handle_single_chat(object(), event("一样", group_id=None), "一样", [], [], PlannerDecision())
+            manager = proactive.ProactiveManager()
+            with (
+                patch.object(proactive.config, "enable_proactive", True),
+                patch.object(proactive, "plan_chat_action", AsyncMock(return_value=PlannerDecision())),
+                patch.object(manager, "generate_proactive_response", side_effect=capture),
+            ):
+                await manager.try_proactive(SimpleNamespace(self_id=999), 9701, "一样", 42, source_id=208)
+        self.assertEqual(sent, [(201,), (201, 205), (207,), (208,)])
+        self.assertIsNone(tools._poke_context.get())
+
     async def test_correction_arriving_during_render_becomes_the_next_batch(self):
         entered, release = asyncio.Event(), asyncio.Event()
         rendered_questions = []

@@ -123,6 +123,8 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_info_jobs_active_due "
         "ON important_info_jobs(dead_letter_at, next_retry_at, id)"
     )
+    # SQLite appends rowid (= id) to this index, keeping each session in source order.
+    await db.execute("CREATE INDEX IF NOT EXISTS idx_md_session ON messages_detail(session_id)")
     await db.execute("CREATE INDEX IF NOT EXISTS idx_md_session_ts ON messages_detail(session_id, timestamp DESC)")
     await db.execute("CREATE INDEX IF NOT EXISTS idx_md_session_name ON messages_detail(session_id, name)")
     await db.execute("CREATE INDEX IF NOT EXISTS idx_md_session_sender ON messages_detail(session_id, sender_id, timestamp DESC)")

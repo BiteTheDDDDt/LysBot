@@ -1348,12 +1348,8 @@ async def handle_single_chat(bot: Bot, event: MessageEvent, message: str,
         clear_voice_context,
         set_image_context,
         set_meme_context,
-        set_poke_context,
         set_voice_context,
     )
-    set_poke_context(group_id=group_id, user_id=user_id, bot=bot,
-                     current_user_text=getattr(event, "get_plaintext", lambda: "")(),
-                     history_request_texts=[getattr(event, "_llm_memory_content", "")])
     set_voice_context(group_id=group_id, user_id=user_id, bot=bot, addressing=addressing)
     set_image_context(
         group_id=group_id, user_id=user_id, bot=bot,
@@ -1462,7 +1458,7 @@ async def _do_handle_single_chat(bot: Bot, event: MessageEvent, message: str,
             image_guidance = MISSING_IMAGE_GUIDANCE
 
     if isinstance(event, PrivateMessageEvent):
-        await memory_manager.add_message(
+        stored_message = await memory_manager.add_message(
             user_id,
             "user",
             user_content,
@@ -1470,7 +1466,12 @@ async def _do_handle_single_chat(bot: Bot, event: MessageEvent, message: str,
             name=sender_name,
             sender_id=user_id,
         )
+        event._llm_memory_source_id = getattr(stored_message, "source_id", None)
 
+    from .tools import set_poke_context
+    set_poke_context(group_id=group_id, user_id=user_id, bot=bot,
+                     current_user_text=getattr(event, "get_plaintext", lambda: "")(),
+                     history_request_ids=_current_source_ids([event]))
     await execute_planned_side_effect(planner_decision)
     planned_meme = await prepare_planned_meme(planner_decision)
     context_history = history
@@ -1545,6 +1546,7 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
         if not pending_messages:
             return
     current_events = [pm.event for pm in pending_messages]
+    current_source_ids = _current_source_ids(current_events)
     anchors, followup_context = _followup_inputs(group_id, current_events) if not direct else ((), "")
     if not direct and not anchors:
         return
@@ -1560,7 +1562,7 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
         followup_context=followup_context,
         followup_anchors=anchors,
         nearby_context=nearby_context,
-        current_source_ids=_current_source_ids(current_events),
+        current_source_ids=current_source_ids,
         has_images=any(pm.images_base64 for pm in pending_messages),
         faces=[face for pm in pending_messages for face in pm.faces], default_action="reply" if direct else "silent",
     )
@@ -1628,7 +1630,7 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
     )
     set_poke_context(group_id=group_id, user_id=primary_user_id, bot=bot,
                      current_user_text=getattr(pending_messages[-1].event, "get_plaintext", lambda: "")() if len({pm.user_id for pm in pending_messages}) == 1 else "",
-                     history_request_texts=[getattr(pm.event, "_llm_memory_content", "") for pm in pending_messages],
+                     history_request_ids=current_source_ids,
                      allow_sender_alias=len({pm.user_id for pm in pending_messages}) == 1)
     set_voice_context(group_id=group_id, user_id=primary_user_id, bot=bot, addressing=addressing)
     set_image_context(

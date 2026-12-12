@@ -12,8 +12,7 @@ import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 
-from .config import config
-from .memory_index import CHUNK_VERSION, SOURCE_TABLES, connect, digest, embed, encode, generation, tokens
+from .memory_index import CHUNK_VERSION, FTS_CURSOR, SOURCE_TABLES, connect, digest, embed, encode, generation, tokens
 
 _CURSOR_SECRET = secrets.token_bytes(32)
 _QUERY_STOP_WORDS = frozenset(
@@ -99,7 +98,7 @@ def parse_time(value):
             datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None)
             - timedelta(seconds=int(match[1]) * {"m": 60, "h": 3600, "d": 86400}[match[2]])
         ).isoformat()
-    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    parsed = datetime.fromisoformat(str(value))
     if parsed.tzinfo:
         parsed = parsed.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None)
     return parsed.isoformat()
@@ -140,6 +139,8 @@ def _source_revisions(db, sid):
 
 
 class HistorySearch:
+    lexical_sources = frozenset({"original", "fts"})
+
     def __init__(self, path):
         self.path = path
 
@@ -342,7 +343,7 @@ class HistorySearch:
                 "sort": sort,
             }
             filters["chunk_version"] = coverage["chunk_version"]
-            filters["exclude_message_ids"] = sorted(set(int(i) for i in (exclude_message_ids or []) if type(i) is int and i > 0))[:30]
+            filters["exclude_message_ids"] = sorted({i for i in (exclude_message_ids or []) if type(i) is int and i > 0})[:30]
             metrics["snapshot_ms"] = round((time.monotonic() - started) * 1000)
             snapshot = digest(encode(coverage))
             if cursor and cursor_state.get("snapshot") != snapshot:
@@ -428,7 +429,7 @@ class HistorySearch:
                 retryable="interrupted" not in str(error),
             )
 
-    def _canonical_where(self, sid, kind, query, filters):
+    def _canonical_where(self, sid, kind, query, filters, *, include_names=False):
         clauses, params = ["session_id=?"], [sid]
         from .memory_changes import active_sql
         clauses.append(active_sql(kind))
@@ -447,13 +448,13 @@ class HistorySearch:
             if kind != "messages":
                 clauses.append("0")
             else:
-                clauses.append("CAST(sender_id AS TEXT) IN (" + ",".join("?" for _ in filters["author_ids"]) + ")")
+                clauses.append("sender_id IN (" + ",".join("?" for _ in filters["author_ids"]) + ")")
                 params.extend(filters["author_ids"])
         if filters["subject_ids"]:
             if kind != "important_info":
                 clauses.append("0")
             else:
-                clauses.append("CAST(user_id AS TEXT) IN (" + ",".join("?" for _ in filters["subject_ids"]) + ")")
+                clauses.append("user_id IN (" + ",".join("?" for _ in filters["subject_ids"]) + ")")
                 params.extend(filters["subject_ids"])
         if filters["roles"]:
             if kind != "messages":
@@ -470,8 +471,13 @@ class HistorySearch:
         terms = [filters["exact_phrase"]] if filters["exact_phrase"] else query.split()
         if terms:
             op = " AND " if filters["match_mode"] == "all" or filters["exact_phrase"] else " OR "
-            clauses.append("(" + op.join("instr(lower(content),?)>0" for _ in terms[:20]) + ")")
-            params.extend(t.lower() for t in terms[:20])
+            expression = "instr(lower(content),?)>0"
+            names = include_names and kind == "messages"
+            if names:
+                expression = "(" + expression + " OR instr(lower(name),?)>0)"
+            clauses.append("(" + op.join(expression for _ in terms[:24]) + ")")
+            for term in terms[:24]:
+                params.extend([term.lower()] * (2 if names else 1))
         if kind == "messages" and "generated_media" in filters["sources"] and "messages" not in filters["sources"]:
             clauses.append(
                 "role='assistant' AND (content LIKE '%【生成图片%' OR content LIKE '%【语音%' OR content LIKE '%【表情包%')"
@@ -515,7 +521,7 @@ class HistorySearch:
         branches = []
         params = [sid, gen, filters.get("chunk_version", CHUNK_VERSION)]
         for kind in sorted(kinds & SOURCE_TABLES.keys()):
-            where, args = self._canonical_where(sid, kind, query, filters)
+            where, args = self._canonical_where(sid, kind, query, filters, include_names=True)
             where = where.replace(kind + ".", "s.")
             where = re.sub(
                 r"(?<![.\w])(id|session_id|timestamp|provenance_json|is_thinking|sender_id|user_id|role|name|content)\b",
@@ -532,137 +538,209 @@ class HistorySearch:
             " AND j.source_id=m.source_id AND j.generation=m.generation AND j.priority=0)"
         ), params
 
+    def _lexical(self, db, sid, gen, query, mode, filters, metrics, warnings, limit):
+        """Search indexed terms first. Preserve substring lookup for exact/keyword,
+        unindexed sources and queries without a usable lexical hit.
+        """
+        from .memory_changes import supported_sql
+
+        counts = metrics["candidate_counts"]
+        indexed = []
+        if "fts" in self.lexical_sources and query and mode != "timeline" and not filters["exact_phrase"]:
+            words = [t for t in tokens(query) if t not in _QUERY_STOP_WORDS][:24]
+            op = " AND " if filters["match_mode"] == "all" else " OR "
+            match = op.join('"' + t.replace('"', '""') + '"' for t in words)
+            if match:
+                scoped, args = self._projection_where(sid, gen, filters, " ".join(words))
+                try:
+                    indexed = [r[0] for r in db.execute(
+                        f"""SELECT m.id FROM memory_fts f CROSS JOIN memory_items m ON m.id=f.rowid
+                        WHERE memory_fts MATCH ? AND {scoped}
+                        ORDER BY bm25(memory_fts,1.0,0.4),m.id LIMIT 301""", (match, *args))]
+                    counts["fts"] = len(indexed)
+                except sqlite3.OperationalError as error:
+                    warnings.append("fts_query_budget_exhausted" if "interrupted" in str(error)
+                                    else "fts_backend_unavailable")
+        channels = []
+        # When the hybrid keyword channel has enough candidates, verify substrings
+        # directly against their sources. Keep explicit keyword search exhaustive.
+        narrow = mode == "hybrid" and len(indexed) >= limit and filters["sort"] == "relevance"
+        if narrow and (
+            db.execute("SELECT 1 FROM memory_index_jobs WHERE session_id=? AND generation=? LIMIT 1",
+                       (sid, gen)).fetchone()
+            or db.execute("SELECT 1 FROM kv_meta WHERE key=?", (FTS_CURSOR,)).fetchone()
+        ):
+            narrow = False
+        allowed = set(filters["sources"])
+        if "generated_media" in allowed:
+            allowed.add("messages")
+        for kind in ("messages", "summaries", "important_info"):
+            if "original" not in self.lexical_sources or kind not in allowed:
+                continue
+            where, args = self._canonical_where(sid, kind, query, filters)
+            table = SOURCE_TABLES[kind]
+            if kind != "messages":
+                where += " AND " + supported_sql(kind)
+            if narrow and kind == "messages":
+                marks = ",".join("?" for _ in indexed)
+                where += (f" AND id IN (SELECT source_id FROM memory_links WHERE item_id IN ({marks})"
+                          " AND source_kind=? AND relation='derived_from')")
+                args.extend([*indexed, kind])
+                table += " NOT INDEXED"
+            elif kind == "messages" and filters["author_ids"]:
+                table += " INDEXED BY idx_md_session_sender"
+            direction = "ASC" if filters["sort"] == "oldest" else "DESC"
+            order = f"id {direction}"
+            if kind == "messages" and (mode == "timeline" or filters["sort"] != "relevance"):
+                order = f"timestamp {direction}, " + order
+            rows = db.execute(f"SELECT * FROM {table} WHERE {where} ORDER BY {order} LIMIT 301", args).fetchall()
+            counts["original_" + kind] = len(rows)
+            channels.append([self._original_item(row, kind, gen) for row in rows[:300]])
+        if indexed:
+            channels.append(indexed[:300])
+        return channels
+
+    def _nearest(self, db, sid, gen, version, vector, filters, metrics, warnings):
+        scoped, args = self._projection_where(sid, gen, filters)
+        # Unrestricted search already has a session partition. Do not enumerate
+        # every item in a large group before doing kNN. Keep selective filters
+        # BEFORE top-k so a rare author cannot disappear behind other speakers.
+        broad = set(filters["sources"]) == set(SOURCE_TABLES) and not any(
+            filters[k] for k in ("author_ids", "subject_ids", "sender_names", "roles", "since", "until")
+        )
+        clause = "" if broad else f"AND item_id IN (SELECT m.id FROM memory_items m WHERE {scoped})"
+        matches = db.execute(
+            f"""SELECT item_id,content_hash,distance FROM memory_vec_{version}
+                WHERE embedding MATCH ? AND k=301 AND session_id=? {clause} ORDER BY distance""",
+            (vector, sid, *([] if broad else args)),
+        ).fetchall()
+        metrics["candidate_counts"]["vector"] = len(matches)
+        if not matches:
+            return []
+        marks = ",".join("?" for _ in matches)
+        valid = dict(db.execute(
+            f"SELECT m.id,m.content_hash FROM memory_items m NOT INDEXED WHERE m.id IN ({marks}) AND {scoped}",
+            (*[r["item_id"] for r in matches], *args),
+        ))
+        ids = [r["item_id"] for r in matches if valid.get(r["item_id"]) == r["content_hash"]]
+        if len(ids) < len(matches):
+            warnings.append("stale_vectors_skipped")
+        return ids[:300]
+
     def _retrieve(self, sid, gen, version, query, mode, filters, vector, offset, limit, metrics=None):
         metrics = metrics if metrics is not None else {"candidate_counts": {}, "overlap_removed": 0}
-        # Bound each candidate pool; the caller rejects cursors when it changes.
         deadline = time.monotonic() + 8
-        candidate_limit = 300
-        if offset >= candidate_limit:
+        if offset >= 300:
             raise ValueError("candidate_budget_exhausted_refine_query")
         ranked, warnings = [], []
-        capped = False
+        lexical = mode != "semantic" or vector is None
         with self._connect(deadline=deadline) as db:
             if generation(db, sid) != gen:
                 return [], False, ["scope_changed"]
-            allowed = set(filters["sources"])
-            if "generated_media" in allowed:
-                allowed.add("messages")
-            # A requested semantic search ranks only vector results when available.
-            # The lexical fallback still works if embedding failed, with its warning.
-            lexical = mode != "semantic" or vector is None
-            # Each source has an independent rank list. Concatenating tables
-            # before RRF gives every old fact priority over every user message.
-            for kind in (k for k in ("messages", "summaries", "important_info") if k in allowed) if lexical else []:
-                where, args = self._canonical_where(sid, kind, query, filters)
-                direction = "ASC" if filters["sort"] == "oldest" else "DESC"
-                rows = db.execute(
-                    f"SELECT * FROM {SOURCE_TABLES[kind]} WHERE {where} ORDER BY id {direction} LIMIT ?",
-                    (*args, candidate_limit + 1),
-                ).fetchall()
-                capped |= len(rows) > candidate_limit
-                metrics["candidate_counts"]["original_" + kind] = len(rows)
-                ranked.append([
-                    self._original_item(row, kind, gen)
-                    for row in rows[:candidate_limit]
-                    if self._support_live(db, row, kind, sid)
-                ])
-            if lexical and query and mode != "timeline" and not filters["exact_phrase"]:
-                search_tokens = [word for word in tokens(query) if word not in _QUERY_STOP_WORDS][:24]
-                fts_query = (" AND " if filters["match_mode"] == "all" else " OR ").join(
-                    '"' + t.replace('"', '""') + '"' for t in search_tokens
-                )
-                if fts_query:
-                    try:
-                        scoped, args = self._projection_where(sid, gen, filters, " ".join(search_tokens))
-                        rows = db.execute(
-                            f"""SELECT m.* FROM memory_fts f JOIN memory_items m ON m.id=f.rowid
-                            WHERE memory_fts MATCH ? AND {scoped}
-                            ORDER BY bm25(memory_fts),m.id LIMIT ?""",
-                            (fts_query, *args, candidate_limit + 1),
-                        ).fetchall()
-                        capped |= len(rows) > candidate_limit
-                        metrics["candidate_counts"]["fts"] = len(rows)
-                        ranked.append(self._projection_items(db, rows[:candidate_limit], sid, gen, filters))
-                    except sqlite3.OperationalError as error:
-                        warnings.append(
-                            "fts_query_budget_exhausted" if "interrupted" in str(error) else "fts_backend_unavailable"
-                        )
+            if lexical:
+                ranked = self._lexical(db, sid, gen, query, mode, filters, metrics, warnings, limit)
         if vector is not None and re.fullmatch(r"[a-f0-9]{16}", version):
             try:
                 with self._connect(vectors=True, deadline=deadline) as db:
-                    scoped, args = self._projection_where(sid, gen, filters)
-                    # vec0 evaluates the eligible ID set before its batched
-                    # cosine scan. Point-reading every embedding is much slower.
-                    matches = db.execute(
-                        f"""SELECT item_id,content_hash,distance FROM memory_vec_{version}
-                        WHERE embedding MATCH ? AND k=? AND session_id=?
-                        AND item_id IN (SELECT m.id FROM memory_items m WHERE {scoped})
-                        ORDER BY distance""",
-                        (vector, candidate_limit + 1, sid, *args),
-                    ).fetchall()
-                    capped |= len(matches) > candidate_limit
-                    metrics["candidate_counts"]["vector"] = len(matches)
-                    rows = []
-                    for match in matches:
-                        row = db.execute(
-                            "SELECT * FROM memory_items WHERE id=? AND content_hash=? AND session_id=? AND generation=?",
-                            (match["item_id"], match["content_hash"], sid, gen),
-                        ).fetchone()
-                        if row:
-                            rows.append(row)
-                    if len(rows) != len(matches):
-                        warnings.append("stale_vectors_skipped")
-                    ranked.append(self._projection_items(db, rows[:candidate_limit], sid, gen, filters))
+                    ranked.append(self._nearest(db, sid, gen, version, vector, filters, metrics, warnings))
             except (ImportError, sqlite3.Error, OSError, RuntimeError) as error:
                 warnings.append(
                     "vector_query_budget_exhausted" if "interrupted" in str(error) else "vector_backend_unavailable"
                 )
                 if not lexical:
-                    # A failed semantic-only query has no lexical results yet.
-                    # Give the fallback its own bounded deadline: the vector
-                    # query may already have consumed the original SQL budget.
                     items, truncated, fallback_warnings = self._retrieve(
                         sid, gen, version, query, mode, filters, None, offset, limit, metrics
                     )
                     return items, truncated, warnings + fallback_warnings
-        scores, by_id = {}, {}
-        for channel in ranked:
-            for rank, item in enumerate(channel):
-                by_id[item["id"]] = item
-                scores[item["id"]] = scores.get(item["id"], 0) + 1 / (60 + rank + 1)
-        items = [by_id[k] for k in sorted(scores, key=scores.get, reverse=True)]
-        if mode == "timeline" or filters["sort"] in {"oldest", "newest"}:
-            # Unknown event times must not sort before the oldest known event.
-            known = [item for item in items if item.get("event_time")]
-            unknown = [item for item in items if not item.get("event_time")]
-            known.sort(key=lambda item: item["event_time"], reverse=filters["sort"] != "oldest")
-            items = known + unknown
-        seen, unique = set(), []
-        for item in items:
-            refs = set(item["source_ids"])
-            if refs and refs <= seen:
-                metrics["overlap_removed"] += 1
-                continue
-            overlap = next((prior for prior in unique if item.get("kind") == prior.get("kind") == "messages"
-                            and len(refs) > 1 and len(prior["source_ids"]) > 1
-                            and len(refs & set(prior["source_ids"])) / max(len(refs), len(prior["source_ids"])) >= 0.75), None)
-            if overlap is not None:
-                overlap["related_source_ids"] = sorted(set(overlap.get("related_source_ids", [])) | (refs - set(overlap["source_ids"])))
-                metrics["overlap_removed"] += 1
-                seen.update(refs)
-                continue
-            seen.update(refs)
-            unique.append(item)
-        metrics["_candidate_key"] = digest(encode([
-            [item["id"], item["source_ids"], item.get("event_time")] for item in unique
-        ]))
-        more = len(unique) > offset + limit and offset + limit < candidate_limit
-        if capped or len(unique) > candidate_limit:
-            warnings.append("candidate_budget_limited_refine_query_for_exhaustive_results")
-        return unique[offset : offset + limit], more or capped, warnings
 
-    def _projection_items(self, db, rows, sid, gen, filters):
-        items = []
+        # Fuse window IDs before expanding them. A window found by both engines
+        # is checked once, and a later page sees the same immutable ranking.
+        scores, originals = {}, {}
+        for channel in ranked:
+            for rank, item in enumerate(channel, 1):
+                key = item if isinstance(item, int) else item["id"]
+                if isinstance(item, dict):
+                    originals[key] = item
+                scores[key] = scores.get(key, 0) + 1 / (60 + rank)
+        order = sorted(scores, key=scores.get, reverse=True)
+        metrics["_candidate_key"] = digest(encode(order))
+        temporal = mode == "timeline" or filters["sort"] in {"oldest", "newest"}
+        seen, unique = set(), []
+        capped = any(count > 300 for count in metrics["candidate_counts"].values())
+        metrics["windows_checked"] = 0
+        with self._connect(deadline=deadline) as db:
+            db.execute("BEGIN")
+            if generation(db, sid) != gen:
+                return [], False, ["scope_changed"]
+            batch_size = max(16, limit * 2)
+            for start in range(0, len(order), batch_size):
+                batch = order[start:start + batch_size]
+                ids = [key for key in batch if isinstance(key, int)]
+                metrics["windows_checked"] += len(ids)
+                windows = self._projection_items(db, ids, sid, gen, filters) if ids else {}
+                for key in batch:
+                    for item in ([originals[key]] if key in originals else windows.get(key, ())):
+                        if temporal:
+                            unique.append(item)
+                        else:
+                            self._append_unique(item, seen, unique, metrics)
+                if not temporal and len(unique) > offset + limit:
+                    break
+        if temporal:
+            known = [item for item in unique if item.get("event_time")]
+            unknown = [item for item in unique if not item.get("event_time")]
+            known.sort(key=lambda item: item["event_time"], reverse=filters["sort"] != "oldest")
+            unique = []
+            for item in known + unknown:
+                self._append_unique(item, seen, unique, metrics)
+        if capped or len(unique) > 300:
+            warnings.append("candidate_budget_limited_refine_query_for_exhaustive_results")
+        return unique[offset : min(300, offset + limit)], len(unique) > offset + limit or capped, warnings
+
+    @staticmethod
+    def _append_unique(item, seen, unique, metrics):
+        refs = set(item["source_ids"])
+        if refs and refs <= seen:
+            metrics["overlap_removed"] += 1
+            return
+        if item["kind"] == "messages" and len(refs) > 1:
+            for prior in unique:
+                other = prior["source_ids"]
+                if (prior["kind"] == "messages" and len(other) > 1
+                        and len(refs.intersection(other)) >= 0.75 * max(len(refs), len(other))):
+                    prior["related_source_ids"] = sorted(set(prior.get("related_source_ids", [])) | refs.difference(other))
+                    metrics["overlap_removed"] += 1
+                    seen.update(refs)
+                    return
+        seen.update(refs)
+        unique.append(item)
+
+    def _projection_items(self, db, ids, sid, gen, filters):
+        """Fetch one batch of windows, links and scoped sources, not one query per row."""
+        from .memory_changes import supported_sql
+
+        marks = ",".join("?" for _ in ids)
+        rows = db.execute(
+            f"SELECT * FROM memory_items NOT INDEXED WHERE id IN ({marks}) AND session_id=? AND generation=?"
+            " AND chunk_version=?", (*ids, sid, gen, filters["chunk_version"])
+        ).fetchall()
+        linked, sources = {}, {}
+        for window, kind, source_id in db.execute(
+            f"SELECT item_id,source_kind,source_id FROM memory_links WHERE item_id IN ({marks})"
+            " AND relation='derived_from' ORDER BY item_id,source_kind,source_id", ids
+        ):
+            if kind in SOURCE_TABLES:
+                linked.setdefault(window, []).append((kind, source_id))
+                sources.setdefault(kind, set()).add(source_id)
+        live = {}
+        for kind, keys in sources.items():
+            support = "1" if kind == "messages" else supported_sql(kind)
+            for source in db.execute(
+                f"SELECT * FROM {SOURCE_TABLES[kind]} NOT INDEXED WHERE session_id=? "
+                f"AND id IN (SELECT value FROM json_each(?)) AND {support}", (sid, encode(sorted(keys)))
+            ):
+                live[kind, source["id"]] = source
+        items = {}
         for row in rows:
             row = dict(row)
             if row["kind"] not in filters["sources"] and not (
@@ -684,22 +762,12 @@ class HistorySearch:
                 and (not row["event_start"] or row["event_start"] > filters["until"])
             ):
                 continue
-            links = db.execute(
-                "SELECT source_kind,source_id FROM memory_links WHERE item_id=? AND relation='derived_from'",
-                (row["id"],),
-            ).fetchall()
+            links = linked.get(row["id"], ())
             originals = []
             stale = False
             for kind, source_id in links:
-                if kind not in SOURCE_TABLES:
-                    continue
-                source = db.execute(
-                    f"SELECT * FROM {SOURCE_TABLES[kind]} WHERE id=? AND session_id=?", (source_id, sid)
-                ).fetchone()
+                source = live.get((kind, source_id))
                 if not source:
-                    stale = True
-                    break
-                if not self._support_live(db, source, kind, sid):
                     stale = True
                     break
                 if kind == "messages" and source["is_thinking"]:
@@ -745,7 +813,7 @@ class HistorySearch:
             if row["kind"] == "messages" and len(originals) < len(links):
                 # A window ID expands to every linked message. Return the matching
                 # originals so their IDs, timestamps and subsequent reads agree.
-                items.extend(originals)
+                items[row["id"]] = originals
                 continue
             # Filtered author results expose only the selected speakers' text.
             content = (
@@ -755,7 +823,7 @@ class HistorySearch:
                 or ("generated_media" in filters["sources"] and "messages" not in filters["sources"])
                 else row["content"]
             )
-            items.append(
+            items[row["id"]] = [
                 {
                     "id": f"i:{gen}:{row['id']}",
                     "kind": row["kind"],
@@ -773,7 +841,7 @@ class HistorySearch:
                     "read_state": "excerpt",
                     "truncated": len(content) > 500,
                 }
-            )
+            ]
         return items
 
     def _aggregate(self, sid, gen, query, filters, group_by):

@@ -894,7 +894,7 @@ async def search_web(query: str) -> str:
 _poke_context: ContextVar[Optional[Dict[str, Any]]] = ContextVar("poke_context", default=None)
 
 def set_poke_context(
-    group_id: int, user_id: int, bot=None, history_request_texts=None, *, allow_sender_alias: bool = True,
+    group_id: int, user_id: int, bot=None, *, history_request_ids: tuple[int, ...] = (), allow_sender_alias: bool = True,
     current_user_text: str = "",
 ):
     """设置戳一戳的上下文信息"""
@@ -902,7 +902,7 @@ def set_poke_context(
         "group_id": group_id,
         "user_id": user_id,
         "bot": bot,
-        "history_request_texts": history_request_texts or [],
+        "history_request_ids": history_request_ids,
         "allow_sender_alias": allow_sender_alias,
         "current_user_text": current_user_text,
         "poke_results": {},

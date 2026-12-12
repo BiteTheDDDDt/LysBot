@@ -25,6 +25,53 @@ class MemoryRepositoryTests(unittest.IsolatedAsyncioTestCase):
         await self.manager.close()
         self.temp.cleanup()
 
+    async def test_session_id_index_supports_ordered_blocks_and_source_navigation(self):
+        db = await self.manager._get_db()
+        for query, params in (
+            ("SELECT * FROM messages_detail WHERE session_id=? AND id>=? AND id<? "
+             "AND COALESCE(is_thinking,0)=0 ORDER BY id", ("group_71", 128, 256)),
+            ("SELECT id FROM messages_detail WHERE session_id=? AND id<? "
+             "AND COALESCE(is_thinking,0)=0 ORDER BY id DESC LIMIT 3", ("group_71", 128)),
+            ("SELECT MAX(id) FROM messages_detail WHERE session_id=?", ("group_71",)),
+        ):
+            rows = await db.execute_fetchall("EXPLAIN QUERY PLAN " + query, params)
+            plan = " ".join(row[3] for row in rows)
+            self.assertIn("idx_md_session ", plan)
+            self.assertNotIn("TEMP B-TREE", plan)
+
+    async def test_request_ids_keep_earlier_and_later_repeats_separate(self):
+        from src.plugins.llm_chat import tools
+        from src.plugins.llm_chat.agent_runner import AgentRunner
+        from src.plugins.llm_chat.models import Message
+        from src.plugins.llm_chat.retrieval import HistorySearch
+
+        self.addCleanup(tools.clear_poke_context)
+        old, current, later = [
+            await self.manager.add_message(0, "user", "又来", 71, sender_id=user)
+            for user in (42, 42, 84)
+        ]
+        reply = await self.manager.add_message(0, "assistant", "又来", 71)
+        tools.set_poke_context(71, 42, history_request_ids=(current.source_id, reply.source_id, current.source_id))
+        run = AgentRunner("group_71")
+        run.memory_path = self.manager._db_path
+        await run.start([Message("user", "又来")])
+        await run.finish("complete")
+        self.assertEqual(run.request_source_ids, [current.source_id])
+        found = await HistorySearch(run.memory_path).search(
+            run.session_id, mode="timeline", sources=["messages"], roles=["user"], exclude_message_ids=run.request_source_ids,
+        )
+        self.assertEqual([row["id"] for row in found["items"]],
+                         [f"h:0:messages:{m.source_id}" for m in (later, old)])
+
+        await self.manager.clear_history(0, 71, full=True)
+        await self.manager.add_message(0, "user", "又来", 71, sender_id=42)
+        fresh = AgentRunner("group_71")
+        fresh.memory_path = self.manager._db_path
+        await fresh.start([Message("user", "又来")])
+        await fresh.finish("complete")
+        self.assertEqual(fresh.memory_generation, 1)
+        self.assertEqual(fresh.request_source_ids, [])
+
     async def test_repositories_follow_connection_reopening(self):
         # Construction must not open SQLite or start another connection owner.
         self.assertIsNone(self.manager._db)

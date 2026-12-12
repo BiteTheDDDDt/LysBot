@@ -27,6 +27,8 @@ EMBEDDING_TIMEOUT = 20.0
 EMBEDDING_BATCH_SIZE = 10
 SOURCE_TABLES = {"messages": "messages_detail", "summaries": "summaries", "important_info": "important_info"}
 MAX_ATTEMPTS = 8
+FTS_CURSOR = "memory_fts_before"
+FTS_SCHEMA = "CREATE VIRTUAL TABLE memory_fts USING fts5(text, names, session_id UNINDEXED)"
 
 
 class EmbeddingFailure(RuntimeError):
@@ -47,13 +49,24 @@ def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def tokens(text: str) -> list[str]:
+def document_tokens(text: str) -> list[str]:
+    """Keep term frequency. FTS5 tokenizes ASCII punctuation itself."""
     import jieba
 
     jieba.setLogLevel(logging.WARNING)
-    words = list(jieba.cut_for_search(text.lower()))
+    return [w for w in jieba.cut_for_search(text.lower()) if re.search(r"\w", w)]
+
+
+def tokens(text: str) -> list[str]:
+    words = document_tokens(text)
     words.extend(re.findall(r"[a-z0-9][a-z0-9_.+-]*", text.lower()))
     return list(dict.fromkeys(w.strip() for w in words if re.search(r"[\w\u3400-\u9fff]", w)))
+
+
+def _fts_fields(item):
+    text = item.get("body", item["content"])
+    names = " ".join(item["metadata"].get("names", []))
+    return " ".join(document_tokens(text)), " ".join(document_tokens(names)) if names else ""
 
 
 SCHEMA = [
@@ -99,10 +112,24 @@ async def install_schema(db) -> None:
             columns = {row[1] for row in await cursor.fetchall()}
         if "provenance_json" not in columns:
             await db.execute(f"ALTER TABLE {table} ADD COLUMN provenance_json TEXT NOT NULL DEFAULT '{{}}'")
+    await db.execute("SAVEPOINT install_fts")
     try:
-        await db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(text, session_id UNINDEXED)")
+        async with db.execute("PRAGMA table_info(memory_fts)") as cursor:
+            columns = [r[1] for r in await cursor.fetchall()]
+        if "names" not in columns:
+            # Only replace the derived lexical index. The worker repopulates
+            # existing projections newest-first without invalidating embeddings.
+            await db.execute("DROP TABLE IF EXISTS memory_fts")
+            await db.execute(FTS_SCHEMA)
+            await db.execute("""INSERT OR REPLACE INTO kv_meta(key,value)
+                SELECT ?,max(id)+1 FROM memory_items HAVING max(id) IS NOT NULL""", (FTS_CURSOR,))
     except sqlite3.OperationalError as error:
+        await db.execute("ROLLBACK TO install_fts")
+        if "no such module: fts5" not in str(error).lower():
+            raise
         log.warning(f"[memory_index] FTS unavailable: {error}")
+    finally:
+        await db.execute("RELEASE install_fts")
     for kind, table in SOURCE_TABLES.items():
         for operation, row in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
             source = f"({row}.id / {BLOCK_SIZE}) * {BLOCK_SIZE}" if kind == "messages" else f"{row}.id"
@@ -202,6 +229,14 @@ def connect(path: Path, *, vectors=False, deadline=None, operation="memory_index
         db.close()
 
 
+def _message_block(db, sid, start):
+    # Only 128 rowids are possible, regardless of the size of the session.
+    rows = db.execute("""SELECT * FROM messages_detail NOT INDEXED
+        WHERE session_id=? AND id>=? AND id<? AND COALESCE(is_thinking,0)=0 ORDER BY id""",
+        (sid, start, start + BLOCK_SIZE))
+    return _message_chunks([dict(r) for r in rows])
+
+
 def _message_chunks(rows: list[dict]) -> list[dict]:
     parts = []
     for row in rows:
@@ -231,6 +266,13 @@ def _message_chunks(rows: list[dict]) -> list[dict]:
         chunks.append(
             {
                 "part": f"{window[0]['id']}:{window[0]['offset']}",
+                # Group ingress also stores a display prefix on the original.
+                # Remove exactly the known sender label from the lexical field.
+                "body": "\n".join(
+                    r["content"].removeprefix(f"【群员-{r['name']}】 ")
+                    if r["name"] and r["role"] == "user" and not r["offset"] else r["content"]
+                    for r in window
+                ),
                 "content": text,
                 "event_start": window[0]["timestamp"],
                 "event_end": window[-1]["timestamp"],
@@ -275,6 +317,7 @@ class MemoryIndex:
         self.client = None
         self.embedding_pause_until = 0
         self._last_cache_sweep = 0
+        self._fts_pending = False
         self._threads = set()
 
     async def _thread(self, function, *args):
@@ -308,6 +351,7 @@ class MemoryIndex:
 
     def _bootstrap(self):
         with connect(self.path, operation="memory_index._bootstrap") as db:
+            self._fts_pending = bool(db.execute("SELECT 1 FROM kv_meta WHERE key=?", (FTS_CURSOR,)).fetchone())
             key = "memory_backfill:" + CHUNK_VERSION
             if not db.execute("SELECT 1 FROM kv_meta WHERE key=?", (key,)).fetchone():
                 for kind, table in SOURCE_TABLES.items():
@@ -380,6 +424,39 @@ class MemoryIndex:
             db.execute(f"DROP TABLE {table}")
             log.info(f"[memory_index] dropped stale vector table {table}")
 
+    def _backfill_fts(self, batch=384) -> bool:
+        """Upgrade one page of old projections. Only hold the writer lock for inserts."""
+        with connect(self.path, operation="memory_index._backfill_fts") as db:
+            cursor = db.execute("SELECT value FROM kv_meta WHERE key=?", (FTS_CURSOR,)).fetchone()
+            if not cursor:
+                return False
+            rows = db.execute("""SELECT id,session_id,kind,source_id,part,content,content_hash
+                FROM memory_items WHERE id<? ORDER BY id DESC LIMIT ?""", (int(cursor[0]), batch)).fetchall()
+            blocks, records = {}, []
+            for row in rows:
+                if row["kind"] == "messages":
+                    key = row["session_id"], row["source_id"]
+                    if key not in blocks:
+                        blocks[key] = {item["part"]: item for item in _message_block(db, *key)}
+                    item = blocks[key].get(row["part"])
+                    # A concurrent edit is handled by its own high-priority job.
+                    if not item or item["content"] != row["content"]:
+                        continue
+                    text, names = _fts_fields(item)
+                else:
+                    text, names = " ".join(document_tokens(row["content"])), ""
+                records.append((text, names, row["id"], row["content_hash"]))
+            db.execute("BEGIN IMMEDIATE")
+            db.executemany("""INSERT INTO memory_fts(rowid,text,names,session_id)
+                SELECT id,?,?,session_id FROM memory_items m WHERE id=? AND content_hash=?
+                AND NOT EXISTS(SELECT 1 FROM memory_fts WHERE rowid=m.id)""", records)
+            if len(rows) < batch:
+                db.execute("DELETE FROM kv_meta WHERE key=?", (FTS_CURSOR,))
+                log.info("[memory_index] lexical backfill complete")
+                return False
+            db.execute("UPDATE kv_meta SET value=? WHERE key=?", (rows[-1]["id"], FTS_CURSOR))
+            return True
+
     def _project_one(self) -> bool:
         with connect(self.path, operation="memory_index._project_one") as db:
             db.execute("BEGIN IMMEDIATE")
@@ -396,15 +473,7 @@ class MemoryIndex:
             with connect(self.path, operation="memory_index._project_one") as db:
                 table = SOURCE_TABLES[job["kind"]]
                 if job["kind"] == "messages":
-                    rows = [
-                        dict(r)
-                        for r in db.execute(
-                            """SELECT * FROM messages_detail
-                        WHERE session_id=? AND id>=? AND id<? AND COALESCE(is_thinking,0)=0 ORDER BY id""",
-                            (job["session_id"], job["source_id"], job["source_id"] + BLOCK_SIZE),
-                        )
-                    ]
-                    items = _message_chunks(rows)
+                    items = _message_block(db, job["session_id"], job["source_id"])
                 else:
                     row = db.execute(
                         f"SELECT * FROM {table} WHERE session_id=? AND id=?", (job["session_id"], job["source_id"])
@@ -427,15 +496,6 @@ class MemoryIndex:
                                     "source_ids": [row["id"]],
                                 }
                             )
-            for item in items:
-                item["fts"] = " ".join(tokens(item["content"]))
-                item["hash"] = digest(encode([item["content"], item["metadata"], item["source_ids"]]))
-            with connect(self.path, operation="memory_index._project_one") as db:
-                db.execute("BEGIN IMMEDIATE")
-                live = db.execute("SELECT revision FROM memory_index_jobs WHERE id=?", (job["id"],)).fetchone()
-                if not live or live[0] != job["revision"] or generation(db, job["session_id"]) != job["generation"]:
-                    db.execute("UPDATE memory_index_jobs SET lease_until=0 WHERE id=?", (job["id"],))
-                    return True
                 scope = (job["session_id"], job["generation"], job["kind"], job["source_id"], CHUNK_VERSION)
                 old = {
                     r["part"]: dict(r)
@@ -446,10 +506,22 @@ class MemoryIndex:
                     )
                 }
                 fts = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='memory_fts'").fetchone())
-                for item in items:
-                    prior = old.pop(item["part"], None)
-                    if prior and prior["content_hash"] == item["hash"]:
-                        continue
+            changed = []
+            for item in items:
+                prior = old.pop(item["part"], None)
+                item["hash"] = digest(encode([item["content"], item["metadata"], item["source_ids"]]))
+                if prior and prior["content_hash"] == item["hash"]:
+                    continue
+                if fts:
+                    item["fts"] = _fts_fields(item)
+                changed.append(item)
+            with connect(self.path, operation="memory_index._project_one") as db:
+                db.execute("BEGIN IMMEDIATE")
+                live = db.execute("SELECT revision FROM memory_index_jobs WHERE id=?", (job["id"],)).fetchone()
+                if not live or live[0] != job["revision"] or generation(db, job["session_id"]) != job["generation"]:
+                    db.execute("UPDATE memory_index_jobs SET lease_until=0 WHERE id=?", (job["id"],))
+                    return True
+                for item in changed:
                     db.execute(
                         """INSERT INTO memory_items(session_id,generation,kind,source_id,part,
                         content,content_hash,event_start,event_end,recorded_at,metadata_json,chunk_version,vector_retry_at)
@@ -478,8 +550,8 @@ class MemoryIndex:
                     if fts:
                         db.execute("DELETE FROM memory_fts WHERE rowid=?", (item_id,))
                         db.execute(
-                            "INSERT INTO memory_fts(rowid,text,session_id) VALUES(?,?,?)",
-                            (item_id, item["fts"], job["session_id"]),
+                            "INSERT INTO memory_fts(rowid,text,names,session_id) VALUES(?,?,?,?)",
+                            (item_id, *item["fts"], job["session_id"]),
                         )
                     db.execute("DELETE FROM memory_links WHERE item_id=?", (item_id,))
                     db.executemany(
@@ -681,6 +753,9 @@ class MemoryIndex:
                                 self.last_error = None
                     else:
                         await self._thread(self._activate_if_complete)
+                if self._fts_pending:
+                    self._fts_pending = await self._thread(self._backfill_fts)
+                    worked = True
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 -- persistent worker retries unexpected I/O and backend failures.
