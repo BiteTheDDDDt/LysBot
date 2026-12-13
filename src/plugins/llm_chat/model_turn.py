@@ -107,29 +107,35 @@ async def execute_model_call(
             current_session_id.reset(token)
 
 
-def _planning_background(messages):
-    """Encode prior turns as records, without giving them live chat roles."""
+def _planning_background(messages, index=None):
+    """Keep history as data, with one actor entry per distinct identity and model."""
+    from .context_builder import history_prefix
+
+    actors = {}
     entries = []
     images = []
     for message in messages:
-        entry = {
-            "role": "reference" if message.is_reference or message.is_summary else message.role,
-            "content": message.content,
-        }
+        role = "reference" if message.is_reference or message.is_summary else message.role
+        actor = (role, message.sender_id, message.name, message.model_spec)
+        author = actors.setdefault(actor, len(actors) + 1)
+        content = message.content.removeprefix(history_prefix(message))
         if message.name:
-            entry["name"] = message.name
-        if message.sender_id is not None:
-            entry["sender_id"] = message.sender_id
-        if message.timestamp:
-            entry["timestamp"] = message.timestamp
+            content = content.removeprefix(f"【群员-{message.name}】 ")
+        entry = [message.timestamp, author, content]
+        mid = index.record(message) if index else None
+        if mid is not None or message.images:
+            entry.append(mid)
         if message.images:
-            entry["image_indices"] = list(range(len(images) + 1, len(images) + len(message.images) + 1))
+            entry.append(list(range(len(images) + 1, len(images) + len(message.images) + 1)))
             images.extend(message.images)
         entries.append(entry)
     return Message(
         role="user", is_reference=True, images=images or None,
-        content="【背景资料】按需参考历史对话和检索线索。本轮触发消息单列在后。\n"
-                + "\n".join(json.dumps(entry, ensure_ascii=False) for entry in entries),
+        context_section="history",
+        content="【背景资料】仅作参考。本轮消息单列在后。作者表 [编号,角色,QQ,昵称,文本模型]，"
+                "历史 [时间,作者编号,原文,可选QQ消息ID,可选图序号]。\n"
+                + json.dumps({"authors": [[n, *actor] for actor, n in actors.items()], "history": entries},
+                             ensure_ascii=False, separators=(",", ":")),
     )
 
 
@@ -137,7 +143,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
                       allow_fallback, required_tool, media_followup):
     from .agent_runner import current_run
     from .conversation_style import PLANNING_STYLE, RENDERING_STYLE, build_rendering_handoff
-    from .qq_addressing import ADDRESSING_GUIDE
+    from .qq_addressing import ADDRESSING_GUIDE, MessageIndex
 
     runner = current_run.get()
     runner.revise_output = True
@@ -146,19 +152,17 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     background = [m for m in messages if m is not request and m.role != "system" and not m.is_thinking]
     optional_participation = runner.reply_policy and runner.reply_policy.optional_participation
     addressing = getattr(runner.reply_policy, "addressing", None)
+    index = MessageIndex(addressing.candidates, allow_reply=addressing.allow_reply) if addressing else None
+    timeline = _planning_background(background, index) if background else None
     if addressing is not None and addressing.candidates:
         planning_address_message = Message(role="system", content=(
             "最终 JSON 的 addressing 用于指定送达。暂定送达符合本轮原请求时可以沿用，空数组或 null 清除对应选择。"
             + ADDRESSING_GUIDE
             + "若本轮最终回复确实请一位群友补图，在最终 JSON 顶层填 requested_image_from 为该人的候选 QQ 号，收到图时可以接回本轮。其余情况省略。"
             + "按原请求分别处理自己要完成和要转交的部分。"
-            "媒体工具沿用参与规划的送达，媒体已经发送后本轮送达保持不变。引用从以下消息候选选；收话人和 @ 也可以用本轮 get_group_facts(scope=member) 确认在本群的成员。以下是真实事件候选ID。\n"
-            + json.dumps([row.as_candidate(allow_reply=addressing.allow_reply)
-                          for row in addressing.candidates], ensure_ascii=False)
+            "媒体工具沿用参与规划的送达，媒体已经发送后本轮送达保持不变。引用仅选QQ候选；收话人和 @ 也可以用本轮 get_group_facts(scope=member) 确认在本群的成员。"
         ))
-    planning_messages = [*instructions, Message(role="system", content=(
-        PLANNING_STYLE + "\n涉及自己过去的看法时，可按话题检索本会话 role=assistant 的原话，结合先后和当时的回应理解变化。实际行动看回执。\n较长任务可用 report_progress 告知已有发现或实际阻碍，不为进展拖延任务。"
-    ))]
+    planning_messages = [Message(role="system", content=PLANNING_STYLE), *instructions]
     if runner.reply_policy and runner.reply_policy.scene == "fact_check":
         planning_messages.append(Message(role="system", content=(
             "按指定主题或引用直接查证。只有调查对象还不明确时，用 start_fact_check 回看对话，挑一句值得查的。"
@@ -172,11 +176,13 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     from .memory import memory_manager
     own = await memory_manager.self_context(session_id, live_only=not runner.memory_path) if session_id else ""
     if own:
-        planning_messages.append(Message(role="user", is_reference=True, content=own))
-    if background:
-        planning_messages.append(_planning_background(background))
+        planning_messages.append(Message(role="user", is_reference=True, content=own, context_section="self"))
+    if timeline:
+        planning_messages.append(timeline)
+    if index and index.candidates:
+        planning_messages.append(Message(role="user", is_reference=True, content=index.prompt(), context_section="addressing"))
     if runner.working_context:
-        planning_messages.append(Message(role="user", content=runner.working_context, is_reference=True))
+        planning_messages.append(Message(role="user", content=runner.working_context, is_reference=True, context_section="working"))
     if request is not None:
         label = "【本轮群聊消息】\n" if optional_participation else "【本轮请求】\n"
         planning_messages.append(replace(request, content=label + request.content))

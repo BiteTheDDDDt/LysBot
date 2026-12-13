@@ -633,11 +633,11 @@ class MemoryManager:
         if selected:
             placeholders = ",".join("?" for _ in selected)
             async with db.execute(
-                f"SELECT role,content,name,timestamp,model_spec FROM messages_detail "
+                f"SELECT role,content,name,timestamp,model_spec,id FROM messages_detail "
                 f"WHERE session_id=? AND id IN ({placeholders}) ORDER BY id", (session_id, *selected)
             ) as cur:
-                messages = [Message(role=r, content=c, name=n, timestamp=t, model_spec=m)
-                            for r, c, n, t, m in await cur.fetchall()]
+                messages = [Message(role=r, content=c, name=n, timestamp=t, model_spec=m, source_id=source)
+                            for r, c, n, t, m, source in await cur.fetchall()]
         return messages, earlier_count, slots
 
     async def advance_proactive_cursor(self, session_id: str, through: int):

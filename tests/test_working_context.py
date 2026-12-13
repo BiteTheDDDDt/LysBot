@@ -13,13 +13,14 @@ from src.plugins.llm_chat import agent_runner, models
 from src.plugins.llm_chat.config import config
 from src.plugins.llm_chat.memory import MemoryManager
 from src.plugins.llm_chat.retrieval import HistorySearch
-from src.plugins.llm_chat.working_context import restore_context
+from src.plugins.llm_chat.working_context import expand_context, restore_context
 
 
 class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
     async def test_jrrp_delivery_and_basis_are_restored_for_followup(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
+
         from src.plugins.llm_chat import commands, followups
         class GroupEvent(SimpleNamespace):
             pass
@@ -56,7 +57,7 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(followups.quoted_anchor(7, 99))
             next_run = self.runner()
             await restore_context(next_run)
-            note = json.loads(next_run.working_context.split('\n', 1)[1])[0]
+            note = await expand_context(next_run, next_run.context_run_ids[0])
             self.assertEqual(note['answer'], '49，跟那个模型一样凑合用')
             self.assertIn('本人旧评价', note['planning_result'])
             self.assertIn('与聊天内容无因果关系', note['planning_result'])
@@ -72,9 +73,9 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         await self.save()
         r = self.runner()
         await restore_context(r)
-        notes = json.loads(r.working_context.split("\n", 1)[1])
-        self.assertEqual(notes[0]["answer"], "")
-        self.assertIn("直接称呼", notes[0]["planning_result"])
+        note = await expand_context(r, r.context_run_ids[0])
+        self.assertEqual(note["answer"], "")
+        self.assertIn("直接称呼", note["planning_result"])
         state = {"final_answer": {"answer": "没发出去的全文"}, "actions": {
             "a": {"status": "sent", "text": "实际发出的短回复"},
             "b": {"status": "unknown", "text": "发送结果未知"},
@@ -97,6 +98,7 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_self_quotes_survive_change_of_listener_and_opinion(self):
         from unittest.mock import AsyncMock
+
         from src.plugins.llm_chat import memory
         sid = "group_7"
         with patch.object(config, "summary_threshold", 2), patch.object(config, "max_history_messages", 1), patch.object(
@@ -219,11 +221,15 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(config, "knowledge_dir", str(root)):
             run = self.runner()
             await restore_context(run)
+            self.assertFalse(run.evidence)
+            await expand_context(run, "static-previous")
             self.assertIn(item["id"], run.evidence)
             self.assertEqual(run.evidence[item["id"]]["provenance"], "static_knowledge")
             path.write_text("# 已更新\n新版本资料", encoding="utf-8")
             run = self.runner()
             await restore_context(run)
+            note = await expand_context(run, "static-previous")
+            self.assertFalse(note["sources"])
             self.assertNotIn(item["id"], run.evidence)
 
     async def test_plain_followup_restores_checked_evidence_without_replaying_actions(self):
@@ -233,8 +239,19 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         await r.start([models.Message("user", "原因是什么", sender_id=101)])
         try:
             self.assertEqual(r.context_run_ids, ["previous"])
+            self.assertFalse(r.evidence)
+            self.assertIn("R姐是谁", r.working_context)
+            self.assertIn("inspect_memory", r.working_context)
+            self.assertNotIn("外号由来未知", r.working_context)
+            from src.plugins.llm_chat import tools
+            token = agent_runner.current_run.set(r)
+            try:
+                payload = json.loads(await tools.inspect_memory())
+            finally:
+                agent_runner.current_run.reset(token)
+            self.assertNotIn("retrieved_evidence", payload)
+            self.assertIn("外号由来未知", payload["research"]["planning_result"])
             self.assertIn("h:0:messages:1", r.evidence)
-            self.assertIn("外号由来未知", r.working_context)
             self.assertEqual(r.evidence["h:0:messages:1"]["read_state"], "original")
             self.assertFalse(r.actions)
             self.assertFalse(r.cache)
@@ -263,14 +280,16 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         await self.db.commit()
         r = self.runner()
         await restore_context(r)
-        notes = json.loads(r.working_context.split("\n", 1)[1])
-        self.assertEqual(notes[0]["answer"], "图片发送失败")
-        self.assertEqual(notes[0]["api_errors"][0]["code"], "invalid_size")
+        self.assertNotIn("图片尺寸超限", r.working_context)
+        note = await expand_context(r, "other-user")
+        self.assertEqual(note["answer"], "图片发送失败")
+        self.assertEqual(note["api_errors"][0]["code"], "invalid_size")
         self.assertFalse(r.actions)
 
     async def test_correction_recovers_quoted_request_beyond_recent_context_limit(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
+
         from src.plugins.llm_chat.model_turn import run_stages
         from src.plugins.llm_chat.qq_addressing import MessageTarget, QQAddressing
         from src.plugins.llm_chat.reply_policy import ReplyPolicy
@@ -319,6 +338,73 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(planning[-1].content, "【本轮请求】\n" + correction)
         self.assertNotIn(question, "\n".join(m.content for m in rendering))
 
+    async def test_thread_receipt_selects_exact_research_but_native_quote_wins(self):
+        from src.plugins.llm_chat import followups
+        from src.plugins.llm_chat.qq_addressing import MessageTarget, QQAddressing
+        from src.plugins.llm_chat.reply_policy import ReplyPolicy
+
+        for rid, mid, seconds in (("thread", 81, 10), ("quoted", 82, 5), ("nearby", 83, 1)):
+            await self.save(rid, age=seconds)
+            actions = {"reply": {"status": "sent", "text": rid, "receipt": {"message_id": mid}}}
+            await self.db.execute("UPDATE agent_runs SET state_json=json_set(state_json, '$.actions',json(?)) "
+                                  "WHERE id=?", (json.dumps(actions), rid))
+        await self.db.commit()
+        with patch.object(followups, "windows", {}):
+            followups.answered(7, "thread", direct=True, message_ids=(81,))
+            thread = followups.quoted_anchor(7, 81)
+            self.assertIsNotNone(thread)
+            for expected, mid in (("thread", None), ("quoted", 82)):
+                run = self.runner()
+                run.reply_policy = ReplyPolicy(followup_anchor=thread, addressing=QQAddressing(
+                    candidates=(MessageTarget(100, 101, "依据呢", origin="current", quoted_message_id=mid),),
+                ))
+                await restore_context(run)
+                notes = json.loads(run.working_context.split("\n", 1)[1])
+                self.assertEqual(notes[0]["answer"], expected)
+                self.assertEqual(notes[0]["identity"]["status"], "verified")
+                self.assertIn("h:0:messages:1", run.evidence)
+                self.assertEqual(sum("sources" in note for note in notes), 1)
+                self.assertEqual(run.working_context.count("R姐下楼吃饭"), 1)
+
+    async def test_index_does_not_copy_research_or_relabel_inherited_sources(self):
+        await self.save(age=5)
+        followup = self.runner()
+        await restore_context(followup)
+        await expand_context(followup, "previous")
+        followup.user_question = "那就好"
+        await followup.finish("complete")
+        ordinary = self.runner()
+        await restore_context(ordinary)
+        self.assertFalse(ordinary.evidence)
+        self.assertFalse(ordinary.sources)
+        notes = {n["run_id"]: n for n in json.loads(ordinary.working_context.split("\n", 1)[1])}
+        self.assertIn("sources_available", notes["previous"])
+        self.assertNotIn("sources_available", notes[followup.id])
+        self.assertNotIn("R姐下楼吃饭", ordinary.working_context)
+        self.assertNotIn("外号由来未知", ordinary.working_context)
+        self.assertLess(len(ordinary.working_context), 500)
+
+    async def test_expand_rechecks_index_membership_expiry_reset_and_corrections(self):
+        await self.save()
+        await self.save("elsewhere", sid="group_8")
+        run = self.runner()
+        await restore_context(run)
+        self.assertEqual(run.context_run_ids, ["previous"])
+        self.assertIsNone(await expand_context(run, "elsewhere"))
+        await self.save("not-indexed")
+        self.assertIsNone(await expand_context(run, "not-indexed"))
+        with patch.object(config, "agent_context_ttl_seconds", 0):
+            self.assertIsNone(await expand_context(run, "previous"))
+        for prefix in ("memory_generation:", "memory_correction:"):
+            key = prefix + run.session_id
+            await self.db.execute("INSERT OR REPLACE INTO kv_meta(key,value) VALUES(?, '1')", (key,))
+            await self.db.commit()
+            self.assertIsNone(await expand_context(run, "previous"))
+            await self.db.execute("DELETE FROM kv_meta WHERE key=?", (key,))
+            await self.db.commit()
+        self.assertFalse(run.evidence)
+        self.assertIsNotNone(await expand_context(run, "previous"))
+
     async def test_changed_or_deleted_evidence_does_not_preserve_verified_identity(self):
         await self.save()
         for sql in ("UPDATE messages_detail SET content='修改后的消息' WHERE id=1", "DELETE FROM messages_detail WHERE id=1"):
@@ -326,10 +412,10 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
             await self.db.commit()
             r = self.runner()
             await restore_context(r)
+            note = await expand_context(r, "previous")
             self.assertFalse(r.evidence)
-            payload = json.loads(r.working_context.split("\n", 1)[1])
-            self.assertIsNone(payload[0]["identity"])
-            self.assertEqual(payload[0]["sources"], [])
+            self.assertIsNone(note["identity"])
+            self.assertEqual(note["sources"], [])
 
     async def test_shared_message_id_is_checked_against_each_turns_version(self):
         ref = "h:0:messages:1"
@@ -340,7 +426,7 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
                 await self.save("current", age=5 if stale_first else 0)
                 run = self.runner()
                 await restore_context(run)
-                notes = {note["run_id"]: note for note in json.loads(run.working_context.split("\n", 1)[1])}
+                notes = {rid: await expand_context(run, rid) for rid in run.context_run_ids}
                 self.assertFalse(notes["stale"]["sources"])
                 self.assertIsNone(notes["stale"]["identity"])
                 self.assertEqual(notes["current"]["sources"][0]["id"], ref)
@@ -353,6 +439,9 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(config, "agent_context_carry_chars", 1800):
             await restore_context(r)
         self.assertLessEqual(len(r.context_run_ids), 3)
+        for rid in r.context_run_ids:
+            note = await expand_context(r, rid)
+            self.assertFalse(note["sources"])
         self.assertFalse(r.evidence)
         payload = r.working_context.split("\n", 1)[1]
         self.assertLess(len(payload), 1850)
@@ -369,12 +458,15 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         await self.db.commit()
         r = self.runner()
         await restore_context(r)
+        self.assertFalse(r.evidence)
+        note = await expand_context(r, "previous")
         self.assertEqual(r.evidence["w:old"]["read_state"], "recovered_lead")
         self.assertNotIn("body", r.sources["w:old"])
-        self.assertIn("previous_turn_not_refetched", r.working_context)
+        self.assertEqual(note["sources"][0]["freshness"], "previous_turn_not_refetched")
 
     async def test_native_search_answer_and_all_citations_survive_followup(self):
         from unittest.mock import AsyncMock
+
         from src.plugins.llm_chat.web_search import register_url
         run = self.runner()
         first = register_url(run, "https://example.org/prices", title="Price table")
@@ -393,7 +485,10 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run.final_answer["read_evidence_ids"], [first])
         fresh = self.runner()
         await restore_context(fresh)
-        note = json.loads(fresh.working_context.split("\n", 1)[1])[0]
+        self.assertFalse(fresh.sources)
+        self.assertNotIn(answer, fresh.working_context)
+        note = await expand_context(fresh, run.id)
+        self.assertEqual(len(note["sources"]), 1)
         summary = next(source for source in note["sources"] if source["id"] == first)
         self.assertEqual(summary["excerpt"], answer)
         self.assertEqual(summary["provenance"], "native_search_answer")
@@ -405,6 +500,7 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         await run.checkpoint()
         expired = self.runner()
         await restore_context(expired)
+        await expand_context(expired, run.id)
         self.assertNotIn(first, expired.evidence)
 
     async def test_title_only_search_result_does_not_replace_saved_search_answer(self):

@@ -1397,7 +1397,16 @@ async def inspect_memory(owner_id=None, run_id=None):
         if not run_id:
             owner_id = run.requester_id
     payload = await asyncio.to_thread(inspect, run.memory_path, run.session_id, owner_id=owner_id, run_id=run_id)
-    return json.dumps(payload, ensure_ascii=False)
+    if run_id and run_id in run.context_run_ids:
+        from .working_context import expand_context
+        research = await expand_context(run, run_id)
+        payload.pop("retrieved_evidence", None)
+        if research:
+            payload["research"] = research
+            payload["note"] = "research 是上轮记录，injected_memories 是注入材料，cited_evidence_ids 才是明确引用。"
+        else:
+            return json.dumps({"status": "unavailable", "reason": "research_context_unavailable"})
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 async def revise_memory(action, ref="", content=None, owner_id=None, assertion=None, reason="", operation_id=""):

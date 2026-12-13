@@ -298,7 +298,7 @@ def _event_message_targets(event: MessageEvent, message: str, *, user_id: int | 
                 mentioned.append(uid)
     current = MessageTarget(_get_event_message_id(event), user_id if user_id is not None else event.user_id,
                             current_request_text(event, message), names, "current", quoted_message_id,
-                            quoted_user_id, tuple(mentioned))
+                            quoted_user_id, tuple(mentioned), source_id=getattr(event, "_llm_memory_source_id", None))
     targets = [current, *(MessageTarget(None, uid, "本轮消息原生 @ 的对象", origin="mentioned") for uid in mentioned)]
     if quoted_message_id is not None and quoted_user_id is not None:
         segments = as_segment_list(object_value(reply, "message"))

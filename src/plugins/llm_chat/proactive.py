@@ -182,7 +182,7 @@ class ProactiveManager:
 
     def get_recent_targets(self, group_id: int):
         cutoff = time.time() - CHECK_WINDOW_SECONDS
-        return [MessageTarget(m.message_id, m.user_id, m.content, (m.sender_name,))
+        return [MessageTarget(m.message_id, m.user_id, m.content, (m.sender_name,), source_id=m.source_id)
                 for m in self._recent_messages.get(group_id, [])[-12:] if m.timestamp > cutoff]
 
     def get_nearby_unaddressed(self, group_id: int, from_arrival: float, to_arrival: float) -> list[RecentMessage]:
@@ -193,7 +193,7 @@ class ProactiveManager:
             key=lambda message: message.arrived_at,
         )
 
-    def get_recent_messages_text(self, group_id: int, window_seconds: int = None) -> str:
+    def get_recent_messages_text(self, group_id: int, window_seconds: int = None, *, exclude_ids=()) -> str:
         """获取最近检查窗口内的消息文本
 
         Args:
@@ -207,7 +207,7 @@ class ProactiveManager:
             return ""
 
         cutoff = time.time() - window_seconds
-        recent = [m for m in self._recent_messages[group_id] if m.timestamp > cutoff]
+        recent = [m for m in self._recent_messages[group_id] if m.timestamp > cutoff and m.source_id not in exclude_ids]
 
         if not recent:
             return ""
@@ -243,8 +243,12 @@ class ProactiveManager:
         # 主动发言原本只把最近 5 条普通历史交给 chat 模型；保留这个 token 边界。
         # Participation hides image observations to avoid unsolicited narration;
         # execution still needs the actual nearby evidence to answer a question.
-        normal_history = [m for m in history if not getattr(m, "is_thinking", False)]
-        context_history = normal_history[-5:] if len(normal_history) > 5 else normal_history
+        trigger_ids = {row.source_id for row in planner_decision.addressing.candidates
+                       if row.origin == "current" and row.source_id is not None} if planner_decision else set()
+        context_history = [m for m in history if not m.is_thinking and m.source_id not in trigger_ids][-5:]
+        if trigger_message and trigger_ids:
+            covered = trigger_ids | {m.source_id for m in context_history if m.source_id is not None}
+            recent_context = self.get_recent_messages_text(group_id, exclude_ids=covered)
         messages = await build_context_messages(
             history=context_history,
             session_id=session_id,

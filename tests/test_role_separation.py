@@ -312,7 +312,9 @@ class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
                     return models.ChatResponse(draft)
                 with patch.object(manager, "_chat_impl", side_effect=call):
                     result = await manager.run_turn(messages)
-                self.assertEqual(captured["planner"][0], messages[0])
+                from src.plugins.llm_chat.conversation_style import PLANNING_STYLE
+                self.assertEqual(captured["planner"][0].content, PLANNING_STYLE)
+                self.assertEqual(captured["planner"][1], messages[0])
                 self.assertEqual(captured["planner"][-1].content, "【本轮请求】\n" + question)
                 self.assertIn("群友猜测已经普遍涨价", captured["planner"][-2].content)
                 rendered = captured["chat"]
@@ -351,8 +353,9 @@ class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(run.requester_id, 42)
                 background, current = received[-2:]
                 self.assertTrue(background.is_reference)
-                history = [json.loads(line) for line in background.content.splitlines()[1:]]
-                self.assertIn({"role": "user", "name": "甲", "sender_id": 42, "content": old_image}, history)
+                records = json.loads(background.content.split("\n", 1)[1])
+                row = next(row for row in records["history"] if row[2] == old_image)
+                self.assertIn([row[1], "user", 42, "甲", None], records["authors"])
                 self.assertIn("附带的检索线索", background.content)
                 self.assertNotIn(request.content, background.content)
                 self.assertEqual(current.content, "【本轮请求】\n" + request.content)

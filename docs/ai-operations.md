@@ -36,6 +36,14 @@ docker compose exec bot python scripts/doctor.py --json --runtime
 
 日常健康检查每分钟只读一次消息表的最新主键，空库也能通过。整库 `PRAGMA quick_check(1)` 由独立任务按进程本地时间每天 04:00 执行。首次启动登记下次检查时间，错过时在服务恢复后补检。状态保存在数据目录的 `database-integrity.json`，也可从 `health.json` 的 `database_integrity` 读取。首次巡检前 `ok` 为 null，检查失败会使 `database_ok` 为 false，后续普通探针成功也会保留故障信息，直到下次巡检成功。排障时可用 `scripts/database_maintenance.py` 手动检查数据库。
 
+### Planner 用量
+
+按 `llm_usage.caller` 区分参与判断（`planner:passive`、`planner:proactive`）和执行规划（如 `chat:reply:plan`）。一次执行可能经历多次模型请求。该行已经累计本次模型尝试的多步用量，不要再叠加分步数据。
+
+兼容 OpenAI 的调用可用日志 `[agent_step]` 中的 `call_id` 关联 `[CALL>]`。执行规划也将分步指标保存在 `agent_runs.state_json.step_metrics`。每步记录输入、输出、总 Token 和命中缓存的输入 Token。上游未提供的值为 `null`。缓存量是输入的子集。另有 `context_chars` 按字符统计历史、研究索引、送达候选、工具定义与结果等，不含图片字节，不能直接换算成费用。
+
+跨轮追问优先使用原生引用或已定位的接话对应的资料。其他近期记录提供索引，执行规划可用 `inspect_memory(run_id)` 展开，仍受会话、时效和纠正版本约束。诊断时仅导出汇总数值，不复制上下文或研究正文。
+
 ## NapCat 自动接入
 
 ```bash

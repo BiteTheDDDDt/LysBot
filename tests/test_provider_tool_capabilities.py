@@ -8,6 +8,8 @@ import nonebot
 nonebot.init()
 
 from src.plugins.llm_chat import models, tools
+from src.plugins.llm_chat.config import NO_TOOL_PROMPT, get_tool_usage_prompt
+from src.plugins.llm_chat.conversation_style import PLANNING_STYLE
 from src.plugins.llm_chat.providers import model_supports_tools
 
 
@@ -46,6 +48,25 @@ def make_response(message):
 
 
 class ProviderToolCapabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_planning_guide_is_in_reusable_prefix_without_changing_chat_messages(self):
+        adapter = models.OpenAICompatibleAdapter("openai:test", "dummy", "https://example.test/v1", "test")
+        self.addAsyncCleanup(adapter.client.close)
+        messages = [
+            models.Message("system", PLANNING_STYLE),
+            models.Message("system", "暂定送达"),
+            models.Message("user", "群聊触发消息"),
+        ]
+        _, planning, *_ = adapter.prepare_request(messages, tools_enabled=True)
+        self.assertEqual(planning["messages"][0]["content"], PLANNING_STYLE + get_tool_usage_prompt())
+        self.assertEqual(planning["messages"][1]["content"], "暂定送达")
+        self.assertIn("inspect_memory", {tool["function"]["name"] for tool in planning["tools"]})
+
+        _, plain, *_ = adapter.prepare_request(messages)
+        self.assertNotIn("tools", plain)
+        self.assertEqual(plain["messages"][0]["content"], PLANNING_STYLE)
+        self.assertEqual(plain["messages"][1]["content"], "暂定送达" + NO_TOOL_PROMPT)
+        self.assertEqual(messages[1].content, "暂定送达")
+
     def test_current_provider_models_are_not_blacklisted(self):
         for spec in (
             "tencentmaas:kimi-k3",

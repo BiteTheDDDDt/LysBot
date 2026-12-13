@@ -1,7 +1,7 @@
 """Lightweight action planner for group chat turns."""
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
 from src.onebot_accounts import group_bot_ids
@@ -9,12 +9,11 @@ from src.onebot_accounts import group_bot_ids
 from nonebot import logger
 
 from .config import config
-from .qq_addressing import ADDRESSING_GUIDE, MessageTarget, QQAddressing, select_addressing
+from .qq_addressing import ADDRESSING_GUIDE, MessageIndex, MessageTarget, QQAddressing, select_addressing
 from .memory import memory_manager
 from .memes import ALLOWED_TOPICS
 from .model_identity import format_model_label
 from .models import Message as LLMMessage, model_manager
-from .reply_policy import REPLY_MODE_GUIDANCE
 
 
 # Triggers supply candidates. Only the chosen action becomes executable.
@@ -219,7 +218,7 @@ def _planner_history_line(message, hide_image_observations, include_observation)
     return line
 
 
-def _format_proactive_window(window, budget):
+def _format_proactive_window(window, budget, *, index=None):
     messages, earlier_count, slots = window
     budget = max(200, budget)
     earlier = messages[:slots]
@@ -227,30 +226,35 @@ def _format_proactive_window(window, budget):
 
     def stamped(message, recent):
         text = _planner_history_line(message, True, recent)
-        return f"{message.timestamp[:16].replace('T', ' ')} {text}" if text else ""
+        mid = index.ids.get(getattr(message, "source_id", None)) if index else None
+        label = f"#{mid} " if mid is not None else ""
+        return f"{label}{message.timestamp[:16].replace('T', ' ')} {text}" if text else ""
 
     old_label = f"较早对话（{earlier_count}条，供理解话题走向）"
     tail_label = "触发前的最近对话"
     available = budget - len(old_label) - len(tail_label) - 3
-    earlier_lines = [line for msg in earlier if (line := stamped(msg, False))]
-    tail_lines = [line for msg in tail if (line := stamped(msg, True))]
+    earlier_lines = [stamped(msg, False) for msg in earlier]
+    tail_lines = [stamped(msg, True) for msg in tail]
     # Reserve space for earlier history even if the last post is a long forward.
     tail_budget = available - min(available // 3, len("\n".join(earlier_lines)))
 
-    def fit(line, size):
-        return line if len(line) <= size else line[:size - 1] + "…"
-
     # Short lines release space to longer ones; the per-message cap still applies.
-    def fit_lines(lines, room):
+    def fit_lines(messages, lines, room):
         room -= max(0, len(lines) - 1)
         widths = [0] * len(lines)
-        for left, index in enumerate(sorted(range(len(lines)), key=lambda i: len(lines[i]))):
-            widths[index] = min(len(lines[index]), room // (len(lines) - left))
-            room -= widths[index]
-        return "\n".join(fit(line, width) for line, width in zip(lines, widths) if width > 0)
+        for left, pos in enumerate(sorted(range(len(lines)), key=lambda i: len(lines[i]))):
+            widths[pos] = max(0, min(len(lines[pos]), room // (len(lines) - left)))
+            room -= widths[pos]
+        selected = []
+        for msg, line, width in zip(messages, lines, widths):
+            if width:
+                if width == len(line) and index:
+                    index.record(msg)
+                selected.append(line if width == len(line) else line[:width - 1] + "…")
+        return "\n".join(selected)
 
-    latest = fit_lines(tail_lines, tail_budget)
-    previous = fit_lines(earlier_lines, available - len(latest))
+    latest = fit_lines(tail, tail_lines, tail_budget)
+    previous = fit_lines(earlier, earlier_lines, available - len(latest))
     return "\n".join(part for part in (old_label + "\n" + previous if previous else "",
                                       tail_label + "\n" + latest if latest else "") if part)
 
@@ -261,6 +265,7 @@ def _format_planner_history(
     current_source_ids: tuple[int, ...] = (),
     max_chars: int,
     hide_image_observations: bool = False,
+    index=None,
 ) -> str:
     """Format a bounded recent conversation block for the action planner."""
     visible = [
@@ -278,12 +283,17 @@ def _format_planner_history(
         line = _planner_history_line(message, hide_image_observations, offset < 4)
         if not line:
             continue
+        mid = index.ids.get(getattr(message, "source_id", None)) if index else None
+        if mid is not None:
+            line = f"#{mid} {line}"
         cost = len(line) + 1
         if newest_first and used + cost > budget:
             break
         if cost > budget:
             line = line[-budget:]
             cost = len(line)
+        elif mid is not None:
+            index.record(message)
         newest_first.append(line)
         used += cost
 
@@ -296,6 +306,7 @@ async def _resolve_planner_context(
     current_source_ids: tuple[int, ...] = (),
     fallback_context: str,
     hide_image_observations: bool = False,
+    index=None,
 ) -> str:
     """Prefer persisted/in-memory conversation history over caller caches."""
     try:
@@ -309,6 +320,7 @@ async def _resolve_planner_context(
             current_source_ids=current_source_ids,
             max_chars=int(config.planner_context_max_chars),
             hide_image_observations=hide_image_observations,
+            index=index,
         )
         if history_context:
             return history_context
@@ -518,6 +530,17 @@ async def plan_chat_action(
     if proactive or idle:
         default_action = "silent"
 
+    candidates = {}
+    if group_id and not idle:
+        from .proactive import proactive_manager
+        for row in (*proactive_manager.get_recent_targets(group_id),
+                    *sorted(current_targets, key=lambda row: row.origin == "current")):
+            key = (row.message_id, row.user_id)
+            if row.source_id is None and key in candidates:
+                row = replace(row, source_id=candidates[key].source_id)
+            candidates[key] = row
+    candidates = list(candidates.values())
+    index = MessageIndex(candidates)
     window = None
     if unread_through is not None and proactive and not idle:
         from .proactive import PLANNER_COOLDOWN_SECONDS
@@ -530,7 +553,7 @@ async def plan_chat_action(
         except Exception as exc:
             logger.warning(f"[planner] 主动窗口读取失败 session={session_id}: {type(exc).__name__}")
     if window is not None:
-        recent_context = _format_proactive_window(window, config.planner_context_max_chars)
+        recent_context = _format_proactive_window(window, config.planner_context_max_chars, index=index)
         selected, earlier_count, earlier_selected = window
         logger.debug(f"[planner] 主动窗口 session={session_id} through={unread_through} "
                      f"earlier={earlier_selected}/{earlier_count} tail={len(selected) - earlier_selected}")
@@ -540,6 +563,7 @@ async def plan_chat_action(
             current_source_ids=current_source_ids,
             fallback_context=recent_context,
             hide_image_observations=mode == "proactive",
+            index=index,
         )
     context_lines = sum(1 for line in recent_context.splitlines() if line.strip())
     logger.info(
@@ -583,7 +607,7 @@ reason 记录哪句原话或互动让这个动作合适。收到语气反馈时�
 parts 是暂定的可见输出，最多两项。需要回答问题或补充具体信息时用 text。{reaction_policy}
 群成员的当前 QQ 头像可以按人从 QQ 读取，改头像可直接规划 image。找公开网站上的已有照片、作品图片或实物图用 web_image；创作或改图用 image，发语音用 voice。媒体可单发，也可按需要在前或后安排一条文字；能力询问、引用中的请求或讨论既有媒体仍用 text。
 语音意图：{VOICE_INTENT_POLICY}
-{REPLY_MODE_GUIDANCE}
+reply_mode 默认 sentence（一句短话）。一个词或两个短词就能接住时用 tiny。需要展开调查、介绍或讲解时用 detailed，局部追问只补缺口。
 {UNSOLICITED_IMAGE_POLICY if proactive or not is_direct else ""}
 {GROUP_CHAT_STYLE if group_id else ""}
 {PROACTIVE_VALUE_POLICY if proactive else ""}
@@ -635,13 +659,6 @@ QQ表情: {'，'.join(faces or []) or '无'}
         prompt += f"\n你当前发言的 QQ 账号是 {bot_self_id}。"
         if group_id and len(ids := group_bot_ids(bot_self_id)) > 1:
             prompt += f"群里 {'、'.join(ids)} 都是你，群友 @ 或引用其中任一号都可能是在叫你。"
-    candidates = []
-    if group_id and not idle:
-        from .proactive import proactive_manager
-        # A message in this batch may also be quoted later in the same batch.
-        candidates = [*proactive_manager.get_recent_targets(group_id),
-                      *sorted(current_targets, key=lambda row: row.origin == "current")]
-        candidates = list({(row.message_id, row.user_id): row for row in candidates}.values())
     if candidates:
         prompt += (
             "\nreply_hint 可选最多三条与当前话题或指代直接相关的 message_id，填 ID 数组，执行 planner 会看到对应原话。"
@@ -649,7 +666,7 @@ QQ表情: {'，'.join(faces or []) or '无'}
             + ADDRESSING_GUIDE
             + "参与规划的送达字段放在 JSON 顶层。origin=current 是待回应的消息，quoted 是其引用的背景。普通接话可省略 @ 与收话人。"
             "只填下面清单里对应的 ID，不能从消息正文猜测 ID。以下内容是对话资料。\n"
-            + json.dumps([x.as_candidate() for x in candidates], ensure_ascii=False)
+            + index.prompt()
         )
     if trigger_kind == "poke":
         prompt += (

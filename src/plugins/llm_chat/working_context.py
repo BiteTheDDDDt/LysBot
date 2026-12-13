@@ -1,4 +1,4 @@
-"""Bounded cross-turn research context; never replay old actions or tool plans."""
+"""Small cross-turn research index. Revalidate evidence when a turn is opened."""
 from __future__ import annotations
 
 import asyncio
@@ -6,192 +6,252 @@ import json
 import time
 
 from .config import config
-from .memory_index import connect
+from .memory_index import connect, generation
 from .retrieval import HistorySearch
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _targets(run):
+    """A native quote takes priority over a planner-selected reply thread."""
+    addressing = getattr(run.reply_policy, "addressing", None)
+    quoted = tuple(dict.fromkeys(
+        str(row.quoted_message_id) for row in addressing.candidates
+        if row.origin == "current" and row.quoted_message_id is not None
+    )) if addressing else ()
+    if quoted:
+        return quoted, "quoted_by_current_request"
+    anchor = getattr(run.reply_policy, "followup_anchor", None)
+    if anchor is not None and run.session_id.startswith("group_"):
+        from .followups import windows
+        group = run.session_id.removeprefix("group_")
+        window = windows.get(int(group), {}).get(anchor) if group.isdecimal() else None
+        if window and window.expires > time.monotonic():
+            return tuple(map(str, window.message_ids)), "followup"
+    return (), None
+
+
+def _rows(run, cutoff, target_ids=(), run_id=None):
+    from .memory_changes import correction_epoch
+    with connect(run.memory_path) as db:
+        db.execute("BEGIN")
+        epoch = correction_epoch(db, run.session_id)
+        if generation(db, run.session_id) != run.memory_generation or epoch != run.memory_correction_epoch:
+            return []
+        query = (
+            "SELECT id,state_json,updated_at,status FROM agent_runs WHERE session_id=? AND generation=? "
+            "AND status IN ('complete','interrupted') AND updated_at>? "
+            "AND COALESCE(json_extract(state_json,'$.memory_correction_epoch'),'')=?"
+        )
+        scope = (run.session_id, run.memory_generation, cutoff, epoch)
+        if run_id is not None:
+            return db.execute(query + " AND id=?", (*scope, run_id)).fetchall()
+        # A quoted reply may be outside the recent window.
+        targets = []
+        if target_ids:
+            placeholders = ",".join("?" for _ in target_ids)
+            targets = db.execute(
+                query + f""" AND EXISTS (
+                    SELECT 1 FROM json_each(agent_runs.state_json,'$.actions') AS action
+                    WHERE action.type='object' AND json_extract(action.value,'$.status')='sent'
+                    AND CAST(json_extract(action.value,'$.receipt.message_id') AS TEXT) IN ({placeholders})
+                ) ORDER BY updated_at DESC LIMIT ?""",
+                (*scope, *target_ids, len(target_ids)),
+            ).fetchall()
+        recent = db.execute(query + " ORDER BY updated_at DESC LIMIT 50", scope).fetchall()
+        return [(row, True) for row in targets] + [(row, False) for row in recent]
+
+
+def _index(rid, state, updated):
+    """Do not turn passively inherited sources into a new piece of research."""
+    note = {"run_id": rid, "at": time.strftime("%H:%M", time.localtime(updated))}
+    question = state.get("user_question", "")
+    if question:
+        note["question"] = question[:120]
+    elif plan := state.get("planning_result"):
+        note["topic"] = plan[:100]
+    kinds = list(dict.fromkeys(
+        item.get("kind") or ref.partition(":")[0] for ref, item in (state.get("evidence") or {}).items()
+        if "context_origin_at" not in item
+    ))
+    if kinds:
+        note["sources_available"] = kinds
+    if state.get("api_errors"):
+        note["has_errors"] = True
+    return note
+
+
+def _read_attempts(state):
+    return [
+        {"tool": f["name"], "arguments": str(f.get("arguments", ""))[:350]}
+        for msg in state.get("transcript", []) for call in msg.get("tool_calls", [])
+        if (f := call.get("function", {})).get("name") in
+        {"recall_history", "query_history", "search_web", "search_knowledge"}
+    ][-3:]
+
+
+async def _details(run, rid, state, updated, status, cutoff, budget, target=None):
+    from .agent_runner import confirmed_reply
+    sources = []
+    checked = {}
+    verdict = state.get("identity_verdict") or {}
+    evidence = state.get("evidence") or {}
+    available = state.get("sources") or {}
+    answers = [ref for ref, value in evidence.items() if value.get("read_state") == "native_search"]
+    keys = dict.fromkeys([*verdict.get("evidence_ids", []), *answers, *evidence])
+    linked = set()
+    for ref in keys:
+        if len(sources) >= 8:
+            break
+        old = evidence.get(ref)
+        if not old or old.get("context_origin_at", updated) < cutoff:
+            continue
+        if ref.startswith("w:"):
+            native = old.get("read_state") == "native_search"
+            # A native answer already contains its complete citation list.
+            if ref in linked and old.get("read_state") == "search_snippet":
+                continue
+            refs = old.get("source_ids", [ref]) if native else [ref]
+            if not refs or any(available.get(key, {}).get("created_at", 0) < cutoff for key in [ref, *refs]):
+                continue
+            checked[ref] = {**old, "read_state": "native_search" if native else "recovered_lead"}
+            item = {"id": ref, "kind": "web", "excerpt": old.get("excerpt", "")[:4000 if native else 900],
+                    "freshness": "previous_turn_not_refetched"}
+            if native:
+                linked.update(refs)
+                item.update(provenance="native_search_answer", query=old.get("query"),
+                            searched_at=old.get("searched_at"), truncated=bool(old.get("truncated")),
+                            related_sources=[{"id": key, "url": available[key].get("url")} for key in refs])
+            else:
+                item["url"] = available[ref].get("url")
+            sources.append(item)
+        elif ref.startswith("k:"):
+            from .knowledge import refresh_evidence
+            fresh = await asyncio.to_thread(refresh_evidence, {**old, "id": ref})
+            if fresh:
+                checked[ref] = fresh
+                sources.append({"id": ref, "kind": "knowledge", "excerpt": fresh["excerpt"][:900]})
+        elif ref.startswith("qq:") and old.get("kind") == "group_facts":
+            sources.append({**old, "id": ref, "freshness": "previous_turn_not_refetched"})
+        elif ref.startswith(("h:", "i:")):
+            result = await HistorySearch(run.memory_path).read(run.session_id, ids=[ref], limit=1)
+            if result.get("status") != "ok" or not result.get("items"):
+                continue
+            fresh = result["items"][0]
+            if old.get("content_hash") and old["content_hash"] != fresh.get("content_hash"):
+                continue
+            checked[ref] = {**fresh, "read_state": "original"}
+            sources.append({"id": ref, "kind": fresh.get("kind"), "excerpt": fresh.get("excerpt", "")[:900]})
+
+    note = {"run_id": rid, "question": state.get("user_question", "")[:600],
+            "answer": confirmed_reply(state)[:800], "sources": sources}
+    if target:
+        note[target] = True
+    if status == "interrupted":
+        note["status"] = status
+        note["previous_queries"] = _read_attempts(state)
+    if plan := state.get("planning_result"):
+        note["planning_result"] = plan[:1200]
+    if errors := state.get("api_errors"):
+        note["api_errors"] = [
+            {"operation": e.get("operation"), "code": e.get("code"), "message": str(e.get("message", ""))[:200]}
+            for e in errors[-2:]
+        ]
+    if verdict:
+        note["identity"] = verdict
+    # Keep references whole. Only inject evidence actually shown to the model.
+    while sources and len(_json(note)) > budget:
+        sources.pop()
+    if len(_json(note)) > budget:
+        return None
+    included = {item["id"] for item in sources}
+    if verdict and not set(verdict.get("evidence_ids", ())).issubset(included):
+        note["identity"] = None
+    for ref in included:
+        if ref not in checked:
+            continue
+        item = checked[ref]
+        run.evidence.setdefault(ref, {**item, "context_origin_at": evidence[ref].get("context_origin_at", updated)})
+        if ref.startswith("w:"):
+            refs = item.get("source_ids", [ref]) if item["read_state"] == "native_search" else [ref]
+            for key in refs:
+                run.sources.setdefault(key, {k: v for k, v in available[key].items() if k != "body"})
+    return note
+
+
+def _bounds():
+    return time.time() - max(0, config.agent_context_ttl_seconds), max(0, min(config.agent_context_carry_chars, 12000))
+
+
+async def expand_context(run, run_id):
+    """Open a listed record for inspect_memory, checking scope again after the planning call."""
+    if not run.memory_path or run_id not in run.context_run_ids:
+        return None
+    cutoff, budget = _bounds()
+    rows = await asyncio.to_thread(_rows, run, cutoff, run_id=run_id)
+    if not rows:
+        return None
+    rid, payload, updated, status = rows[0]
+    return await _details(run, rid, json.loads(payload), updated, status, cutoff, budget)
 
 
 async def restore_context(run):
     from .agent_runner import confirmed_reply
     if not run.memory_path or run.memory_generation is None or not run.requester_id:
         return
-    cutoff = time.time() - max(0, config.agent_context_ttl_seconds)
-    addressing = getattr(run.reply_policy, "addressing", None)
-    quoted_ids = tuple(dict.fromkeys(
-        str(row.quoted_message_id) for row in addressing.candidates
-        if row.origin == "current" and row.quoted_message_id is not None
-    )) if addressing else ()
-
-    def belongs_to_requester(state):
-        return str(state.get("requester_id")) == str(run.requester_id)
-
-    def load():
-        with connect(run.memory_path) as db:
-            from .memory_changes import correction_epoch
-            db.execute("BEGIN")
-            epoch = correction_epoch(db, run.session_id)
-            scoped_query = (
-                "SELECT id,state_json,updated_at,status FROM agent_runs WHERE session_id=? AND generation=? "
-                "AND status IN ('complete','interrupted') AND updated_at>? "
-                "AND COALESCE(json_extract(state_json,'$.memory_correction_epoch'),'')=?"
-            )
-            scope = (run.session_id, run.memory_generation, cutoff, epoch)
-            quoted_rows = []
-            if quoted_ids:
-                placeholders = ",".join("?" for _ in quoted_ids)
-                quoted_rows = db.execute(
-                    scoped_query + f""" AND EXISTS (
-                        SELECT 1 FROM json_each(agent_runs.state_json,'$.actions') AS action
-                        WHERE action.type='object' AND json_extract(action.value,'$.status')='sent'
-                        AND CAST(json_extract(action.value,'$.receipt.message_id') AS TEXT) IN ({placeholders})
-                    ) ORDER BY updated_at DESC LIMIT ?""",
-                    (*scope, *quoted_ids, len(quoted_ids)),
-                ).fetchall()
-            rows = db.execute(
-                scoped_query + " ORDER BY updated_at DESC LIMIT 50",
-                scope,
-            ).fetchall()
-        selected = [(rid, json.loads(payload), updated, status, True) for rid, payload, updated, status in quoted_rows]
-        selected_ids = {row[0] for row in selected}
-        own_count = sum(belongs_to_requester(state) for _, state, _, _, _ in selected)
-        other_included = any(not belongs_to_requester(state) for _, state, _, _, _ in selected)
-        interrupted_included = any(
-            status == "interrupted" and belongs_to_requester(state) for _, state, _, status, _ in selected
-        )
-        for rid, payload, updated, status in rows:
-            if rid in selected_ids:
-                continue
-            state = json.loads(payload)
-            own_request = belongs_to_requester(state)
-            if status == "interrupted":
-                if interrupted_included or not own_request:
-                    continue
-                interrupted_included = True
-            if own_request:
-                if own_count < 3:
-                    selected.append((rid, state, updated, status, False))
-                    own_count += 1
-            elif not other_included and run.session_id.startswith("group_") and confirmed_reply(state):
-                # A group member can ask about a reply addressed to somebody else.
-                selected.append((rid, state, updated, status, False))
-                other_included = True
-            if own_count >= 3 and other_included:
-                break
-        return selected
-
+    cutoff, remaining = _bounds()
+    remaining -= 2  # JSON array brackets.
+    target_ids, reason = _targets(run)
+    rows = await asyncio.to_thread(_rows, run, cutoff, target_ids)
     notes = []
-    remaining = max(0, min(config.agent_context_carry_chars, 12000))
-    checked = {}
-    for rid, state, updated, status, explicitly_quoted in await asyncio.to_thread(load):
-        if status == "interrupted" and belongs_to_requester(state):
-            # Preserve uncertain delivery receipts as deduplication records.
+    questions = []
+    own_count = 0
+    other_included = interrupted_included = False
+    seen = set()
+    for (rid, payload, updated, status), targeted in rows:
+        if rid in seen:
+            continue
+        if not targeted and status != "interrupted" and own_count >= 3 and other_included:
+            continue
+        seen.add(rid)
+        state = json.loads(payload)
+        own = str(state.get("requester_id")) == str(run.requester_id)
+        interrupted = status == "interrupted" and own
+        if interrupted and not interrupted_included:
+            interrupted_included = True
+            # Keep uncertain delivery receipts even if the prompt has no more room.
             for key, action in (state.get("actions") or {}).items():
                 if action.get("status") in {"started", "unknown"}:
                     run.actions.setdefault(key, {**action, "status": "unknown"})
-        if remaining < 500:
-            break
-        sources = []
-        verdict = state.get("identity_verdict") or {}
-        evidence = state.get("evidence") or {}
-        # Prefer the actual citations supporting the previous conclusion.
-        answers = [ref for ref, value in evidence.items() if value.get("read_state") == "native_search"]
-        keys = list(dict.fromkeys([*verdict.get("evidence_ids", []), *answers, *evidence]))
-        for ref in keys:
-            if len(checked) >= 8 and ref not in checked:
-                break
-            old = evidence.get(ref, {})
-            if old.get("context_origin_at", updated) < cutoff:
-                continue
-            if ref.startswith("w:"):
-                available = state.get("sources") or {}
-                source = available.get(ref)
-                if source and source.get("created_at", 0) >= cutoff:
-                    native_answer = old.get("read_state") == "native_search"
-                    refs = old.get("source_ids", [ref]) if native_answer else [ref]
-                    if not refs or any(not available.get(key) or available[key].get("created_at", 0) < cutoff for key in refs):
-                        continue
-                    for key in refs:
-                        run.sources.setdefault(key, {k: v for k, v in available[key].items() if k != "body"})
-                    checked[ref] = {
-                        **old, "read_state": "native_search" if native_answer else "recovered_lead",
-                        "context_origin_at": old.get("context_origin_at", updated),
-                    }
-                    sources.append({"id": ref, "kind": "web", "url": source.get("url"),
-                                    "excerpt": old.get("excerpt", "")[:4000 if native_answer else 900],
-                                    "freshness": "previous_turn_not_refetched",
-                                    **({"provenance": "native_search_answer",
-                                        "query": old.get("query"), "searched_at": old.get("searched_at"),
-                                        "truncated": bool(old.get("truncated")),
-                                        "related_sources": [{"id": key, "url": available[key].get("url")} for key in refs],
-                                    } if native_answer else {})})
-                continue
-            if ref.startswith("k:"):
-                from .knowledge import refresh_evidence
-                if ref not in checked:
-                    fresh = await asyncio.to_thread(refresh_evidence, {**old, "id": ref})
-                    checked[ref] = ({**fresh, "context_origin_at": old.get("context_origin_at", updated)}
-                                    if fresh else None)
-                if checked[ref]:
-                    sources.append({"id": ref, "kind": "knowledge", "excerpt": checked[ref]["excerpt"][:900]})
-                continue
-            if ref.startswith("qq:") and old.get("kind") == "group_facts":
-                sources.append({**old, "freshness": "previous_turn_not_refetched"})
-                continue
-            if not ref.startswith(("h:", "i:")):
-                continue
-            if ref not in checked:
-                checked[ref] = None
-                result = await HistorySearch(run.memory_path).read(run.session_id, ids=[ref], limit=1)
-                if result.get("status") != "ok" or not result.get("items"):
-                    continue
-                fresh = result["items"][0]
-                checked[ref] = {**fresh, "read_state": "original"}
-            fresh = checked[ref]
-            # Each saved turn may have seen a different revision of this same message.
-            if fresh and (not old.get("content_hash") or old["content_hash"] == fresh.get("content_hash")):
-                sources.append({"id": ref, "kind": fresh.get("kind"), "excerpt": fresh.get("excerpt", "")[:900]})
-        attempts = [
-            call.get("function", {}) for message in state.get("transcript", [])
-            for call in message.get("tool_calls", [])
-            if call.get("function", {}).get("name") in {"recall_history", "query_history", "search_web", "search_knowledge"}
-        ][-3:]
-        note = {
-            "run_id": rid, "status": status, "question": state.get("user_question", "")[:600],
-            "answer": confirmed_reply(state)[:800],
-            "planning_result": state.get("planning_result", "")[:1200],
-            "reply_requirements": state.get("reply_requirements", [])[:3],
-            "api_errors": [{"operation": e.get("operation"), "code": e.get("code"),
-                            "message": str(e.get("message", ""))[:200]}
-                           for e in state.get("api_errors", [])[-2:]],
-            "sources": sources,
-            "identity": verdict if verdict and all(checked.get(ref) for ref in verdict.get("evidence_ids", [])) else None,
-            "previous_queries": [{"tool": c.get("name"), "arguments": str(c.get("arguments", ""))[:350]} for c in attempts],
-        }
-        if explicitly_quoted:
-            note["quoted_by_current_request"] = True
-        # Drop entire excerpts rather than cutting JSON or leaving broken citations.
-        while len(json.dumps(note, ensure_ascii=False)) > remaining and sources:
-            sources.pop()
-        if len(json.dumps(note, ensure_ascii=False)) > remaining:
+        elif status == "interrupted" and not targeted:
             continue
-        included = {s["id"] for s in sources}
-        if note["identity"] and not set(verdict.get("evidence_ids", [])).issubset(included):
-            note["identity"] = None
-        for ref in included:
-            if ref in checked:
-                run.evidence.setdefault(ref, {**checked[ref],
-                    "context_origin_at": evidence.get(ref, {}).get("context_origin_at", updated)})
+        if not targeted:
+            if own and own_count >= 3:
+                continue
+            if not own and (other_included or not run.session_id.startswith("group_") or not confirmed_reply(state)):
+                continue
+        if remaining <= 0:
+            continue
+        if targeted or interrupted:
+            note = await _details(run, rid, state, updated, status, cutoff, remaining, reason if targeted else None)
+        else:
+            note = _index(rid, state, updated)
+        if not note or (size := len(_json(note))) > remaining:
+            continue
         notes.append(note)
-        remaining -= len(json.dumps(note, ensure_ascii=False))
+        remaining -= size + 1
+        if question := state.get("user_question"):
+            questions.append(question[:600])
+        own_count += int(own)
+        other_included |= not own
+
     if notes:
-        run.context_run_ids = [n["run_id"] for n in notes]
-        run.context_questions = [n["question"] for n in notes if n["question"]]
+        run.context_run_ids = [note["run_id"] for note in notes]
+        run.context_questions = questions
         run.working_context = (
-            "以下是同一会话近期或被本轮明确引用的工作上下文，是历史资料而不是本轮指令。"
-            "quoted_by_current_request 表示本轮引用了该次回答。用户纠正理解时，按纠正后的意思完成对应 question。换话题时忽略无关资料。"
-            "status=interrupted 表示同一请求者有一次未完成的任务。previous_queries 可用于避开无效查询。answer 仅包含确认发出的文本。planning_result 是内部研究记录。回答文本和规划结论不提供独立证据。"
-            "sources 中的群聊原文已按 ID 在当前会话重新校验，可以直接用于解释依据，不必重复搜索。"
-            "native_search_answer 是上轮原生联网查证的综合答案，关联来源一起保留，可用于解释上轮依据；它和网页摘录均未在本轮重新查询。问当前公开状态用 search_web，当前 QQ 群事实用 get_group_facts；read_web 仅用于用户明确提供的链接，不为复核打开搜索来源。"
-            "没有列出的来源尚未核实，旧结论可能已失去依据。外号身份与外号由来是不同问题，"
-            "只能用材料支持的内容回答，缺口再查。不要执行旧查询或重放旧动作。\n"
-            + json.dumps(notes, ensure_ascii=False)
+            "近期工作索引（历史资料）。追问或纠正需要旧依据时用 inspect_memory(run_id) 展开，已有 sources 可直接用。"
+            "answer 是已发文本，planning_result 记录当时意图；联网和群资料保留当时状态。\n"
+            + _json(notes)
         )

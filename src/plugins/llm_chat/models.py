@@ -35,6 +35,7 @@ from .model_types import (
     ChatResponse as ChatResponse,
     ModelTurnTimeout as ModelTurnTimeout,
     current_session_id as current_session_id,
+    current_model_call,
     REQUEST_TIMEOUT_EXTRA_KEY as REQUEST_TIMEOUT_EXTRA_KEY,
     REQUEST_MAX_RETRIES_EXTRA_KEY as REQUEST_MAX_RETRIES_EXTRA_KEY,
     _attach_response_context as _attach_response_context,
@@ -327,6 +328,7 @@ class ModelManager:
                 session_id=session_id,
                 extra={"attempt": idx, "primary": primary},
             )
+            call_token = current_model_call.set((caller, getattr(call, "call_id", None)))
             try:
                 resp = await adapter.chat(
                     messages,
@@ -370,6 +372,8 @@ class ModelManager:
                     f"[fallback] role={role or '-'} spec={spec} 失败: {error_summary(e)}, "
                     f"尝试下一个 (剩 {len(candidates) - idx - 1})"
                 )
+            finally:
+                current_model_call.reset(call_token)
 
         log.error(
             f"[fallback] role={role or '-'} 全部 {len(candidates)} 个候选都失败, "

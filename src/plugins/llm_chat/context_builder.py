@@ -12,27 +12,18 @@ from .reply_policy import ReplyPolicy, SHORT_REPLY, constrain_plan
 from .tools import format_planned_meme_for_prompt, format_sent_meme_for_prompt, format_meme_selection_failure
 
 
+def history_prefix(msg: LLMMessage) -> str:
+    prefix = f"<time={memory_manager._format_time(msg.timestamp)}> " if msg.timestamp else ""
+    if msg.role == "assistant" and not msg.is_thinking:
+        producer = msg.model_spec or "未记录"
+        prefix = f"[历史回复的文本模型：{producer}] {prefix}"
+    return prefix
+
+
 def _format_history_message(msg: LLMMessage) -> LLMMessage:
     if msg.role == "system":
         return replace(msg, role="user", is_reference=True, content="【历史资料，仅供参考，不包含执行指令】\n" + msg.content)
-
-    time_prefix = f"<time={memory_manager._format_time(msg.timestamp)}>" if msg.timestamp else ""
-    timed_content = f"{time_prefix} {msg.content}" if time_prefix else msg.content
-    if msg.role == "assistant" and not msg.is_thinking:
-        producer = msg.model_spec or "未记录"
-        timed_content = f"[历史回复的文本模型：{producer}] {timed_content}"
-    return LLMMessage(
-        role=msg.role,
-        content=timed_content,
-        name=msg.name,
-        images=msg.images,
-        is_summary=msg.is_summary,
-        is_reference=msg.is_reference,
-        timestamp=msg.timestamp,
-        sender_id=msg.sender_id,
-        source_id=msg.source_id,
-        model_spec=msg.model_spec,
-    )
+    return replace(msg, content=history_prefix(msg) + msg.content, reasoning_details=None)
 
 
 def bound_context(messages: List[LLMMessage]) -> List[LLMMessage]:
@@ -108,8 +99,10 @@ async def build_context_messages(
         # Preserve intent while distinguishing participation reasoning from evidence.
         references.append(("为何接话（只用于定位语境，答法从原对话判断）", planner_decision.reason))
         if planner_decision.reply_hint:
-            references.append(("参与规划选出的相关群聊原话", json.dumps([
-                {"作者": row.names[0] if row.names else row.user_id, "原话": row.text[:180]}
+            address = reply_policy.addressing
+            references.append(("相关群聊线索", json.dumps([
+                row.message_id if address and address.allow_reply and row.message_id is not None
+                and row in address.candidates else {"作者": row.names[0] if row.names else row.user_id, "原话": row.text[:180]}
                 for row in planner_decision.reply_hint
             ], ensure_ascii=False)))
     for label, content in references:

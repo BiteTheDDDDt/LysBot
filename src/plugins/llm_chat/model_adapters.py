@@ -177,9 +177,11 @@ class OpenAICompatibleAdapter(ModelAdapter):
             if supports_tools
             else NO_TOOL_PROMPT
         )
-        for i in range(len(formatted) - 1, -1, -1):
-            if formatted[i].get("role") == "system" and isinstance(formatted[i].get("content"), str):
-                formatted[i] = {**formatted[i], "content": formatted[i]["content"] + tool_addendum}
+        # Execution planning starts with the reusable rules. Keep the tool guide
+        # there too, ahead of per-turn hints. Other roles keep their final hint.
+        for message in (formatted if supports_tools else reversed(formatted)):
+            if message.get("role") == "system" and isinstance(message.get("content"), str):
+                message["content"] += tool_addendum
                 break
 
         kwargs: Dict[str, Any] = {

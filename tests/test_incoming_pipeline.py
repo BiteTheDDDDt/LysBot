@@ -108,12 +108,12 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
             await chat.record_group_message(self.bot, event)
         prompt = plan.await_args.args[0][0].content
         candidates = json.loads(prompt.splitlines()[-1])
-        current = next(row for row in candidates if row["origin"] == "current")
-        self.assertEqual((current["message_id"], current["user_id"]), (82, 123))
-        self.assertEqual((current["quoted_message_id"], current["quoted_user_id"]), (81, 456))
-        self.assertEqual(current["mentioned_user_ids"], [456])
-        quoted = next(row for row in candidates if row["origin"] == "quoted")
-        self.assertEqual((quoted["message_id"], quoted["text"]), (81, "我明天去找她"))
+        current = next(row for row in candidates if row[2] == "current")
+        self.assertEqual(current[:2], [82, 123])
+        self.assertEqual((current[3]["quoted_message_id"], current[3]["quoted_user_id"]), (81, 456))
+        self.assertEqual(current[3]["mentioned_user_ids"], [456])
+        quoted = next(row for row in candidates if row[2] == "quoted")
+        self.assertEqual((quoted[0], quoted[3]["text"]), (81, "我明天去找她"))
         self.bot.call_api.assert_awaited_once_with("get_msg", message_id=81)
 
     async def test_unreadable_group_image_only_notifies_a_direct_request(self):

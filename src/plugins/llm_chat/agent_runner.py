@@ -14,6 +14,7 @@ from copy import deepcopy
 from .config import config
 from .delivery import has_message_receipt
 from .logging_setup import general_logger
+from .model_types import _step_tokens, current_model_call
 from .response_safety import INVALID_REPLY, is_tool_call_text
 
 current_run: ContextVar[AgentRunner | None] = ContextVar("agent_run", default=None)
@@ -27,6 +28,29 @@ TOOL_RESULT_LOG_MAX_CHARS = 2000
 
 _runtime_path = None
 active_runs: dict[str, AgentRunner] = {}
+
+
+def _context_chars(messages, sections, tools):
+    """Count text on the final request. Never serialize image payloads for metrics."""
+    sizes = {}
+    for message in messages:
+        role = message["role"]
+        section, base = sections.get(id(message), (role, None))
+        content = message.get("content") or ""
+        size = len(content) if isinstance(content, str) else sum(
+            len(part.get("text") or "") for part in content if isinstance(part, dict)
+        )
+        if role == "system" and base is not None and size > base:
+            sizes["guidance"] = sizes.get("guidance", 0) + size - base
+            size = base
+        sizes[section] = sizes.get(section, 0) + size
+        for call in message.get("tool_calls") or ():
+            fn = call.get("function") or {}
+            size = len(fn.get("name") or "") + len(fn.get("arguments") or "")
+            sizes["tool_calls"] = sizes.get("tool_calls", 0) + size
+    if tools:
+        sizes["schemas"] = len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")))
+    return sizes
 
 
 def configure_store(path):
@@ -99,6 +123,7 @@ class AgentRunner:
         self.final_answer = None
         self.outcomes = {}
         self.step_metrics = []
+        self._context_sections = {}
         self.user_question = ""
         self.identity_question = False
         self.identity_verdict = None
@@ -429,9 +454,9 @@ class AgentRunner:
                 }
             )
         # Remove complete old tool groups, never partial JSON or unpaired calls.
-        while len(json.dumps(messages, ensure_ascii=False)) > CONTEXT_MAX_CHARS:
+        while True:
             starts = [i for i, m in enumerate(messages) if m.get("role") == "assistant" and m.get("tool_calls")]
-            if len(starts) < 2:
+            if len(starts) < 2 or len(json.dumps(messages, ensure_ascii=False)) <= CONTEXT_MAX_CHARS:
                 break
             start = starts[0]
             end = start + 1
@@ -455,6 +480,7 @@ class AgentRunner:
         # Snapshot protects observations/tests from subsequent list mutation.
         started = time.monotonic()
         status = "ok"
+        response = None
         try:
             from .network_retry import StepTimeout, request_with_retry
             remaining = self.planning_remaining if self.planning_active else self.remaining
@@ -472,7 +498,8 @@ class AgentRunner:
                     # submitted, so replaying it only burns the turn budget.
                     raise StepTimeout(f"step budget exhausted after {budget:g}s") from error
 
-            return await request_with_retry(call_once, operation=backend.model_name, remaining=remaining)
+            response = await request_with_retry(call_once, operation=backend.model_name, remaining=remaining)
+            return response
         except BaseException as error:
             status = type(error).__name__
             if isinstance(error, Exception):
@@ -480,8 +507,11 @@ class AgentRunner:
                 self.api_errors = (self.api_errors + [api_failure(error, operation=backend.model_name)])[-8:]
             raise
         finally:
-            metric = {"model": backend.model_name, "round": self.tool_round,
-                      "elapsed_ms": round((time.monotonic() - started) * 1000), "status": status}
+            caller, call_id = current_model_call.get()
+            metric = {"model": backend.model_name, "round": self.tool_round, "caller": caller, "call_id": call_id,
+                      "elapsed_ms": round((time.monotonic() - started) * 1000), "status": status,
+                      **_step_tokens(response),
+                      "context_chars": _context_chars(messages, self._context_sections, kwargs.get("tools"))}
             self.step_metrics = (self.step_metrics + [metric])[-32:]
             general_logger.info(f"[agent_step] run={self.id} " + json.dumps(metric, ensure_ascii=False))
 
@@ -602,13 +632,24 @@ class AgentRunner:
                 # Compatibility aliases stay at the public tool boundary; the
                 # model only needs one copy of each excerpt.
                 data.pop("hits", None)
+                items = []
                 for item in data["items"]:
-                    if isinstance(item, dict) and item.get("content") == item.get("excerpt"):
-                        item.pop("content", None)
-                result = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                    if isinstance(item, dict):
+                        item = item.copy()
+                        if item.get("content") == item.get("excerpt"):
+                            item.pop("content", None)
+                        if name == "search_web":
+                            if item.get("title") == item.get("excerpt"):
+                                item.pop("excerpt", None)
+                            if item.get("source_ids") == [item.get("id")]:
+                                item.pop("source_ids")
+                            if not item.get("published_at"):
+                                item.pop("published_at", None)
+                    items.append(item)
+                result = json.dumps({**data, "items": items}, ensure_ascii=False, separators=(",", ":"))
             if data.get("status") not in {"unavailable", "invalid_arguments"}:
                 self.cache[key] = str(result)
-            added = False
+            added = bool(name == "inspect_memory" and (data.get("research") or {}).get("sources"))
             for item in data.get("items", []):
                 if isinstance(item, dict) and item.get("id"):
                     prior = self.evidence.get(item["id"])
@@ -683,6 +724,11 @@ class AgentRunner:
             messages, extra_body, tools_enabled, required_tool,
             None if self.revise_output and required_tool else media_followup,
         )
+        # Preserve labels across context trimming without adding fields to the wire format.
+        self._context_sections = {
+            id(wire): (message.context_section or message.role, len(message.content or ""))
+            for message, wire in zip(messages, formatted)
+        }
         # Provider fallback within planning still needs the paired tool calls.
         # The separate chat stage receives their outcome in the handoff.
         if tools_enabled or not self.revise_output:

@@ -30,6 +30,7 @@ class MessageTarget:
     quoted_message_id: int | None = field(default=None, compare=False)
     quoted_user_id: int | None = field(default=None, compare=False)
     mentioned_user_ids: tuple[int, ...] = field(default=(), compare=False)
+    source_id: int | None = field(default=None, compare=False)
 
     def as_candidate(self, *, allow_reply: bool = True) -> dict:
         return {"message_id": self.message_id if allow_reply else None,
@@ -37,6 +38,41 @@ class MessageTarget:
                 "quoted_message_id": self.quoted_message_id if allow_reply else None, "text": self.text[:180],
                 **({"quoted_user_id": self.quoted_user_id} if self.quoted_user_id else {}),
                 **({"mentioned_user_ids": self.mentioned_user_ids} if self.mentioned_user_ids else {})}
+
+
+class MessageIndex:
+    """Link a stored message to its QQ event only when this prompt includes it."""
+
+    def __init__(self, candidates, *, allow_reply=True):
+        self.candidates = candidates
+        self.allow_reply = allow_reply
+        self.ids = {row.source_id: row.message_id for row in candidates
+                    if allow_reply and row.source_id is not None and row.message_id is not None}
+        self.visible = set()
+
+    def record(self, message):
+        mid = self.ids.get(getattr(message, "source_id", None))
+        if mid is not None:
+            self.visible.add(mid)
+        return mid
+
+    def prompt(self):
+        single = sum(row.origin == "current" for row in self.candidates) == 1
+        rows = []
+        for row in self.candidates:
+            data = row.as_candidate(allow_reply=self.allow_reply)
+            linked = data["message_id"] in self.visible or (single and row.origin == "current")
+            fields = [data["message_id"], row.user_id, row.origin]
+            # Only include information the timeline/current request doesn't supply.
+            extra = {k: v for k, v in data.items() if k not in ("origin", "user_id", "message_id")
+                     and v and not (linked and k == "text")}
+            if data["message_id"] in self.visible and len(row.names) <= 1:
+                extra.pop("names", None)
+            if extra:
+                fields.append(extra)
+            rows.append(fields)
+        return "QQ候选 [message_id,user_id,origin,可选补充]，原话见同编号历史或本轮消息。\n" + json.dumps(
+            rows, ensure_ascii=False, separators=(",", ":"))
 
 
 @dataclass

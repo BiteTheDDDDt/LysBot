@@ -210,13 +210,14 @@ class IdentityGuardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_quoted_display_name_does_not_replace_successful_research(self):
         from test_tool_rounds import FakeToolMessage, make_response, make_tool_call
+
         from src.plugins.llm_chat.chat import ResolvedIncomingMessage
 
         question = "【群员-Clam】 " + ResolvedIncomingMessage(
             plain_text="什么派 我了解下",
             context_blocks=[
-                "[引用回复]\n被回复者：是谁还没发roc...\n"
-                "原消息：实际上政治学研究有一个专门的流派就是通过软件模拟的。。"
+                ("[引用回复]\n被回复者：是谁还没发roc...\n"
+                "原消息：实际上政治学研究有一个专门的流派就是通过软件模拟的。。")
             ],
         ).compose()
         draft = "这是计算政治学中的基于主体建模（ABM），是一种计算模拟方法，并非单一学派。"
@@ -273,6 +274,9 @@ class IdentityGuardTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(current.transcript, [])
                 note = json.loads(current.working_context.split("\n", 1)[1])[0]
                 self.assertEqual(note["question"], "本群R姐是谁")
+                from src.plugins.llm_chat.working_context import expand_context
+                self.assertFalse(current.evidence)
+                await expand_context(current, note["run_id"])
                 self.assertIn("h:0:messages:1", current.evidence)
             finally:
                 await current.finish("complete")

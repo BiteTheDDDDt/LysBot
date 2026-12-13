@@ -38,6 +38,7 @@ class ModelTurnTimeout(asyncio.TimeoutError):
 
 # 跨 await 传递当前会话 id；嵌套 LLM 调用（如工具内 model_manager.chat）自动继承
 current_session_id: ContextVar[Optional[str]] = ContextVar("current_session_id", default=None)
+current_model_call: ContextVar[tuple[str, str | None]] = ContextVar("current_model_call", default=("", None))
 
 
 @dataclass
@@ -56,6 +57,7 @@ class Message:
     source_id: Optional[int] = None
     memory_refs: Optional[List[dict]] = None
     model_spec: Optional[str] = None  # Actual text producer, not the configured role default.
+    context_section: str | None = None  # Local size accounting only, never sent to the provider.
 
     def __post_init__(self):
         for field in ("role", "content", "name", "images", "timestamp", "reasoning_details"):
@@ -130,15 +132,28 @@ def _attach_response_context(
     return resp
 
 
-def _extract_openai_usage(response: Any) -> Dict[str, int]:
-    """从 OpenAI/OpenAI-兼容 SDK 的 response 中提取 usage。返回 0 而不是 None。"""
-    u = getattr(response, "usage", None)
-    if u is None:
-        return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    pt = getattr(u, "prompt_tokens", 0) or 0
-    ct = getattr(u, "completion_tokens", 0) or 0
-    tt = getattr(u, "total_tokens", 0) or (pt + ct)
-    return {"prompt_tokens": int(pt), "completion_tokens": int(ct), "total_tokens": int(tt)}
+def _step_tokens(response: Any) -> dict[str, int | None]:
+    """Keep unavailable counts distinct from zero. Cache hits are part of the prompt."""
+    def field(obj, key):
+        return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+    usage = field(response, "usage")
+    tokens = {
+        "prompt_tokens": field(usage, "prompt_tokens"),
+        "completion_tokens": field(usage, "completion_tokens"),
+        "total_tokens": field(usage, "total_tokens"),
+        "cached_tokens": field(field(usage, "prompt_tokens_details"), "cached_tokens"),
+    }
+    return {key: int(n) if isinstance(n, int) or (isinstance(n, str) and n.isdecimal()) else None
+            for key, n in tokens.items()}
+
+
+def _extract_openai_usage(response: Any) -> dict[str, int]:
+    """Preserve the existing additive turn totals, without summing cached tokens twice."""
+    tokens = _step_tokens(response)
+    pt = tokens["prompt_tokens"] or 0
+    ct = tokens["completion_tokens"] or 0
+    return {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": tokens["total_tokens"] or pt + ct}
 
 
 def _add_usage(a: Dict[str, int], b: Dict[str, int]) -> Dict[str, int]:
