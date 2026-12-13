@@ -214,8 +214,21 @@ def inspect(path, sid, *, owner_id=None, run_id=None):
             if not row:
                 raise ValueError("answer_record_unavailable")
             state = json.loads(row[0])
+            # A turn can have no research sources and still have a delivery record.
+            requests = db.execute(
+                """SELECT id,sender_id,timestamp,interaction_json FROM messages_detail
+                   WHERE session_id=? AND role='user' AND COALESCE(is_thinking,0)=0
+                   AND id IN (SELECT value FROM json_each(?)) AND interaction_json IS NOT NULL
+                   ORDER BY id DESC LIMIT 8""",
+                (sid, encode(state.get("request_source_ids", []))),
+            )
             return {
                 "status": "ok",
+                "request_interactions": [
+                    {"source_id": f"h:{gen}:messages:{r['id']}", "sender_id": r["sender_id"],
+                     "timestamp": r["timestamp"], "interaction": json.loads(r["interaction_json"])}
+                    for r in requests
+                ],
                 "injected_memories": state.get("injected_memories", []),
                 "retrieved_evidence": [
                     {

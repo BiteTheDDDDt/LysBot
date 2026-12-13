@@ -1393,6 +1393,29 @@ async def inspect_memory(owner_id=None, run_id=None):
     if not run or not run.memory_path:
         return json.dumps({"status": "unavailable"})
     if not owner_id and not run_id:
+        if quoted := getattr(run, "unmatched_quote_ids", ()):
+            # Textless turns have no agent run. Check recent receipts within the same
+            # session, and let query_history verify the original sources as usual.
+            from .model_types import current_session_id
+            if current_session_id.get() != run.session_id:
+                return json.dumps({"status": "unavailable", "reason": "session_changed"})
+            recent = await query_history("""
+                WITH recent AS (
+                    SELECT source_id,qq_message_id,decision_json FROM messages
+                    WHERE role='user' ORDER BY id DESC LIMIT 500
+                ), quoted AS (SELECT CAST(value AS TEXT) AS mid FROM json_each(:ids))
+                SELECT source_id FROM recent
+                WHERE CAST(qq_message_id AS TEXT) IN quoted
+                   OR CAST(json_extract(decision_json,'$.notice_message_id') AS TEXT) IN quoted
+                   OR EXISTS (SELECT 1 FROM json_each(decision_json,'$.message_ids')
+                              WHERE CAST(value AS TEXT) IN quoted)
+            """, {"ids": json.dumps(quoted)}, limit=8)
+            if json.loads(recent)["status"] != "empty":
+                return recent
+            return json.dumps({
+                "status": "empty", "quoted_message_ids": quoted,
+                "note": "引用未匹配到近期回答。用 query_history 对照 messages.qq_message_id 或 decision_json.message_ids 查更早的消息与投递。",
+            }, ensure_ascii=False)
         run_id = next(iter(run.context_run_ids), None)
         if not run_id:
             owner_id = run.requester_id

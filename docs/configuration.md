@@ -63,6 +63,10 @@ MODEL_FALLBACK="google:gemini-3.5-flash-lite | openrouter:nvidia/nemotron-3-ultr
 
 Planner 可直接通过 `query_history` 编写 SQLite 只读查询，限定在当前会话的 `messages`、`summaries`、`facts` 视图。支持联表、CTE、窗口函数和自定义统计。传空 SQL 可取字段说明。语义检索可用 `recall_history`，根据消息编号核对上下文可用 `read_history`。三者可以独立使用或多轮组合。
 
+群聊消息在入库时保留 QQ 原生消息编号、@ 和引用关系。`messages` 视图的 `mentioned_bot`、`quoted_bot` 和 `directed_to_bot` 分别表示提及、引用和当时的综合指向判断。`decision_json` 保存本条消息的参与方式、简短理由、计划及投递结果，合并回复共用同一组回执。判断实际发了什么时看 `sent_parts` 和 `message_ids`，单独的失败提示记录在 `notice_message_id`。冷却或跳过仅表示该消息未单独触发回复，后续仍可能作为上下文被读到。
+
+`read_history` 回读原文时可查看 `interaction`，按回答追溯可用 `inspect_memory(run_id)`。未进入回答生成的沉默、纯表情等也可以直接查原消息。旧消息缺字段表示未知。这些记录随原消息保留和清理，不进入日常聊天上下文或向量索引。
+
 `recall_history` 的词法匹配默认命中任意词，多词都要出现时传 `match_mode=all`，连续原话用 `exact_phrase`。FTS5 按正文词频和独立昵称字段做 BM25 排序，混合模式先融合候选编号，再按页核对原始来源。当新旧索引切换、消息尚未入索引或倒排候选不足时，保留原文查询。升级旧版 FTS5 时后台从新到旧分批补建，重启可继续，不会重算有效向量。状态输出的 `fts_rebuild_before_id` 表示下一批的编号上界，完成后为空。
 
 SQLite 部分索引记录需要生成或更新向量的条目，内容变更、计算完成和删除都会自动更新待办。首次升级时会读一遍记忆条目建立索引，已有的有效向量直接复用。日常轮询只查询到期的待办，重试耗尽的条目仍会阻止不完整的新版本接管检索。

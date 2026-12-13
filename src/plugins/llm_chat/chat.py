@@ -20,6 +20,7 @@ from nonebot.rule import Rule
 
 from .models import ModelTurnTimeout, model_manager, Message as LLMMessage
 from .memory import memory_manager
+from .interaction import DecisionTrace, end_wait, track_decision
 from .config import config
 from .context_builder import build_context_messages
 from .reply_policy import (
@@ -60,18 +61,29 @@ async def _send_request_notice(bot, event, group_id, text, *, requests_image=Fal
             message_id = _get_event_message_id(receipt)
             followups.answered(group_id, text, direct=True, requested_image_from=event.user_id,
                                message_ids=(message_id,) if message_id is not None else ())
+        return _get_event_message_id(receipt)
     except Exception as error:
         logger.warning(f"[聊天反馈] 发送失败 group={group_id}: {type(error).__name__}")
 
 
 async def _plan_chat_request(bot, event, *, group_id, is_direct, **kwargs) -> Optional[PlannerDecision]:
+    notice_id = None
     try:
-        return await plan_chat_action(group_id=group_id, is_direct=is_direct, **kwargs)
+        decision = await plan_chat_action(group_id=group_id, is_direct=is_direct, **kwargs)
     except Exception as error:
         logger.warning(f"[聊天规划] 本轮结束 group={group_id}: {type(error).__name__}")
+        decision = None
         if is_direct:
-            await _send_request_notice(bot, event, group_id, REQUEST_FAILURE)
-        return None
+            notice_id = await _send_request_notice(bot, event, group_id, REQUEST_FAILURE)
+    # Terminal plans and waits never enter the delivery path. A replan replaces the wait.
+    if group_id and (decision is None or not decision.should_continue):
+        trace = DecisionTrace(f"group_{group_id}", kwargs.get("current_source_ids"),
+                              mode="direct" if is_direct else "followup")
+        trace.plan(decision)
+        if notice_id is not None:
+            trace.data["notice_message_id"] = notice_id
+        await trace.save()
+    return decision
 
 
 async def _send_research_progress(bot, event, text, user_id, group_id, *, payload=None):
@@ -161,6 +173,7 @@ async def _resume_after_planner_wait(
     decision = initial_decision
     max_total = max(1, int(config.planner_wait_max_seconds))
     max_replans = max(1, int(config.planner_wait_max_replans))
+    mode = "direct" if _group_message_direction(event, event.get_plaintext())[0] else "followup"
 
     try:
         for replan_index in range(1, max_replans + 1):
@@ -169,6 +182,7 @@ async def _resume_after_planner_wait(
                 logger.info(
                     f"[被动发言] 群 {group_id} wait 累计达到 {max_total}s，结束本轮"
                 )
+                await end_wait(f"group_{group_id}", _current_source_ids([event]), mode, decision, "not_sent")
                 return
             delay = min(float(decision.wait_delay_seconds), remaining)
             logger.info(
@@ -185,6 +199,7 @@ async def _resume_after_planner_wait(
             direct, elsewhere = _group_message_direction(event, event.get_plaintext())
             anchors, followup_context = _followup_inputs(group_id, [event]) if not direct else ((), "")
             if not direct and (elsewhere or not anchors):
+                await _skip_group_events(group_id, [event], "等待期间接话窗口已结束或另有对象")
                 return
             decision = await _plan_chat_request(
                 bot, event,
@@ -233,7 +248,10 @@ async def _resume_after_planner_wait(
         logger.info(
             f"[被动发言] 群 {group_id} wait 重规划达到 {max_replans} 次，结束本轮"
         )
+        await end_wait(f"group_{group_id}", _current_source_ids([event]), mode, decision, "not_sent")
     except asyncio.CancelledError:
+        if decision and decision.action == "wait":
+            await end_wait(f"group_{group_id}", _current_source_ids([event]), mode, decision, "cancelled")
         logger.debug(f"[被动发言] 群 {group_id} 的 wait 被更新消息取消")
         raise
     except Exception as exc:
@@ -292,6 +310,8 @@ def _event_message_targets(event: MessageEvent, message: str, *, user_id: int | 
     quoted_user_id = int(sender_id) if sender_id.isdecimal() and int(sender_id) > 0 else None
     mentioned = []
     for segment in getattr(event, "original_message", None) or getattr(event, "message", ()):
+        if segment.type == "reply" and quoted_message_id is None:
+            quoted_message_id = _get_event_message_id({"message_id": segment.data.get("id")})
         if segment.type == "at":
             raw_id = str(segment.data.get("qq", ""))
             if raw_id.isdecimal() and (uid := int(raw_id)) > 0 and uid not in mentioned:
@@ -306,6 +326,25 @@ def _event_message_targets(event: MessageEvent, message: str, *, user_id: int | 
                           if kind == "text")
         targets.append(MessageTarget(quoted_message_id, quoted_user_id, excerpt or "本轮所引用的消息", origin="quoted"))
     return tuple(targets)
+
+
+def _group_interaction(event, text):
+    # OneBot may already have stripped a leading/trailing @ from event.message.
+    target = _event_message_targets(event, text)[0]
+    bot_ids = group_bot_ids(event.self_id)
+    return {
+        "message_id": target.message_id, "mentioned_user_ids": target.mentioned_user_ids,
+        "quoted_message_id": target.quoted_message_id, "quoted_user_id": target.quoted_user_id,
+        "directed_to_bot": _group_message_direction(event, text)[0],
+        "mentioned_bot": any(str(uid) in bot_ids for uid in target.mentioned_user_ids),
+        "quoted_bot": str(target.quoted_user_id) in bot_ids if target.quoted_user_id else None,
+    }
+
+
+async def _skip_group_events(group_id, events, reason):
+    trace = DecisionTrace(f"group_{group_id}", _current_source_ids(events), mode="filter")
+    trace.skip(reason)
+    await trace.save()
 
 
 def _current_source_ids(events) -> tuple[int, ...]:
@@ -472,8 +511,13 @@ async def _finalize_immediate_tool_turn(
 
 
 async def _finish_response_turn(bot, event, user_id, group_id, *, direct, response,
-                                reply_policy, planner_decision, planned_meme):
+                                reply_policy, planner_decision, planned_meme, trace=None):
     """Deliver the planned reply and record whichever parts were sent."""
+    from .tools import get_last_sent_image, get_last_sent_voice
+
+    trace = trace or DecisionTrace(session_key(user_id, group_id), (), mode="direct")
+    run = getattr(response, "agent_run", None)
+    trace.finish("not_sent", run_id=getattr(run, "id", None))
     reply_policy = getattr(response, "reply_policy", None) or reply_policy
     text = clean_response(response, preserve_paragraphs=reply_policy.detailed)
     model_spec = getattr(response, "model_spec", None)
@@ -493,7 +537,6 @@ async def _finish_response_turn(bot, event, user_id, group_id, *, direct, respon
             anchor_id = planner_decision.followup_anchor if planner_decision else None
             if direct:
                 anchor_id = followups.quoted_anchor(group_id, _get_event_message_id(_event_reply(event)))
-            run = getattr(response, "agent_run", None)
             followups.answered(group_id, value, direct=direct,
                                closed=bool(planner_decision and planner_decision.action == "close"),
                                requested_image_from=getattr(run, "requested_image_from", None) if all_text_sent else None,
@@ -501,22 +544,32 @@ async def _finish_response_turn(bot, event, user_id, group_id, *, direct, respon
 
     async def send_media_followup(value):
         await send_text(value, QQAddressing().text(value))
+        trace.sent(response, text=True, message_ids=sent_ids)
         record_followup(value)
 
+    image, voice = get_last_sent_image(), get_last_sent_voice()
+    if image or voice:
+        trace.sent(response, image=image, voice=voice)
     if await _finalize_immediate_tool_turn(user_id, group_id, followup_text=text,
                                            send_followup=send_media_followup, model_spec=model_spec):
         return
 
-    if reply_policy.optional_participation and not getattr(getattr(response, "agent_run", None), "should_reply", True):
+    if reply_policy.optional_participation and not getattr(run, "should_reply", True):
+        trace.finish("silent")
         return
     sent_turn = await send_response_turn(text=text, decision=planner_decision, planned_meme=planned_meme,
                                          send_text=send_text, reply_policy=reply_policy, group_chat=bool(group_id))
+    trace.record_turn(response, sent_turn, sent_ids, planned_meme)
     if not sent_turn.sent_anything:
         return
     try:
         if group_id:
             proactive_manager.mark_just_spoke(group_id)
-            record_followup(sent_turn.text_for_memory, all_text_sent=sent_turn.all_text_sent)
+            meme_id = _get_event_message_id(sent_turn.sent_meme)
+            if meme_id is not None:
+                sent_ids.append(meme_id)
+            anchor = sent_turn.text_for_memory or ("【我发了一张表情包】" + (sent_turn.sent_meme.get("description") or ""))
+            record_followup(anchor, all_text_sent=sent_turn.all_text_sent)
         history_text = _build_assistant_history_text(sent_turn.text_for_memory, sent_turn.sent_meme)
         await memory_manager.add_message(0 if group_id else user_id, "assistant", history_text, group_id,
                                          model_spec=model_spec if sent_turn.text_for_memory else None)
@@ -524,17 +577,23 @@ async def _finish_response_turn(bot, event, user_id, group_id, *, direct, respon
         logger.error(f"回复已发送，后续记忆记录失败: {error}")
 
 
-async def _report_response_failure(bot, event, user_id, group_id, *, direct, error):
+async def _report_response_failure(bot, event, user_id, group_id, *, direct, error, trace):
+    from .tools import get_last_sent_image, get_last_sent_voice
+
     if isinstance(error, DeliveryUncertain):
+        trace.finish("unconfirmed")
         logger.warning(f"[agent_delivery] {error}")
         return
     if await _finalize_immediate_tool_turn(user_id, group_id):
+        trace.sent(image=get_last_sent_image(), voice=get_last_sent_voice())
         logger.warning(f"模型后处理失败，但本轮即时媒体已经发送: {error}")
         return
     logger.error(f"模型调用或投递失败: {error}")
+    notice_id = None
     if direct:
         notice = error.user_message if isinstance(error, ModelTurnTimeout) else REQUEST_FAILURE
-        await _send_request_notice(bot, event, group_id, notice)
+        notice_id = await _send_request_notice(bot, event, group_id, notice)
+    trace.failure("回复生成超时" if isinstance(error, ModelTurnTimeout) else "生成或发送失败", notice_id)
 
 
 def _drop_current_turn_from_history(
@@ -819,7 +878,8 @@ async def _record_group_message(bot: Bot, event: GroupMessageEvent):
     raw_sender_name = event.sender.card or event.sender.nickname or str(user_id)
     sender_name = format_sender_name(raw_sender_name)
     raw_text = event.get_plaintext().strip()
-    kinds = {segment_type_and_data(seg)[0] for seg in as_segment_list(event.message)}
+    segments = event.message if raw_text else getattr(event, "original_message", None) or event.message
+    kinds = {segment_type_and_data(seg)[0] for seg in as_segment_list(segments)}
     if not raw_text and not kinds:
         return
     placeholders = {"image": "[收到图片，等待识别]", "forward": "[收到合并转发，等待展开]",
@@ -831,6 +891,7 @@ async def _record_group_message(bot: Bot, event: GroupMessageEvent):
                    else datetime.now()).isoformat()
     stored_message = await memory_manager.add_message(
         0, "user", initial_content, group_id, name=sender_name, sender_id=user_id, timestamp=received_at,
+        interaction=_group_interaction(event, raw_text),
     )
     ensure_current_session()
     event._llm_memory_source_id = getattr(stored_message, "source_id", None)
@@ -856,11 +917,13 @@ async def _record_group_message(bot: Bot, event: GroupMessageEvent):
         if len(_incoming_image_tasks) >= max(1, config.incoming_image_max_pending):
             content = f"【群员-{sender_name}】 {message} [图片暂未识别：后台繁忙]".strip()
             if stored_message is not None:
-                updated = await memory_manager.enrich_message(0, stored_message, content, group_id)
+                updated = await memory_manager.enrich_message(
+                    0, stored_message, content, group_id, interaction=_group_interaction(event, plain_message))
                 ensure_current_session()
                 if not updated:
                     return
             event._llm_memory_content = content
+            await _skip_group_events(group_id, [event], "图片处理队列已满")
             return
         _start_incoming_task(
             _complete_group_record(bot, event, resolved, stored_message, sender_name), image_work=True,
@@ -895,6 +958,7 @@ async def _enrich_group_record(bot, event, resolved, stored_message, sender_name
 
     # 忽略空消息（没有文字、没有图片、没有表情）
     if not message and not resolved.image_slots and not faces:
+        await _skip_group_events(group_id, [event], "没有可处理的消息内容")
         return
 
 
@@ -993,7 +1057,8 @@ async def _enrich_group_record(bot, event, resolved, stored_message, sender_name
     logger.info(f"[群聊记忆] 记录消息: group_id={group_id}, sender={sender_name}, msg={formatted_content[:50]}...")
     ensure_current_session()
     if stored_message is not None and formatted_content != stored_message.content:
-        updated = await memory_manager.enrich_message(0, stored_message, formatted_content, group_id)
+        updated = await memory_manager.enrich_message(
+            0, stored_message, formatted_content, group_id, interaction=_group_interaction(event, plain_message))
         ensure_current_session()
         if not updated:
             return
@@ -1001,6 +1066,7 @@ async def _enrich_group_record(bot, event, resolved, stored_message, sender_name
     event._llm_memory_content = formatted_content
     ensure_current_session()
     if await _listen_only(event):
+        await _skip_group_events(group_id, [event], "群内处于只听状态")
         return
 
     from .image_observations import unsolicited_view
@@ -1011,22 +1077,17 @@ async def _enrich_group_record(bot, event, resolved, stored_message, sender_name
         source_id=getattr(event, "_llm_memory_source_id", None),
     )
 
-    # 尝试主动发言（使用formatted_content，包含图片描述）
-    if resolved.image_slots and not plain_message.strip():
-        return  # Sharing a picture is not a request for unsolicited captioning.
-    if has_meme_image:
-        logger.info(f"[主动发言] 跳过：当前图片已识别为表情包，group_id={group_id}")
+    if is_to_bot or ((plain_message.strip() or getattr(event, "_llm_image_followups", None))
+                     and _eligible_event_followup(event, directed_at_other)):
+        # The passive planner owns the result, including requested pictures.
         return
-    if is_to_bot:
-        logger.info(
-            f"[主动发言] 跳过：消息明确指向 Bot，将由被动回复处理 group_id={group_id}"
-        )
+    if (resolved.image_slots and not plain_message.strip()) or has_meme_image:
+        await _skip_group_events(group_id, [event], "未主动评论表情包" if has_meme_image else "未主动评论纯图片")
         return
     buffer = aggregation_buffers.get(group_id)
-    if plain_message.strip() and not directed_at_other and (
-        _eligible_event_followup(event) or (buffer and any(pm.directed_to_bot for pm in buffer.messages))
-    ):
-        return  # The passive planner will decide whether this is actually a followup.
+    if plain_message.strip() and not directed_at_other and buffer and any(pm.directed_to_bot for pm in buffer.messages):
+        await _skip_group_events(group_id, [event], "已有直接请求在聚合，本条仅作旁文候选")
+        return
     repeat_candidate = ""
     if not (directed_at_other or image_urls or faces) and repeat_manager.is_candidate(group_id, plain_message):
         repeat_candidate = plain_message
@@ -1239,7 +1300,10 @@ async def _handle_chat(bot: Bot, event: MessageEvent):
             message = "[补充图片，未附文字]" if images_base64 else "[补充的图片未能读取]"
         elif not images_base64 and not faces:
             if getattr(event, "_llm_image_slots", ()) and _group_message_direction(event, event.get_plaintext())[0]:
-                await _send_request_notice(bot, event, group_id, IMAGE_FAILURE, requests_image=True)
+                notice_id = await _send_request_notice(bot, event, group_id, IMAGE_FAILURE, requests_image=True)
+                trace = DecisionTrace(f"group_{group_id}", _current_source_ids([event]), mode="direct")
+                trace.failure("图片未能读取", notice_id)
+                await trace.save()
             return
         elif images_base64:
             message = "请描述这张图片"
@@ -1312,6 +1376,7 @@ async def handle_single_chat(bot: Bot, event: MessageEvent, message: str,
     direct = not group_id or _group_message_direction(event, event.get_plaintext())[0]
     anchors, followup_context = _followup_inputs(group_id, [event]) if not direct else ((), "")
     if not direct and (not anchors or _group_message_direction(event, event.get_plaintext())[1]):
+        await _skip_group_events(group_id, [event], "接话对象或上下文已变化")
         return
     if planner_decision is None:
         planner_decision = await _plan_chat_request(
@@ -1366,10 +1431,13 @@ async def handle_single_chat(bot: Bot, event: MessageEvent, message: str,
     )
 
     try:
-        await _do_handle_single_chat(
-            bot, event, message, images_base64, faces, user_id, group_id, planner_decision,
-            image_slots=image_slots,
-        )
+        async with track_decision(session_key(user_id, group_id), _current_source_ids([event]),
+                                  mode="direct" if direct else "followup") as trace:
+            trace.plan(planner_decision)
+            await _do_handle_single_chat(
+                bot, event, message, images_base64, faces, user_id, group_id, planner_decision,
+                image_slots=image_slots, trace=trace,
+            )
     finally:
         # 清理工具上下文
         clear_poke_context()
@@ -1382,13 +1450,14 @@ async def _do_handle_single_chat(bot: Bot, event: MessageEvent, message: str,
                                   images_base64: list, faces: list, user_id: int,
                                   group_id: int = None,
                                   planner_decision: Optional[PlannerDecision] = None, *,
-                                  image_slots: list[str | None] | None = None):
+                                  image_slots: list[str | None] | None = None, trace=None):
     """实际处理单条聊天消息的逻辑"""
     reply_policy = select_reply_policy(
         [current_request_text(event, message)], decision=planner_decision,
     )
     planner_decision = constrain_plan(planner_decision, reply_policy)
     sid = memory_manager._get_session_id(0 if group_id else user_id, group_id)
+    trace = trace or DecisionTrace(sid, (), mode="direct")
     # 立即获取历史快照（防止后续消息干扰）
     history = await memory_manager.get_history(0 if group_id else user_id, group_id, check_compress=True)
 
@@ -1467,12 +1536,13 @@ async def _do_handle_single_chat(bot: Bot, event: MessageEvent, message: str,
             sender_id=user_id,
         )
         event._llm_memory_source_id = getattr(stored_message, "source_id", None)
+        trace.source_ids = _current_source_ids([event])
 
     from .tools import set_poke_context
     set_poke_context(group_id=group_id, user_id=user_id, bot=bot,
                      current_user_text=getattr(event, "get_plaintext", lambda: "")(),
                      history_request_ids=_current_source_ids([event]))
-    await execute_planned_side_effect(planner_decision)
+    trace.side_effect(await execute_planned_side_effect(planner_decision))
     planned_meme = await prepare_planned_meme(planner_decision)
     context_history = history
     if group_id:
@@ -1514,13 +1584,13 @@ async def _do_handle_single_chat(bot: Bot, event: MessageEvent, message: str,
                 media_followup=(planner_decision.media_followup if planner_decision else True),
             )
         await _finish_response_turn(
-            bot, event, user_id, group_id, direct=direct, response=response_text,
+            bot, event, user_id, group_id, direct=direct, response=response_text, trace=trace,
             reply_policy=reply_policy, planner_decision=planner_decision, planned_meme=planned_meme,
         )
     except FinishedException:
         raise
     except Exception as error:
-        await _report_response_failure(bot, event, user_id, group_id, direct=direct, error=error)
+        await _report_response_failure(bot, event, user_id, group_id, direct=direct, error=error, trace=trace)
 
 
 @serialized_turn(lambda bot, group_id, *args, **kwargs: f"group_{group_id}")
@@ -1543,12 +1613,17 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
     else:
         pending_messages = [pm for pm in pending_messages if _eligible_event_followup(
             pm.event, _group_message_direction(pm.event, getattr(pm.event, "get_plaintext", lambda: pm.message)())[1])]
-        if not pending_messages:
-            return
+    if len(collected) != len(pending_messages) and (not direct or not _wait_replans):
+        active = {id(pm) for pm in pending_messages}
+        await _skip_group_events(group_id, [pm.event for pm in collected if id(pm) not in active],
+                                 "与直接请求一同到达，本条仅作旁文" if direct else "接话窗口已结束或另有对象")
+    if not pending_messages:
+        return
     current_events = [pm.event for pm in pending_messages]
     current_source_ids = _current_source_ids(current_events)
     anchors, followup_context = _followup_inputs(group_id, current_events) if not direct else ((), "")
     if not direct and not anchors:
+        await _skip_group_events(group_id, current_events, "接话窗口已结束")
         return
     combined = "\n".join(f"【群员-{format_sender_name(pm.sender_name)} QQ:{pm.user_id}】 {pm.message}" for pm in pending_messages)
     proactive_manager.set_planner_cooldown(group_id)
@@ -1573,6 +1648,7 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
         loop = asyncio.get_running_loop()
         started = loop.time() if _wait_started_at is None else _wait_started_at
         remaining = config.planner_wait_max_seconds - (loop.time() - started)
+        mode = "direct" if direct else "followup"
         if remaining > 0 and _wait_replans < config.planner_wait_max_replans:
             _cancel_planner_wait(group_id)
             async def resume():
@@ -1580,10 +1656,15 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
                     await asyncio.sleep(min(decision.wait_delay_seconds, remaining))
                     await handle_merged_chat(bot, group_id, collected,
                         _wait_started_at=started, _wait_replans=_wait_replans + 1, _collected_until=_collected_until)
+                except asyncio.CancelledError:
+                    await end_wait(f"group_{group_id}", current_source_ids, mode, decision, "cancelled")
+                    raise
                 finally:
                     if planner_wait_tasks.get(group_id) is asyncio.current_task():
                         planner_wait_tasks.pop(group_id, None)
             planner_wait_tasks[group_id] = asyncio.create_task(resume(), name=f"batch-wait-{group_id}")
+        else:
+            await end_wait(f"group_{group_id}", current_source_ids, mode, decision, "not_sent")
         return
     if (config.enable_reply_judge or not direct) and not decision.should_continue:
         if not direct:
@@ -1650,13 +1731,13 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
     )
 
     try:
-        await _do_handle_merged_chat(
-            bot,
-            group_id,
-            pending_messages,
-            primary_user_id=primary_user_id,
-            nearby_context=nearby_context,
-        )
+        async with track_decision(f"group_{group_id}", current_source_ids,
+                                  mode="direct" if direct else "followup") as trace:
+            trace.plan(decision)
+            await _do_handle_merged_chat(
+                bot, group_id, pending_messages, primary_user_id=primary_user_id,
+                nearby_context=nearby_context, trace=trace,
+            )
     finally:
         # 清理工具上下文
         clear_poke_context()
@@ -1672,9 +1753,11 @@ async def _do_handle_merged_chat(
     *,
     primary_user_id: int,
     nearby_context: str = "",
+    trace=None,
 ):
     """实际处理合并后的多条消息的逻辑"""
     sid = f"group_{group_id}"
+    trace = trace or DecisionTrace(sid, (), mode="direct")
     participant_count = len({pm.user_id for pm in pending_messages})
     reply_policy = select_reply_policy(
         [current_request_text(pm.event, pm.message) for pm in pending_messages],
@@ -1724,7 +1807,7 @@ async def _do_handle_merged_chat(
             "同批未点名消息是群聊资料。与本轮请求有明确关系的补充可以用于回答，"
             "其余内容留在背景中，不把它当成另一个交办给你的请求。"]))
 
-    await execute_planned_side_effect(planner_decision)
+    trace.side_effect(await execute_planned_side_effect(planner_decision))
     planned_meme = await prepare_planned_meme(planner_decision)
     context_history = _drop_current_turn_from_history(
         history,
@@ -1772,8 +1855,8 @@ async def _do_handle_merged_chat(
                 media_followup=(planner_decision.media_followup if planner_decision else True),
             )
         await _finish_response_turn(
-            bot, event, primary_user_id, group_id, direct=direct, response=response_text,
+            bot, event, primary_user_id, group_id, direct=direct, response=response_text, trace=trace,
             reply_policy=reply_policy, planner_decision=planner_decision, planned_meme=planned_meme,
         )
     except Exception as error:
-        await _report_response_failure(bot, event, primary_user_id, group_id, direct=direct, error=error)
+        await _report_response_failure(bot, event, primary_user_id, group_id, direct=direct, error=error, trace=trace)

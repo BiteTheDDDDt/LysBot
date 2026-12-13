@@ -9,6 +9,7 @@ from nonebot.adapters.onebot.v11 import Bot, MessageSegment
 
 from .models import model_manager
 from .memory import memory_manager
+from .interaction import DecisionTrace, end_wait, track_decision
 from .config import config
 from .utils import clean_response
 from .repeat import repeat_manager
@@ -70,7 +71,7 @@ class ProactiveManager:
         decision: PlannerDecision,
         wait_started_at: Optional[float],
         wait_replans: int,
-    ) -> None:
+    ) -> bool:
         """Schedule one bounded proactive replan while preserving a 120s deadline."""
         loop = asyncio.get_running_loop()
         started_at = wait_started_at if wait_started_at is not None else loop.time()
@@ -84,7 +85,7 @@ class ProactiveManager:
                 f"(elapsed={elapsed:.1f}s replans={wait_replans}/{max_replans})"
             )
             self.cancel_wait(group_id)
-            return
+            return False
 
         delay = min(float(decision.wait_delay_seconds), remaining)
         self.cancel_wait(group_id)
@@ -109,6 +110,7 @@ class ProactiveManager:
                     _wait_replans=wait_replans + 1,
                 )
             except asyncio.CancelledError:
+                await end_wait(f"group_{group_id}", (source_id,), "proactive", decision, "cancelled")
                 logger.debug(f"[主动发言] 群 {group_id} 的 wait 被取消")
                 raise
             finally:
@@ -119,6 +121,7 @@ class ProactiveManager:
             resume(),
             name=f"planner-wait-proactive-{group_id}",
         )
+        return True
 
 
     def mark_just_spoke(self, group_id: int):
@@ -287,10 +290,17 @@ class ProactiveManager:
                             _recorded: bool = False, repeat_candidate: str = "") -> bool:
         if not _deferred and not _recorded:
             self.add_recent_message(group_id, message, user_id, source_id=source_id)
-        return await self._try_proactive(bot, group_id, message, user_id,
-            request_text=message if request_text is None else request_text,
-            source_id=source_id, current_targets=current_targets,
-            _deferred=_deferred, _wait_started_at=_wait_started_at, _wait_replans=_wait_replans, repeat_candidate=repeat_candidate)
+        source_ids = (source_id,) if source_id is not None else ()
+        # The serialized background turn can also be skipped before its body runs.
+        async with track_decision(f"group_{group_id}", source_ids, mode="proactive") as trace:
+            trace.skip("会话正忙或暂不可用")
+            return await self._try_proactive(
+                bot, group_id, message, user_id, trace=trace,
+                request_text=message if request_text is None else request_text,
+                source_id=source_id, current_targets=current_targets,
+                _deferred=_deferred, _wait_started_at=_wait_started_at, _wait_replans=_wait_replans,
+                repeat_candidate=repeat_candidate,
+            )
 
     @serialized_turn(lambda self, bot, group_id, *args, **kwargs: f"group_{group_id}", background=True)
     async def _try_proactive(
@@ -300,6 +310,7 @@ class ProactiveManager:
         message: str,
         user_id: int = 0,
         *,
+        trace: DecisionTrace,
         request_text: str,
         source_id: int | None = None,
         current_targets: tuple[MessageTarget, ...] = (),
@@ -317,20 +328,29 @@ class ProactiveManager:
             user_id: 发送者ID
         """
         if not config.enable_proactive:
+            trace.skip("主动发言未启用")
             return False
 
         if self.is_on_cooldown(group_id):
+            trace.skip("主动发言冷却中")
             return False
-        if not _deferred and (group_id in self._wait_tasks or self.is_on_planner_cooldown(group_id)):
+        if not _deferred and group_id in self._wait_tasks:
+            trace.skip("已有主动发言在等待重规划")
+            return False
+        if not _deferred and self.is_on_planner_cooldown(group_id):
+            trace.skip("主动判断冷却中")
             return False
 
         # Events accumulate in the same recent group context between planner calls.
         recent_context = self.get_recent_messages_text(group_id)
         if not recent_context:
+            trace.skip("没有近期群聊上下文")
             return False
 
         self.set_planner_cooldown(group_id)
         trigger_reason = "Planner wait 延迟重规划" if _deferred else ("复读候选" if repeat_candidate else "近期群聊")
+        run_id = None
+        planner_decision = None
         try:
             logger.info(f"[主动发言] 触发判断: {trigger_reason}, 群: {group_id}")
 
@@ -349,8 +369,10 @@ class ProactiveManager:
                 current_targets=current_targets,
                 current_source_ids=current_source_ids,
             )
+            planner_decision = constrain_plan(planner_decision, PROACTIVE_REPLY)
+            trace.plan(planner_decision)
             if planner_decision.action == "wait":
-                self._schedule_wait_replan(
+                scheduled = self._schedule_wait_replan(
                     bot=bot,
                     group_id=group_id,
                     message=message,
@@ -362,15 +384,21 @@ class ProactiveManager:
                     wait_started_at=_wait_started_at,
                     wait_replans=_wait_replans,
                 )
+                trace.finish("waiting" if scheduled else "not_sent")
                 return False
 
-            planner_decision = constrain_plan(planner_decision, PROACTIVE_REPLY)
             is_worth = planner_decision.should_continue
 
             if planner_decision.action == "repeat" and repeat_candidate:
+                from .delivery import has_message_receipt
+
                 ensure_send_allowed(group_id)
                 repeat_manager.mark_attempted(group_id)
-                await bot.send_group_msg(group_id=group_id, message=MessageSegment.text(repeat_candidate))
+                receipt = await bot.send_group_msg(group_id=group_id, message=MessageSegment.text(repeat_candidate))
+                if has_message_receipt(receipt):
+                    trace.sent(message_ids=(receipt["message_id"],), text=True)
+                else:
+                    trace.finish("unconfirmed")
                 self.mark_just_spoke(group_id)
                 self.set_cooldown(group_id)
                 await memory_manager.add_message(0, "assistant", repeat_candidate, group_id)
@@ -393,8 +421,8 @@ class ProactiveManager:
                     get_last_sent_image,
                     get_last_sent_voice,
                     image_was_sent_this_round,
-                    set_meme_context,
                     set_image_context,
+                    set_meme_context,
                     set_poke_context,
                     set_voice_context,
                     voice_was_sent_this_round,
@@ -414,11 +442,14 @@ class ProactiveManager:
                             return False
                         planner_decision.poke_target_id = "sender"
                         poke_result = await execute_planned_side_effect(planner_decision)
-                        poke_sent = getattr(poke_result, "delivery_status", None) == "sent"
+                        poke_status = getattr(poke_result, "delivery_status", None)
+                        poke_sent = poke_status == "sent"
                         if not poke_sent:
+                            trace.finish("unconfirmed" if poke_status == "unconfirmed" else "failed")
                             logger.warning(f"[主动戳一戳] 未发送 group={group_id}: {poke_result}")
                             return False
                         # The action already happened, even if a later text call fails.
+                        trace.finish("sent", sent_parts=["poke"])
                         self.mark_just_spoke(group_id)
                         self.set_cooldown(group_id)
                         await memory_manager.add_message(
@@ -447,13 +478,16 @@ class ProactiveManager:
                         immediate_media_sent = image_was_sent_this_round() or voice_was_sent_this_round()
 
                     run = getattr(response, "agent_run", None)
+                    run_id = getattr(run, "id", None)
                     requested_image_from = getattr(run, "requested_image_from", None)
                     if immediate_media_sent:
                         media_type = (
                             "image" if image_was_sent_this_round() else "voice"
                         )
-                        image_memory = format_sent_image_for_memory(get_last_sent_image())
-                        voice_memory = format_sent_voice_for_memory(get_last_sent_voice())
+                        image, voice = get_last_sent_image(), get_last_sent_voice()
+                        trace.sent(response, image=image, voice=voice)
+                        image_memory = format_sent_image_for_memory(image)
+                        voice_memory = format_sent_voice_for_memory(voice)
                         followup_text = enforce_reply_budget(clean_response(response or ""), PROACTIVE_REPLY)
                         sent_followup = ""
                         cancelled = None
@@ -467,9 +501,11 @@ class ProactiveManager:
                                 ), bot=bot, group_id=group_id)
                                 sent_followup = followup_text
                                 message_id = _get_event_message_id(receipt)
+                                sent_ids = (message_id,) if message_id is not None else ()
+                                trace.sent(response, message_ids=sent_ids, text=True)
                                 followups.answered(group_id, sent_followup, direct=True,
                                                    requested_image_from=requested_image_from,
-                                                   message_ids=(message_id,) if message_id is not None else ())
+                                                   message_ids=sent_ids)
                             except asyncio.CancelledError as exc:
                                 cancelled = exc
                             except Exception as exc:
@@ -507,6 +543,7 @@ class ProactiveManager:
                         return True
 
                     if not getattr(run, "should_reply", True):
+                        trace.finish("silent", run_id=run_id)
                         return poke_sent
                     if response or planned_meme:
                         # 清理回复内容
@@ -531,6 +568,7 @@ class ProactiveManager:
                             send_text=send_text_reply, group_chat=True,
                             reply_policy=getattr(generated_response, "reply_policy", None) or PROACTIVE_REPLY,
                         )
+                        trace.record_turn(generated_response, sent_turn, sent_ids, planned_meme)
                         if not sent_turn.sent_anything:
                             return poke_sent
 
@@ -554,6 +592,7 @@ class ProactiveManager:
                         )
                         await memory_manager.add_message(0, "assistant", history_text, group_id, model_spec=getattr(generated_response, "model_spec", None) if sent_turn.text_for_memory else None)
                         return True
+                    trace.finish("failed", run_id=run_id)
                     return poke_sent
                 finally:
                     clear_poke_context()
@@ -565,6 +604,13 @@ class ProactiveManager:
 
         except Exception as e:
             import traceback
+
+            from .agent_runner import DeliveryUncertain
+
+            if planner_decision is None:
+                trace.plan(None)
+            else:
+                trace.finish("unconfirmed" if isinstance(e, DeliveryUncertain) else "failed", run_id=run_id)
             error_msg = str(e)
             error_type = type(e).__name__
             stack_trace = traceback.format_exc()

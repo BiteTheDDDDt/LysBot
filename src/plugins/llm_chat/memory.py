@@ -4,6 +4,7 @@ import hashlib
 import asyncio
 import re
 import aiosqlite
+from collections.abc import Iterable
 from typing import Dict, List, Optional
 from dataclasses import dataclass, asdict, replace
 from datetime import date, datetime, timedelta
@@ -19,6 +20,7 @@ from .sqlite_utils import measured_write_lock, SQLITE_WRITE_RETRIES, SQLITE_WRIT
 from .config import config
 from .logging_setup import memory_logger as _log
 from .paths import data_path
+from .text_safety import unicode_safe
 
 LLMMessage = Message
 
@@ -26,6 +28,16 @@ MIGRATION_INSERT_BATCH_SIZE = 200
 IMPORTANT_INFO_RETRY_DELAYS = (60, 300, 900, 1800, 3600)
 IMPORTANT_INFO_WORKER_MAX_SLEEP = 60.0
 MAX_THINKING_MESSAGES = 50
+
+
+def _interaction_json(value: dict | None) -> str | None:
+    if not value:
+        return None
+    try:
+        return unicode_safe(json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
+    except (TypeError, ValueError) as error:
+        _log.warning(f"[messages_detail] 无法序列化互动信息: {type(error).__name__}")
+        return None
 
 
 class FactRecord(tuple):
@@ -188,7 +200,8 @@ class MemoryManager:
         self._important_info_worker_wakeup = asyncio.Event()
         self._closing = False
         self._session_locks: Dict[str, asyncio.Lock] = {}
-        self._pending_details: Dict[str, List[Message]] = {}
+        # Keep interaction evidence on the source row only, outside the prompt cache.
+        self._pending_details: Dict[str, List[tuple[Message, str | None]]] = {}
         self._dirty_sessions: set[str] = set()
         self._summary_tasks: Dict[str, asyncio.Task] = {}
         self._summary_retry_at: Dict[str, float] = {}
@@ -393,7 +406,7 @@ class MemoryManager:
         except Exception:
             pass
         for pending in self._pending_details.values():
-            for message in pending:
+            for message, _ in pending:
                 message.source_id=None
 
     async def _get_db(self) -> aiosqlite.Connection:
@@ -1515,6 +1528,7 @@ class MemoryManager:
         sender_id: Optional[int] = None,
         timestamp: Optional[str] = None,
         model_spec: Optional[str] = None,
+        interaction: dict | None = None,
     ):
         """添加消息到历史"""
         session_id = self._get_session_id(user_id, group_id)
@@ -1534,7 +1548,7 @@ class MemoryManager:
                 model_spec=(model_spec or getattr(content, "model_spec", None)) if role == "assistant" else None,
             )
             messages.append(new_msg)
-            self._pending_details.setdefault(session_id, []).append(new_msg)
+            self._pending_details.setdefault(session_id, []).append((new_msg, _interaction_json(interaction)))
             self._dirty_sessions.add(session_id)
             if is_thinking:
                 self._trim_thinking_messages(session_id)
@@ -1547,8 +1561,42 @@ class MemoryManager:
         self._schedule_summary(session_id)
         return new_msg
 
+    async def record_decision(self, session_id: str, source_ids: Iterable[int | None], decision: dict) -> None:
+        """Attach participation and delivery to the incoming rows without changing their text."""
+        from .conversation import memory_write_allowed
+
+        ids = {i for i in source_ids if isinstance(i, int) and i > 0}
+        payload = _interaction_json(decision)
+        if not ids or not payload:
+            return
+        sql = (
+            "UPDATE messages_detail SET interaction_json=json_set(COALESCE(interaction_json,'{}'),'$.decision',json(?)) "
+            f"WHERE session_id=? AND role='user' AND id IN ({','.join('?' for _ in ids)})"
+        )
+        # A background check can finish after a direct turn has claimed the same source.
+        if decision.get("mode") == "proactive":
+            sql += " AND COALESCE(json_extract(interaction_json,'$.decision.mode'),'proactive')='proactive'"
+        if decision.get("action") == "wait" and decision.get("delivery") == "cancelled":
+            sql += " AND json_extract(interaction_json,'$.decision.delivery')='waiting'"
+        # The source insert already opened the database. Late receipts must not reopen it at shutdown.
+        db = self._db
+        if db is None or not self._db_initialized:
+            return
+        try:
+            async with measured_write_lock(self._write_lock, "memory.record_decision"):
+                if not memory_write_allowed(session_id):
+                    return
+                try:
+                    await db.execute(sql, (payload, session_id, *ids))
+                    await db.commit()
+                except BaseException:
+                    await self._rollback_safely(db)
+                    raise
+        except Exception as error:  # noqa: BLE001 - a receipt write must never trigger a second reply.
+            _log.warning(f"[messages_detail] 互动结果写入失败: {type(error).__name__}")
+
     async def enrich_message(self, user_id: int, message: Message, content: str,
-                             group_id: Optional[int] = None) -> bool:
+                             group_id: Optional[int] = None, *, interaction: dict | None = None) -> bool:
         """Update an existing incoming record without adding a second message.
 
         Source UPDATE triggers rebuild its search projection. A reset/deletion
@@ -1568,6 +1616,9 @@ class MemoryManager:
                 return False
             updated = [replace(m, content=content) if m.source_id == message.source_id else m
                        for m in self._cache.get(session_id, [])]
+            # QQ may resolve a quoted sender after the initial insert or even after a decision.
+            metadata = _interaction_json({k: v for k, v in (interaction or {}).items()
+                                          if k != "decision" and v is not None})
             db = await self._get_db()
             for attempt in range(SQLITE_WRITE_RETRIES):
                 async with measured_write_lock(self._write_lock, "memory.enrich_message"):
@@ -1575,8 +1626,10 @@ class MemoryManager:
                         if not memory_write_allowed(session_id):
                             return False
                         cursor = await db.execute(
-                            "UPDATE messages_detail SET content=? WHERE id=? AND session_id=? AND role='user'",
-                            (content, message.source_id, session_id),
+                            "UPDATE messages_detail SET content=?, interaction_json=CASE WHEN ? IS NULL "
+                            "THEN interaction_json ELSE json_patch(COALESCE(interaction_json,'{}'),?) END "
+                            "WHERE id=? AND session_id=? AND role='user'",
+                            (content, metadata, metadata, message.source_id, session_id),
                         )
                         changed = cursor.rowcount
                         await cursor.close()
@@ -1703,12 +1756,12 @@ class MemoryManager:
     async def _persist_session(self, db, session_id: str, messages: List[Message], compressed_count: int) -> None:
         now = datetime.now().isoformat()
         pending = self._pending_details.get(session_id, [])
-        for message in pending:
+        for message, interaction in pending:
             cursor=await db.execute(
-                "INSERT INTO messages_detail(session_id,role,name,sender_id,content,is_thinking,timestamp,model_spec,self_persona) "
-                "VALUES (?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO messages_detail(session_id,role,name,sender_id,content,is_thinking,timestamp,model_spec,self_persona,interaction_json) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (session_id,message.role,message.name,message.sender_id,message.content,int(message.is_thinking),message.timestamp,message.model_spec,
-                 config.persona_file if message.role == "assistant" and message.model_spec else None),
+                 config.persona_file if message.role == "assistant" and message.model_spec else None, interaction),
             )
             message.source_id=cursor.lastrowid
         await db.execute(

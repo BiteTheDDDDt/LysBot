@@ -12,7 +12,7 @@ from nonebot.adapters.onebot.v11 import Message, MessageSegment
 
 nonebot.init()
 
-from src.plugins.llm_chat import incoming, chat, conversation, followups
+from src.plugins.llm_chat import chat, conversation, followups, incoming, interaction
 from src.plugins.llm_chat.memory import MemoryManager
 
 
@@ -36,6 +36,7 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.manager._closing = True
         self.patches = ExitStack()
         self.patches.enter_context(patch.object(chat, 'memory_manager', self.manager))
+        self.patches.enter_context(patch.object(interaction, 'memory_manager', self.manager))
         self.patches.enter_context(patch.object(chat, 'GroupMessageEvent', FakeGroupEvent))
         self.patches.enter_context(patch.object(conversation, '_closing', False))
         for setting in ('enable_summary', 'enable_important_info', 'enable_group_repeat'):
@@ -87,6 +88,139 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         ) as cursor:
             return await cursor.fetchall()
 
+    async def interaction_for(self, event):
+        async with self.db.execute(
+            "SELECT interaction_json FROM messages_detail WHERE session_id=? AND id=?",
+            (self.session_id, event._llm_memory_source_id),
+        ) as cursor:
+            return json.loads((await cursor.fetchone())[0])
+
+    async def test_native_at_survives_adapter_cleanup_and_silence_without_an_agent_run(self):
+        from nonebot.adapters.onebot.v11.bot import _check_at_me
+        from nonebot.adapters.onebot.v11.event import GroupMessageEvent
+
+        self.patches.enter_context(patch.object(chat, "GroupMessageEvent", GroupMessageEvent))
+        self.bot.self_id = "999"
+        events = []
+        for mid, content in enumerate((MessageSegment.at(999) + Message("行"), Message("好") + MessageSegment.at(999)), 1):
+            event = GroupMessageEvent(
+                time=1792202400 + mid, self_id=999, post_type="message", message_type="group",
+                sub_type="normal", group_id=self.group_id, user_id=123, message_id=-mid,
+                message=content, raw_message=str(content), font=0, sender={"nickname": "成员", "user_id": 123},
+            )
+            _check_at_me(self.bot, event)
+            self.assertTrue(event.to_me)
+            self.assertFalse(any(seg.type == "at" for seg in event.message))
+            await self.spawn_record(event)
+            events.append(event)
+        decision = chat.PlannerDecision(action="silent", reason="对方在收尾")
+        with patch.object(chat.config, "enable_reply_judge", True), \
+             patch.object(chat, "plan_chat_action", AsyncMock(return_value=decision)):
+            await chat.handle_merged_chat(self.bot, self.group_id, [
+                chat.PendingMessage(123, "成员", e.get_plaintext(), e) for e in events
+            ])
+        for event in events:
+            meta = await self.interaction_for(event)
+            self.assertEqual(meta["message_id"], event.message_id)
+            self.assertTrue(meta["directed_to_bot"] and meta["mentioned_bot"])
+            self.assertEqual(meta["mentioned_user_ids"], [999])
+            self.assertEqual(meta["decision"]["delivery"], "silent")
+            self.assertEqual(meta["decision"]["reason"], decision.reason)
+        self.bot.send.assert_not_awaited()
+
+    async def test_meme_only_and_quote_can_be_matched_even_without_text_generation(self):
+        from src.plugins.llm_chat import planner, tools
+        from src.plugins.llm_chat.history_sql import query_history_sql
+
+        event = self.event("笑死")
+        await self.spawn_record(event)
+        decision = chat.PlannerDecision(parts=[planner.ReplyPart("meme", "大笑")], reason="接这个梗")
+        meme = {"message_id": -700, "topic": "大笑"}
+        with (
+            patch.object(chat, "plan_chat_action", AsyncMock(return_value=decision)),
+            patch.object(chat, "build_context_messages", AsyncMock(return_value=[])),
+            patch.object(chat, "prepare_planned_meme", AsyncMock(return_value=meme)),
+            patch.object(chat.model_manager, "run_turn", AsyncMock()) as generate,
+            patch.object(tools, "send_picked_meme", AsyncMock(return_value=tools.ToolDeliveryResult("ok", "sent"))),
+            patch.object(tools, "get_last_sent_meme", return_value=meme),
+        ):
+            await chat.handle_merged_chat(self.bot, self.group_id, [chat.PendingMessage(123, "成员", "笑死", event)])
+        generate.assert_not_awaited()
+        self.assertIsNotNone(followups.quoted_anchor(self.group_id, -700))
+        quote = self.event(MessageSegment.reply(-700) + Message("为什么"), message_id=2, direct=False)
+        self.bot.call_api.return_value = {"sender": {"user_id": 999}, "message": Message("表情")}
+        await self.spawn_record(quote)
+        meta = await self.interaction_for(quote)
+        self.assertTrue(meta["quoted_bot"] and meta["directed_to_bot"])
+        self.assertFalse(meta["mentioned_bot"])
+        result = await query_history_sql(self.manager._db_path, self.session_id,
+            "SELECT decision_json FROM messages, json_each(decision_json, '$.message_ids') r WHERE r.value=:id",
+            {"id": meta["quoted_message_id"]})
+        stored = json.loads(result["rows"][0][0])
+        self.assertEqual((stored["delivery"], stored["sent_parts"], stored["reason"]), ("sent", ["meme"], "接这个梗"))
+        self.assertNotIn("run_id", stored)
+
+    async def test_planner_failure_is_distinct_from_silence_and_only_records_notice_receipt(self):
+        event = self.event("请查一下")
+        await self.spawn_record(event)
+        with patch.object(chat, "plan_chat_action", AsyncMock(side_effect=TimeoutError("private error"))):
+            await chat.handle_merged_chat(self.bot, self.group_id, [chat.PendingMessage(123, "成员", "请查一下", event)])
+        record = (await self.interaction_for(event))["decision"]
+        self.assertEqual((record["delivery"], record["notice_message_id"]), ("failed", 700))
+        self.assertNotIn("private error", str(record))
+        self.assertNotIn("sent_parts", record)
+
+    async def test_passive_wait_is_closed_when_cancelled_or_out_of_replans(self):
+        plan = chat.PlannerDecision(action="wait", wait_seconds=30, reason="还在分段输入")
+        with (
+            patch.object(chat.config, "enable_reply_judge", True),
+            patch.object(chat.config, "planner_wait_max_replans", 2),
+            patch.object(chat, "plan_chat_action", AsyncMock(return_value=plan)),
+        ):
+            event = self.event("等一下")
+            await self.spawn_record(event)
+            batch = [chat.PendingMessage(123, "成员", "等一下", event)]
+            await chat.handle_merged_chat(self.bot, self.group_id, batch)
+            worker = chat.planner_wait_tasks[self.group_id]
+            self.assertEqual((await self.interaction_for(event))["decision"]["delivery"], "waiting")
+            chat._cancel_planner_wait(self.group_id)
+            await asyncio.gather(worker, return_exceptions=True)
+            self.assertEqual((await self.interaction_for(event))["decision"]["delivery"], "cancelled")
+            await chat.handle_merged_chat(self.bot, self.group_id, batch, _wait_replans=2)
+            self.assertEqual((await self.interaction_for(event))["decision"]["delivery"], "not_sent")
+
+    async def test_followup_that_expired_before_replan_does_not_stay_waiting(self):
+        event = self.event("对", direct=False)
+        await self.spawn_record(event)
+        await self.manager.record_decision(self.session_id, [event._llm_memory_source_id],
+                                           {"mode": "followup", "action": "wait", "delivery": "waiting"})
+        batch = [chat.PendingMessage(123, "成员", "对", event)]
+        await chat.handle_merged_chat(self.bot, self.group_id, batch, _wait_replans=1)
+        self.assertEqual((await self.interaction_for(event))["decision"]["delivery"], "skipped")
+
+    async def test_text_decision_follows_delivery_receipt_not_planned_output(self):
+        from src.plugins.llm_chat.models import ChatResponse
+
+        response = ChatResponse("行")
+        with (
+            patch.object(chat, "plan_chat_action", AsyncMock(return_value=chat.PlannerDecision(reason="接一下"))),
+            patch.object(chat, "build_context_messages", AsyncMock(return_value=[])),
+            patch.object(chat.model_manager, "run_turn", AsyncMock(return_value=response)),
+        ):
+            for mid, receipt in enumerate(({"message_id": -400}, {}), 1):
+                event = self.event("好了吗", message_id=mid)
+                await self.spawn_record(event)
+                response.agent_run = SimpleNamespace(id=f"run{mid}", deliver=AsyncMock(return_value=receipt))
+                await chat.handle_merged_chat(self.bot, self.group_id, [chat.PendingMessage(123, "成员", "好了吗", event)])
+                record = (await self.interaction_for(event))["decision"]
+                self.assertEqual(record["run_id"], f"run{mid}")
+                if receipt:
+                    self.assertEqual((record["delivery"], record["sent_parts"], record["message_ids"]),
+                                     ("sent", ["text"], [-400]))
+                else:
+                    self.assertEqual(record["delivery"], "unconfirmed")
+                    self.assertNotIn("sent_parts", record)
+
     async def test_proactive_planner_sees_who_was_asked_to_pass_on_a_task(self):
         from src.plugins.llm_chat import planner, proactive
 
@@ -115,6 +249,9 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         quoted = next(row for row in candidates if row[2] == "quoted")
         self.assertEqual((quoted[0], quoted[3]["text"]), (81, "我明天去找她"))
         self.bot.call_api.assert_awaited_once_with("get_msg", message_id=81)
+        meta = await self.interaction_for(event)
+        self.assertEqual((meta["quoted_message_id"], meta["quoted_user_id"]), (81, 456))
+        self.assertFalse(meta["directed_to_bot"] or meta["mentioned_bot"] or meta["quoted_bot"])
 
     async def test_unreadable_group_image_only_notifies_a_direct_request(self):
         with patch.object(chat, "download_images_as_base64", AsyncMock(return_value=[])), \

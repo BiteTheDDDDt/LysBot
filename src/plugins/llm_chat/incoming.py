@@ -171,7 +171,7 @@ async def _render_mention(bot: Bot, data: dict, budget: _ExpansionBudget) -> str
 
 
 async def _render_current_text(bot: Bot, event: MessageEvent, budget: _ExpansionBudget) -> tuple[str, str]:
-    """Keep mentions in memory; only bot addressing is omitted from the response input."""
+    """Render remaining mentions. Native addressing is recorded from original_message."""
     bot_ids = _message_bot_ids(budget)
     parts, response_parts = [], []
     for segment in as_segment_list(event.message):

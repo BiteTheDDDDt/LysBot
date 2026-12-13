@@ -33,6 +33,7 @@ class HistorySQLTests(unittest.IsolatedAsyncioTestCase):
                     (3,'group_7',202,'乙','user','模型建议','2026-09-10T11:00:00',0),
                     (4,'group_7',101,'甲','assistant','内部思考','2026-09-10T12:00:00',1),
                     (5,'group_8',101,'甲','user','外群秘密','2026-09-10T12:00:00',0);
+                ALTER TABLE messages_detail ADD COLUMN interaction_json TEXT;
                 CREATE TABLE summaries(id INTEGER PRIMARY KEY,session_id TEXT,content TEXT,
                     time_range TEXT,created_at TEXT,provenance_json TEXT);
                 INSERT INTO summaries VALUES(1,'group_7','摘要','九月','2026-09-10','{}');
@@ -202,7 +203,7 @@ class HistorySQLTests(unittest.IsolatedAsyncioTestCase):
         await runner.execute("query_history", arguments, execute)
         self.assertEqual(execute.await_count, 1)
         with closing(sqlite3.connect(self.path)) as db:
-            db.execute("INSERT INTO messages_detail VALUES(6,'group_7',101,'甲','user','新增','2026-09-15',0)")
+            db.execute("INSERT INTO messages_detail VALUES(6,'group_7',101,'甲','user','新增','2026-09-15',0,NULL)")
             db.execute("INSERT INTO kv_meta VALUES('memory_revision:group_7','new')")
             db.commit()
         second = json.loads(await runner.execute("query_history", arguments, execute))

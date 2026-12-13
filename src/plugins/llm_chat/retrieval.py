@@ -965,6 +965,8 @@ class HistorySearch:
                 if not self._support_live(db, row, kind, sid):
                     raise ValueError("supporting_source_deleted_or_changed")
                 item = self._original_item(row, kind, gen, full=True)
+                if kind == "messages" and row["interaction_json"]:
+                    item["interaction"] = json.loads(row["interaction_json"])
                 if anchor:
                     item["relation"] = "anchor" if item["id"] == anchor else "context"
                 start_char = char_offset if index == offset else 0

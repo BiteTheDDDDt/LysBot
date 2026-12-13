@@ -90,6 +90,9 @@ class SearchStorageTests(unittest.IsolatedAsyncioTestCase):
             await runner.start([models.Message(role="user", content="追问")])
             self.assertEqual(runner.request_source_ids, [3])
             await runner.finish("complete")
+            with connect(self.manager._db_path) as db:
+                row = db.execute("SELECT state_json FROM agent_runs WHERE id=?", (runner.id,)).fetchone()
+                self.assertEqual(json.loads(row[0])["request_source_ids"], [3])
         finally:
             tools.clear_poke_context()
 

@@ -205,6 +205,7 @@ async def restore_context(run):
     remaining -= 2  # JSON array brackets.
     target_ids, reason = _targets(run)
     rows = await asyncio.to_thread(_rows, run, cutoff, target_ids)
+    run.unmatched_quote_ids = target_ids if reason == "quoted_by_current_request" else ()
     notes = []
     questions = []
     own_count = 0
@@ -241,6 +242,8 @@ async def restore_context(run):
         if not note or (size := len(_json(note))) > remaining:
             continue
         notes.append(note)
+        if targeted:
+            run.unmatched_quote_ids = ()
         remaining -= size + 1
         if question := state.get("user_question"):
             questions.append(question[:600])

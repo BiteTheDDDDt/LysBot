@@ -119,8 +119,13 @@ FUNCTIONS = frozenset(
 
 SCHEMA = {
     "messages": {
-        "columns": "id INTEGER, source_id TEXT, sender_id TEXT, name TEXT, role TEXT, content TEXT, timestamp TEXT",
-        "meaning": "当前会话原始消息；已排除内部思考。timestamp 为北京时间 ISO 文本。",
+        "columns": "id INTEGER, source_id TEXT, sender_id TEXT, name TEXT, role TEXT, content TEXT, timestamp TEXT, "
+        "qq_message_id INTEGER, mentioned_user_ids TEXT, quoted_message_id INTEGER, quoted_user_id INTEGER, "
+        "mentioned_bot INTEGER, quoted_bot INTEGER, directed_to_bot INTEGER, decision_json TEXT",
+        "meaning": "当前会话原始消息，已排除内部思考。timestamp 为北京时间 ISO 文本。"
+        "mentioned_user_ids 是原生 @ 的 QQ 号数组，mentioned_bot 是 @ 我，quoted_bot 是引用我，directed_to_bot 是当时是否指向我。"
+        "decision_json 记录参与方式 mode、动作 action、理由 reason、计划 parts、投递 delivery、实际 sent_parts、回执 message_ids。"
+        "缺记录表示未知。",
     },
     "summaries": {
         "columns": "id INTEGER, source_id TEXT, content TEXT, time_range TEXT, created_at TEXT, provenance_json TEXT",
@@ -152,6 +157,8 @@ def describe():
             "SELECT sender_id, count(*) AS n, count(DISTINCT date(timestamp)) AS active_days FROM messages GROUP BY sender_id ORDER BY n DESC",
             "WITH ranked AS (SELECT source_id, sender_id, content, timestamp, row_number() OVER (PARTITION BY sender_id ORDER BY timestamp DESC,id DESC) AS rn FROM messages WHERE content LIKE :topic) SELECT * FROM ranked WHERE rn<=2",
             "SELECT m.source_id, m.content, f.source_id AS fact_source FROM messages m JOIN facts f ON m.sender_id=f.user_id WHERE f.info_type=:kind AND m.timestamp>=:since LIMIT 20",
+            ("SELECT m.source_id,m.decision_json FROM messages m,json_each(m.decision_json,'$.message_ids') r "
+             "WHERE CAST(r.value AS TEXT)=CAST(:reply_id AS TEXT)"),
         ],
         limits={"sql_seconds": SQL_TIMEOUT, "max_rows": 100, "output_chars": OUTPUT_CHARS},
         guidance="SQL 只访问上述当前会话视图。语义近义查询先用 recall_history，再按 id 或 source_id 精查。SQL 结果不等于原文核验，具体断言用 source_id 调 read_history。长结果加 WHERE/ORDER BY/LIMIT，翻页需自行写稳定排序及条件。",
@@ -189,7 +196,16 @@ def _views(db, sid, gen, sql):
     definitions = {
         "messages": (
             "messages_detail",
-            f"id, 'h:{gen}:messages:'||id AS source_id, CAST(sender_id AS TEXT) AS sender_id, name, role, content, timestamp",
+            f"""id, 'h:{gen}:messages:'||id AS source_id, CAST(sender_id AS TEXT) AS sender_id,
+            name, role, content, timestamp,
+            json_extract(interaction_json, '$.message_id') AS qq_message_id,
+            json_extract(interaction_json, '$.mentioned_user_ids') AS mentioned_user_ids,
+            json_extract(interaction_json, '$.quoted_message_id') AS quoted_message_id,
+            json_extract(interaction_json, '$.quoted_user_id') AS quoted_user_id,
+            json_extract(interaction_json, '$.mentioned_bot') AS mentioned_bot,
+            json_extract(interaction_json, '$.quoted_bot') AS quoted_bot,
+            json_extract(interaction_json, '$.directed_to_bot') AS directed_to_bot,
+            json_extract(interaction_json, '$.decision') AS decision_json""",
             " AND COALESCE(is_thinking,0)=0",
         ),
         "summaries": (

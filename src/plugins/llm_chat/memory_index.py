@@ -138,9 +138,14 @@ async def install_schema(db) -> None:
                 INSERT INTO kv_meta(key,value) VALUES('memory_mutation:'||{row}.session_id,'1')
                 ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1;
             """ if operation != "INSERT" else ""
+            # Interaction receipts do not change searchable text or its provenance.
+            event = operation
+            if kind == "messages" and operation == "UPDATE":
+                event = ("UPDATE OF id,session_id,role,name,sender_id,content,is_thinking,"
+                         "timestamp,model_spec,self_persona,self_quote")
             await db.execute(f"DROP TRIGGER IF EXISTS search_{kind}_{operation.lower()}")
             await db.execute(f"""CREATE TRIGGER search_{kind}_{operation.lower()}
-                AFTER {operation} ON {table} BEGIN
+                AFTER {event} ON {table} BEGIN
                 INSERT INTO kv_meta(key,value) VALUES('memory_revision:'||{row}.session_id,'1')
                 ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1;
                 {mutation}

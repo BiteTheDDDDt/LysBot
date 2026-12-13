@@ -200,7 +200,7 @@ READ_HISTORY_TOOL = {
     "type": "function",
     "function": {
         "name": "read_history",
-        "description": "按 ID 读原文和来源链，用 anchor_id 展开前后对话。",
+        "description": "按 ID 读原文和来源链，interaction 含原生 @、引用、参与决策与投递记录。用 anchor_id 展开前后对话。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -239,7 +239,9 @@ QUERY_HISTORY_TOOL = {
     "function": {
         "name": "query_history",
         "description": "自主写只读 SQLite，支持 JOIN、CTE、窗口函数和 JSON，限当前会话。"
-        "messages(id,source_id,sender_id,name,role,content,timestamp)，summaries 和 facts 详见空查询。"
+        "messages(id,source_id,sender_id,name,role,content,timestamp,qq_message_id,mentioned_user_ids,"
+        "quoted_message_id,quoted_user_id,mentioned_bot,quoted_bot,directed_to_bot,decision_json)，summaries 和 facts 详见空查询。"
+        "查我为何回应或沉默，看当时消息的 decision_json 和实际投递，缺记录表示未知。"
         "返回 columns+rows，选 source_id 可附最多 8 条原文片段，更多用 read_history。错误可修正重查。",
         "parameters": {
             "type": "object",
@@ -266,7 +268,7 @@ MEMORY_TOOLS = [
         "type": "function",
         "function": {
             "name": "inspect_memory",
-            "description": "用 run_id 展开近期研究依据，无需重新检索。追问刚才的回答可留空。owner_id 查个人记忆与变更，旧记录仅供审计。",
+            "description": "用 run_id 展开近期回答的触发消息和研究依据，追问刚才的回答可留空。无回答记录时用 query_history。owner_id 查个人记忆与变更，旧记录仅供审计。",
             "parameters": {
                 "type": "object",
                 "properties": {"owner_id": {"type": "integer"}, "run_id": {"type": "string"}},

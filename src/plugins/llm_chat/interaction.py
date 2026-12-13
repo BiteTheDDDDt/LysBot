@@ -1,0 +1,101 @@
+"""A compact, source-scoped record of participation, separate from the chat transcript."""
+import asyncio
+from contextlib import asynccontextmanager
+
+from .memory import memory_manager
+
+
+class DecisionTrace:
+    def __init__(self, session_id, source_ids, *, mode):
+        self.session_id = session_id
+        self.source_ids = source_ids
+        self.data = {"mode": mode, "delivery": "skipped"}
+
+    def skip(self, reason):
+        self.data.update(delivery="skipped", reason=reason)
+
+    def failure(self, reason, notice_id=None):
+        self.finish("failed")
+        self.data["failure"] = reason
+        if notice_id is not None:
+            self.data["notice_message_id"] = notice_id
+
+    def side_effect(self, result):
+        if self.data.get("action") == "poke":
+            status = getattr(result, "delivery_status", "failed")
+            self.finish(status, sent_parts=["poke"] if status == "sent" else [])
+
+    def plan(self, decision):
+        if decision is None:
+            self.data.update(delivery="failed", reason="参与规划失败")
+            return
+        self.data.update(action=decision.action, reason=decision.reason[:240],
+                         parts=[part.type for part in decision.parts],
+                         delivery="not_sent" if decision.should_continue else "silent")
+        if decision.action == "wait":
+            self.finish("waiting")
+
+    def finish(self, delivery, *, run_id=None, message_ids=(), sent_parts=()):
+        # A failed follow-up or bookkeeping step cannot undo an earlier send.
+        if sent_parts or self.data["delivery"] not in ("sent", "unconfirmed", "failed"):
+            self.data["delivery"] = delivery
+        if run_id:
+            self.data["run_id"] = run_id
+        for key, values in (("message_ids", message_ids), ("sent_parts", sent_parts)):
+            if values:
+                self.data[key] = list(dict.fromkeys((*self.data.get(key, ()), *values)))
+
+    def sent(self, response=None, *, message_ids=(), text=False, meme=None, image=None, voice=None):
+        ids, parts = list(message_ids), []
+        status = "sent"
+        for kind, receipt in (("meme", meme), ("image", image), ("voice", voice)):
+            if receipt:
+                if receipt.get("delivery_status") == "unconfirmed":
+                    status = "unconfirmed"
+                    self.data.setdefault("unconfirmed_parts", []).append(kind)
+                    continue
+                parts.append(kind)
+                if receipt.get("message_id") is not None:
+                    ids.append(receipt["message_id"])
+        if text:
+            parts.append("text")
+        self.finish(status, run_id=getattr(getattr(response, "agent_run", None), "id", None),
+                    message_ids=ids, sent_parts=parts)
+
+    def record_turn(self, response, turn, message_ids, planned_meme):
+        from .tools import meme_was_sent_this_round
+
+        run_id = getattr(getattr(response, "agent_run", None), "id", None)
+        if not turn.sent_meme and meme_was_sent_this_round():
+            self.data["unconfirmed_parts"] = ["meme"]
+            self.finish("unconfirmed", run_id=run_id)
+        elif planned_meme and not turn.sent_meme and not turn.sent_anything:
+            self.failure("表情包未能发送")
+        if turn.sent_anything:
+            self.sent(response, message_ids=message_ids, text=bool(turn.sent_texts), meme=turn.sent_meme)
+
+    async def save(self):
+        if self.source_ids:
+            await memory_manager.record_decision(self.session_id, self.source_ids, self.data)
+
+
+async def end_wait(session_id, source_ids, mode, decision, delivery):
+    trace = DecisionTrace(session_id, source_ids, mode=mode)
+    trace.plan(decision)
+    trace.finish(delivery)
+    await trace.save()
+
+
+@asynccontextmanager
+async def track_decision(session_id, source_ids, *, mode):
+    trace = DecisionTrace(session_id, source_ids, mode=mode)
+    try:
+        yield trace
+    except asyncio.CancelledError:
+        trace.finish("cancelled")
+        raise
+    except Exception:
+        trace.finish("failed")
+        raise
+    finally:
+        await trace.save()

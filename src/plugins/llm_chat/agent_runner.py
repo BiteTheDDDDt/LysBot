@@ -143,6 +143,7 @@ class AgentRunner:
         self.working_context = ""
         self.context_questions: list[str] = []
         self.injected_memories = []
+        self.request_source_ids = []
         self.memory_correction_epoch = ""
         self.api_errors = []
         self.progress_callback = None
@@ -158,7 +159,6 @@ class AgentRunner:
         request = current_user_message(messages)
         self.injected_memories = [ref for m in messages for ref in (getattr(m, "memory_refs", None) or [])
                                   if ref.get("id", "") in m.content]
-        self.request_source_ids = []
         self.requester_id = context.get("user_id") or (request.sender_id if request else None)
         if self.memory_path and self.session_id != "_unknown_":
             from .memory_index import connect, generation
@@ -273,6 +273,7 @@ class AgentRunner:
             "response_mode": self.response_mode,
             "planning_result": self.planning_result,
             "should_reply": self.should_reply,
+            "request_source_ids": self.request_source_ids,
             "reply_requirements": self.reply_requirements,
             "reply_mode": self.reply_mode,
             "answer_draft": self.answer_draft,
@@ -649,7 +650,9 @@ class AgentRunner:
                 result = json.dumps({**data, "items": items}, ensure_ascii=False, separators=(",", ":"))
             if data.get("status") not in {"unavailable", "invalid_arguments"}:
                 self.cache[key] = str(result)
-            added = bool(name == "inspect_memory" and (data.get("research") or {}).get("sources"))
+            added = bool(name == "inspect_memory" and (
+                data.get("request_interactions") or (data.get("research") or {}).get("sources")
+            ))
             for item in data.get("items", []):
                 if isinstance(item, dict) and item.get("id"):
                     prior = self.evidence.get(item["id"])
