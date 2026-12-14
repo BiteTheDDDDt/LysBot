@@ -354,6 +354,8 @@ class ModelManager:
                     session_id=session_id,
                 )
                 if idx > 0:
+                    # The effective chain already includes any per-session override.
+                    resp.candidate_count = len(candidates)
                     log.warning(
                         f"[fallback] role={role or '-'} 主 {primary} 失败, "
                         f"成功落在 {spec} (尝试#{idx})"

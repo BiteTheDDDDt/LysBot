@@ -378,6 +378,24 @@ def group_bot_ids(self_id):
     return (current,) if current else ()
 
 
+def status_accounts(self_id, group_id=None) -> list[dict]:
+    """Read the account monitor's latest state for this conversation without probing QQ."""
+    now = int(time.time())
+    rows = []
+    for key in group_bot_ids(self_id):
+        status = accounts.status(key)
+        groups = accounts.memberships.get(key)
+        speech = accounts.speech.get(f"{key}:{group_id}") if group_id is not None else None
+        rows.append({
+            "suffix": key[-4:],
+            "status": status.value,
+            "serving": status == AccountStatus.ONLINE and accounts.owns(key, group_id),
+            "member": int(group_id) in groups if group_id is not None and groups is not None else None,
+            "muted": bool(speech and speech.muted(now)),
+        })
+    return rows
+
+
 def group_service_bots():
     return {key: bot for key, bot in get_bots().items() if accounts.is_online(bot)
             and (not accounts.enabled or key in (accounts.primary, accounts.standby))}

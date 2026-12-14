@@ -39,7 +39,13 @@ MODEL_FALLBACK="google:gemini-3.5-flash-lite | openrouter:nvidia/nemotron-3-ultr
 
 完整多模型组合见 [.env.models.example](../.env.models.example)：GPT 用于 planner，多 provider chat 按顺序回退，识图也配置多个候选，TTS 单独使用 Google。示例只包含模型路由，需要与 [.env.example](../.env.example) 的 QQ 配置及 provider 凭据合并使用。
 
-修改 `.env` 后用 `docker compose up -d --force-recreate bot` 应用，再在 QQ 用 `/status` 检查实际角色链。`/model` 只临时覆盖当前会话的聊天模型，不替代持久配置。
+修改 `.env` 后用 `docker compose up -d --force-recreate bot` 应用，再在 QQ 用 `/status` 查看模型回退图。`/model` 只临时覆盖当前会话的聊天模型，不替代持久配置。
+
+`/status` 按当前群或私聊显示账号分工。最近成功链路取自本会话近 24 小时内收到 QQ 发送回执的一轮文字回复，展示该轮实际执行规划和生成文字的模型。缺少同轮记录时省略这块。
+
+下方统计覆盖全局近 24 小时。各行从左至右为首选、角色备用和全局备用，重复配置各占一位。紫色区域对应 `MODEL_FALLBACK`，下方按顺序列出各全局备用模型跨用途的最近结果。搜索、识图、生图和语音不接全局备用。
+
+每个点独立显示该位置和模型最近一次调用结果，正在冷却时优先显示冷却。不同位置可以来自不同请求。最近成功一栏保留最近一次成功命中的模型和时间，曾经成功的模型之后也可能失败。配置变化后只统计仍匹配当前位置的记录。
 
 ## 人设和群聊行为
 

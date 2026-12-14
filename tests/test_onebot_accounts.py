@@ -13,7 +13,7 @@ from nonebot.exception import IgnoredException
 from lysbot import get_service_bot
 from src.onebot_accounts import (
     Accounts, AccountAdapter, account_events, active_bots, group_is_muted, group_mute_context,
-    owned_group_lists,
+    owned_group_lists, status_accounts,
 )
 
 
@@ -75,6 +75,50 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
                         await self.adapter._call_api(bot, api, **params)
                     self.wire.assert_not_awaited()
                 self.wire.reset_mock()
+
+    async def test_status_shows_group_owner_and_mute_separately_without_probes(self):
+        await self.accounts.observe(self.bots, 0)
+        self.accounts.group_notice(self.main, mute(int(time.time()), target=22))
+        self.assertEqual(status_accounts(22, 3), [
+            {"suffix": "11", "status": "online", "serving": False, "member": False, "muted": False},
+            {"suffix": "22", "status": "online", "serving": True, "member": True, "muted": False},
+        ])
+        main, spare = status_accounts(11, 2)
+        self.assertTrue(main["serving"] and not main["muted"])
+        self.assertTrue(spare["member"] and spare["muted"] and not spare["serving"])
+        private = status_accounts(11)
+        self.assertTrue(all(row["member"] is None and not row["muted"] for row in private))
+        self.assertEqual([row["serving"] for row in private], [True, False])
+        for bot in self.bots.values():
+            bot.get_status.assert_awaited_once()
+            bot.get_group_list.assert_awaited_once()
+
+    async def test_status_never_marks_an_unavailable_account_as_serving(self):
+        self.assertEqual([row["status"] for row in status_accounts(11)], ["unknown", "unknown"])
+        await self.accounts.observe(self.bots, 0)
+        self.main.get_status.return_value = {"online": True, "good": False}
+        await self.accounts.observe(self.bots, 1)
+        self.assertEqual(status_accounts(11)[0]["status"], "degraded")
+        self.assertFalse(any(row["serving"] for row in status_accounts(11)))
+        self.main.get_status.return_value = {"online": False}
+        await self.accounts.observe(self.bots, 2)
+        self.assertEqual(status_accounts(11)[0]["status"], "offline")
+        self.assertFalse(any(row["serving"] for row in status_accounts(11)))
+        await self.accounts.observe(self.bots, 92)
+        self.assertEqual([row["serving"] for row in status_accounts(22)], [False, True])
+        self.accounts.forced_offline("22")
+        self.assertEqual(status_accounts(22)[1]["status"], "blocked")
+        self.assertFalse(any(row["serving"] for row in status_accounts(22)))
+
+    async def test_single_account_status_masks_id_and_keeps_unknown_membership(self):
+        bot = make_bot("123456789", [2])
+        self.accounts = Accounts("", "", self.path)
+        self.bots = {bot.self_id: bot}
+        self.bind_accounts()
+        await self.accounts.observe(self.bots, 0)
+        self.assertEqual(status_accounts(123456789, 2), [
+            {"suffix": "6789", "status": "online", "serving": True, "member": None, "muted": False},
+        ])
 
     async def test_offline_or_unknown_stops_group_private_background_and_extension_sends(self):
         await self.accounts.observe(self.bots, 0)

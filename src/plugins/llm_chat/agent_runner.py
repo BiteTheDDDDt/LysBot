@@ -121,6 +121,7 @@ class AgentRunner:
         self.memory_generation = None
         self.requester_id = None
         self.final_answer = None
+        self.model_path = None
         self.outcomes = {}
         self.step_metrics = []
         self._context_sections = {}
@@ -328,6 +329,7 @@ class AgentRunner:
                 cited_tokens.update(verdict["evidence_ids"])
             self.final_answer = {
                 "answer": str(answer),
+                "model_path": self.model_path,
                 "evidence_ids": list(dict.fromkeys(
                     ref for key, value in self.evidence.items()
                     if value.get("read_state") in {"original", "native_search"}
@@ -377,6 +379,9 @@ class AgentRunner:
             await self.checkpoint()
             raise DeliveryUncertain("QQ 未返回消息编号，投递结果未知")
         self.actions[key].update(status="sent", receipt=receipt)
+        if self.final_answer and self.model_path:
+            # A progress receipt before finish() is not delivery of the final response.
+            self.final_answer.setdefault("delivered_at", time.time())
         await self.checkpoint()
         return receipt
 

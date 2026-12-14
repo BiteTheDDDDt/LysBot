@@ -280,5 +280,13 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
                                              or rendered.startswith(("{", "[", "```")))
     if invalid_explanation:
         raise ValueError("chat 未生成可投递的媒体失败说明")
+    # Keep the two selected models together. Concurrent calls cannot be paired by time.
+    if rendered and getattr(plan, "model_spec", None) and getattr(result, "model_spec", None):
+        runner.model_path = []
+        for step in (plan, result):
+            stage = {"spec": step.model_spec, "attempt": step.fallback_attempt}
+            if count := getattr(step, "candidate_count", None):
+                stage["count"] = count
+            runner.model_path.append(stage)
     result.usage = _add_usage(getattr(plan, "usage", None) or {}, render_usage or {})
     return result

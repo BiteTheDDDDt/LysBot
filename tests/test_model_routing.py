@@ -9,7 +9,6 @@ nonebot.init()
 
 from model_env import TEST_MODEL_ENV
 from src.plugins.llm_chat import commands, models, roles
-from src.plugins.llm_chat.config import config
 
 
 class ModelRoutingTests(unittest.TestCase):
@@ -244,24 +243,27 @@ class RoutingExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kwargs['reply_policy'].scene, 'jrrp')
         self.assertIsNone(kwargs.get('model'))
 
-    async def test_status_command_displays_the_new_configuration(self):
-        from src.plugins.llm_chat import card_renderer
+    async def test_status_is_one_image_without_loading_history(self):
+        from src.plugins.llm_chat import status, status_card
 
-        event = SimpleNamespace(user_id=123)
+        event = SimpleNamespace(user_id=123, self_id=12345678)
         with (
             patch.dict(os.environ, TEST_MODEL_ENV, clear=True),
-            patch.object(commands.memory_manager, 'get_history', AsyncMock(return_value=[])),
+            patch.object(commands.memory_manager, 'get_history', AsyncMock()) as history,
             patch.object(commands.memory_manager, 'get_session_model', return_value='openai:chat-override'),
-            patch.object(card_renderer, 'render_command_pages', wraps=card_renderer.render_command_pages) as render,
-            patch.object(commands.status_cmd, 'send', AsyncMock()),
+            patch.object(status.usage_db, 'recent_candidates', AsyncMock(return_value=[])),
+            patch.object(status, 'last_reply_path', AsyncMock(return_value=None)),
+            patch.object(status_card, 'render_status_card', wraps=status_card.render_status_card) as render,
+            patch.object(commands.status_cmd, 'send', AsyncMock()) as send,
             patch.object(commands.status_cmd, 'finish', AsyncMock()) as finish,
         ):
             await commands.handle_status(event)
+        history.assert_not_awaited()
+        send.assert_not_awaited()
+        finish.assert_awaited_once()
         self.assertEqual(finish.await_args.args[0].type, 'image')
-        title, text = render.call_args.args
-        self.assertEqual(title, '系统状态')
-        self.assertIn('openai:chat-override', text)
-        self.assertIn('MODEL_GENERAL', text)
-        self.assertNotIn('MODEL_IMAGE_DRIVER', text)
-        self.assertNotIn('绘图外层调用', text)
-        self.assertNotIn('ROLE_APOLOGY', text)
+        snapshot = render.call_args.args[0]
+        self.assertEqual(snapshot["override"], "openai:chat-override")
+        self.assertEqual(snapshot["accounts"][0]["suffix"], "5678")
+        self.assertNotIn("12345678", str(snapshot))
+        self.assertNotIn("MODEL_", str(snapshot))

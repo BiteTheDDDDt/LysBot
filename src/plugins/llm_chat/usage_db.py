@@ -175,6 +175,22 @@ def _since_iso(window: str) -> Optional[str]:
     return None
 
 
+async def recent_candidates(since: datetime) -> list[tuple]:
+    """Latest success and failure per exact candidate, newest first, across sessions."""
+    db = await _get_db()
+    async with db.execute("""
+        WITH ranked AS (
+            SELECT role, spec, fallback_attempt, success, ts, id,
+                   row_number() OVER (
+                       PARTITION BY role, spec, fallback_attempt, success ORDER BY ts DESC, id DESC
+                   ) AS n
+            FROM llm_usage WHERE ts >= ?
+        )
+        SELECT role, spec, fallback_attempt, success, ts FROM ranked WHERE n=1 ORDER BY ts DESC, id DESC
+    """, (since.isoformat(),)) as cursor:
+        return await cursor.fetchall()
+
+
 async def _query(where_clauses: list[str], params: list, since_iso: Optional[str]) -> Dict[str, Any]:
     """聚合查询：返回 totals / by_provider / by_model / by_spec / by_role。"""
     db = await _get_db()

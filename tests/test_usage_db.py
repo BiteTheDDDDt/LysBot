@@ -50,6 +50,34 @@ class UsageDatabaseTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await usage_db.query_session("group_123", start=datetime(2026, 10, 20))
 
+    async def test_recent_candidates_keep_each_position_and_outcome_across_sessions(self):
+        db = await usage_db._get_db()
+        start = datetime(2026, 10, 20)  # noqa: DTZ001 - llm_usage stores local wall time.
+        first = start.isoformat()
+        last = "2026-10-20T00:00:30"
+        await db.executemany(
+            "INSERT INTO llm_usage(ts,session_id,role,spec,provider,model_id,fallback_attempt,success) "
+            "VALUES(?,?,?,?,'test','model',?,?)",
+            [
+                ("2026-10-19T23:59:59", "group_1", "chat", "test:expired", 0, 1),
+                (first, "group_1", "planner", "test:model", 0, 1),
+                (first, "group_1", "chat", "test:model", 0, 0),
+                (first, "group_1", "chat", "test:model", 0, 1),
+                (last, "group_2", "chat", "test:model", 0, 0),
+                (last, "group_2", "chat", "test:model", 2, 1),
+                (last, "group_2", "chat", "test:model", 0, 1),
+                (first, "group_2", "chat", "test:other", 0, 1),
+            ],
+        )
+        await db.commit()
+        self.assertEqual(await usage_db.recent_candidates(start), [
+            ("chat", "test:model", 0, 1, last),
+            ("chat", "test:model", 2, 1, last),
+            ("chat", "test:model", 0, 0, last),
+            ("chat", "test:other", 0, 1, first),
+            ("planner", "test:model", 0, 1, first),
+        ])
+
     async def test_missing_usage_is_distinct_from_measured_zero_in_all_aggregates(self):
         for usage, success in (
             (None, True), (None, False),

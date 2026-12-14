@@ -15,7 +15,7 @@ from datetime import datetime
 
 from .models import model_manager, Message as LLMMessage
 from .memory import memory_manager
-from .config import config, SYSTEM_PROMPT, PERSONA
+from .config import config, PERSONA
 from .proactive import proactive_manager
 from . import usage_db
 from .conversation import serialized_turn, session_key
@@ -263,74 +263,14 @@ status_cmd = on_command("status", aliases={"状态"}, priority=1, block=True, pe
 
 @status_cmd.handle()
 async def handle_status(event: MessageEvent):
-    """显示状态信息"""
-    user_id = event.user_id
+    """Show the current account assignment and observed model outcomes."""
+    from .status import status_snapshot
+    from .status_card import render_status_card
+
     group_id = event.group_id if isinstance(event, GroupMessageEvent) else None
-
-    # 群聊使用 user_id=0
-    session_model = memory_manager.get_session_model(0 if group_id else user_id, group_id)
-    default_model = model_manager.current_model
-
-    history = await memory_manager.get_history(0 if group_id else user_id, group_id)
-
-    from .providers import configured_providers
-    from .roles import MODEL_GROUPS, all_roles, model_config_status
-
-    dn = model_manager.get_model_display_name
-    chat_line = (
-        f"{dn(session_model)} (会话覆盖，默认: {dn(default_model)})"
-        if session_model else dn(default_model)
-    )
-    providers_line = ", ".join(configured_providers())
-    role_block = model_config_status()
-    config_count = sum(len(group_roles) for _, group_roles in MODEL_GROUPS)
-
-    status_text = f"""━━ 模型配置 ━━
-• 💬 当前聊天: {chat_line}
-• 🔌 已配置 provider: {providers_line}
-
-━━ 分层模型配置（主→回退）━━
-{role_block}
-通用任务：简报、新闻选题、关键词、情绪分析；人品评语走 planner → chat；生图直接调用图片模型
-
-━━ 记忆状态 ━━
-• 历史消息: {len(history)} / {config.max_history_messages}
-• 摘要压缩: {"开启" if config.enable_summary else "关闭"} (阈值: {config.summary_threshold})
-• 重要信息: {"开启" if config.enable_important_info else "关闭"}"""
-
-    # --- 群聊专属状态 ---
-    if group_id:
-        # 主动发言
-        proactive_status = "开启" if config.enable_proactive else "关闭"
-        cooldown_status = "冷却中" if proactive_manager.is_on_cooldown(group_id) else "就绪"
-
-        status_text += f"""
-
-━━ 群聊状态 ━━
-• 主动发言: {proactive_status} ({cooldown_status})
-• 消息聚合: 安静 {config.aggregation_window}s 或首条入队后 {config.aggregation_max_wait_seconds:g}s 处理
-• 每日简报: {"开启" if config.enable_daily_briefing else "关闭"} ({config.briefing_time})
-• 新闻播报: {"开启" if config.enable_daily_news_broadcast else "关闭"} ({config.news_broadcast_time})"""
-
-    status_text += f"""
-
-━━ 状态汇总 ━━
-• 配置项: {config_count} 个（覆盖 {len(all_roles())} 个模型用途）
-• 缓存的 adapter: {len(model_manager._adapters)}"""
-
-    from .conversation import task_snapshot
-    work = task_snapshot()
-    activities = [row for row in work["activities"] if row["kind"] in {"turn", "operation", "scheduled"}]
-    parents = {row["parent_id"] for row in work["activities"]}
-    activities = [row for row in activities if row["id"] not in parents]
-    status_text += f"\n\n━━ 执行中的工作 ━━\n• 已跟踪任务: {work['task_count']} 个"
-    for row in activities[:8]:
-        scope = row["session_id"] or "定时任务"
-        phase = {"queued": "排队", "running": "执行", "cleaning": "清理"}.get(row.get("phase"), "执行")
-        status_text += f"\n• {row['name']} · {scope} · {phase} {row['elapsed_seconds']:.0f}秒"
-    if len(activities) > 8:
-        status_text += f"\n• 其余 {len(activities) - 8} 项见健康状态记录"
-    await _finish_card(status_cmd, "系统状态", status_text)
+    snapshot = await status_snapshot(event.self_id, event.user_id, group_id)
+    png = await asyncio.to_thread(render_status_card, snapshot)
+    await status_cmd.finish(MessageSegment.image(png))
 
 
 # 查看摘要命令 - 仅超级用户
