@@ -97,7 +97,7 @@ def render_document(document: CardDocument) -> Image.Image:
     for text in subtitles:
         draw.text((SVG_HORIZONTAL_PADDING, y), text, font=_get_font(26), fill=TEXT_SECONDARY)
         y += 32
-    _draw_accent_rule(draw, y + 4)
+    _draw_accent_rule(image, y + 4)
     y += 16
     for text in activity:
         draw.text((SVG_HORIZONTAL_PADDING, y), text, font=_get_font(20), fill=TEXT_ACCENT)
@@ -108,7 +108,7 @@ def render_document(document: CardDocument) -> Image.Image:
         draw = ImageDraw.Draw(image)
         if headings:
             _draw_pill(
-                draw,
+                image,
                 (text_left, y + PANEL_TOP + 2),
                 f"{index:02d}",
                 _get_font(17, True),
@@ -261,6 +261,58 @@ def _get_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFo
     return ImageFont.load_default()
 
 
+@lru_cache(maxsize=16)
+def _rounded_corners(radius: int):
+    """Only the four corners need supersampling, even on very tall panels."""
+    diameter = radius * 2
+    size = diameter * 4
+    disk = Image.new("L", (size, size))
+    ImageDraw.Draw(disk).ellipse((0, 0, size - 1, size - 1), fill=255)
+    disk = disk.resize((diameter, diameter), Image.Resampling.LANCZOS)
+    return tuple(disk.crop((x, y, x + radius, y + radius))
+                 for y in (0, radius) for x in (0, radius))
+
+
+def rounded_mask(size, radius):
+    width, height = size
+    radius = min(radius, width // 2, height // 2)
+    mask = Image.new("L", size, 255)
+    if radius > 0:
+        positions = ((x, y) for y in (0, height - radius) for x in (0, width - radius))
+        for corner, position in zip(_rounded_corners(radius), positions):
+            mask.paste(corner, position)
+    return mask
+
+
+def rounded_box(image, box, radius, fill, *, outline=None, width=1):
+    """Draw a filled, antialiased box using Pillow's exclusive paste bounds."""
+    left, top, right, bottom = box
+    if outline:
+        image.paste(outline, box, rounded_mask((right - left, bottom - top), radius))
+        left, top, right, bottom = left + width, top + width, right - width, bottom - width
+        radius -= width
+    mask = rounded_mask((right - left, bottom - top), radius)
+    image.paste(fill, (left, top, right, bottom), mask)
+
+
+@lru_cache(maxsize=1)
+def _paper_facets():
+    # Repeat the same small tile instead of allocating a second full-page image.
+    scale = 3
+    tile = Image.new("RGBA", (304 * scale, 400 * scale))
+    draw = ImageDraw.Draw(tile)
+    draw.polygon([(0, 0), (255 * scale, 65 * scale), (170 * scale, 360 * scale)],
+                 fill=(255, 255, 255, 65), outline=(255, 255, 255, 150), width=2 * scale)
+    draw.polygon([(255 * scale, 65 * scale), (300 * scale, 300 * scale), (170 * scale, 360 * scale)],
+                 fill=(116, 191, 198, 35))
+    for x, y in [(40, 95), (210, 390)]:
+        draw.polygon([((x + dx) * scale, (y + dy) * scale)
+                      for dx, dy in [(0, -8), (1.5, -1.5), (7, 0), (1.5, 1.5),
+                                     (0, 8), (-1.5, 1.5), (-7, 0), (-1.5, -1.5)]],
+                     fill=(255, 255, 255, 220))
+    return tile.resize((304, 400), Image.Resampling.LANCZOS)
+
+
 def _paint_editorial_background(total_height: int) -> Image.Image:
     """Low-resolution aurora light, enlarged once; deterministic and inexpensive."""
     width, height = SVG_WIDTH // 4, max(1, total_height // 4)
@@ -278,17 +330,9 @@ def _paint_editorial_background(total_height: int) -> Image.Image:
         gd.ellipse((x, y, x + 230, y + 200), fill=color)
     small = Image.alpha_composite(small.convert("RGBA"), glow.filter(ImageFilter.GaussianBlur(32)))
     image = small.resize((SVG_WIDTH, total_height), Image.Resampling.BICUBIC)
-    facets = Image.new("RGBA", image.size)
-    fd = ImageDraw.Draw(facets)
     for index, y in enumerate(range(0, total_height, 720)):
         x = 790 if index % 2 == 0 else -80
-        fd.polygon([(x, y), (x + 255, y + 65), (x + 170, y + 360)], fill=(255, 255, 255, 65), outline=(255, 255, 255, 150), width=2)
-        fd.polygon([(x + 255, y + 65), (x + 300, y + 300), (x + 170, y + 360)], fill=(116, 191, 198, 35))
-        for dx, dy in [(40, 95), (210, 390)]:
-            cx, cy = x + dx, y + dy
-            fd.line((cx - 7, cy, cx + 7, cy), fill=(255, 255, 255, 200), width=2)
-            fd.line((cx, cy - 7, cx, cy + 7), fill=(255, 255, 255, 200), width=2)
-    image.alpha_composite(facets)
+        image.alpha_composite(_paper_facets(), (x, y))
     return image
 
 
@@ -299,19 +343,14 @@ def _draw_translucent_panel(image, box, *, accent, radius=24):
     shadow = Image.new("RGBA", (width + 32, height + 32))
     ImageDraw.Draw(shadow).rounded_rectangle((16, 16, width + 16, height + 16), radius=radius, fill=(*accent, 38))
     image.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(9)), (left - 16, top - 8))
-    glass = image.crop((left, top, right, bottom)).filter(ImageFilter.GaussianBlur(14))
+    glass = image.crop((left + 2, top + 2, right - 2, bottom - 2)).filter(ImageFilter.GaussianBlur(14))
     glass.alpha_composite(Image.new("RGBA", glass.size, (255, 255, 255, 182)))
-    mask = Image.new("L", glass.size)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, width - 1, height - 1), radius=radius, fill=255)
-    image.paste(glass, (left, top), mask)
-    draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle(box, radius=radius, outline=(255, 255, 255, 235), width=2)
-    draw.line((left + radius, top + 2, right - radius, top + 2), fill=(255, 255, 255), width=2)
-    draw.rounded_rectangle((left + PANEL_INSET, top + 12, left + PANEL_INSET + 44, top + 15), radius=2, fill=accent)
+    rounded_box(image, box, radius, glass, outline="white", width=2)
+    rounded_box(image, (left + PANEL_INSET, top + 12, left + PANEL_INSET + 44, top + 16), 2, accent)
 
 
 def _draw_pill(
-    draw: ImageDraw.ImageDraw,
+    image: Image.Image,
     position: tuple[int, int],
     text: str,
     font,
@@ -324,28 +363,22 @@ def _draw_pill(
 ) -> tuple[int, int, int, int]:
     """绘制用于日期、统计或编号的小胶囊。"""
     x, y = position
+    draw = ImageDraw.Draw(image)
     bbox = draw.textbbox((0, 0), text, font=font)
     width = bbox[2] - bbox[0] + padding_x * 2
     height = bbox[3] - bbox[1] + padding_y * 2
     pill_box = (x, y, x + width, y + height)
-    draw.rounded_rectangle(
-        pill_box,
-        radius=10,
-        fill=fill,
-        outline=outline,
-        width=1,
-    )
+    rounded_box(image, pill_box, 10, fill, outline=outline)
     draw.text((x + padding_x, y + padding_y - bbox[1]), text, font=font, fill=text_fill)
     return pill_box
 
 
-def _draw_accent_rule(draw: ImageDraw.ImageDraw, y: int) -> None:
+def _draw_accent_rule(image: Image.Image, y: int) -> None:
     """绘制青—蓝—紫的短色带与延伸细线。"""
     x = SVG_HORIZONTAL_PADDING
-    draw.rounded_rectangle((x, y, x + 76, y + 4), radius=2, fill=ACCENT_CYAN)
-    draw.rounded_rectangle((x + 70, y, x + 150, y + 4), radius=2, fill=ACCENT_BLUE)
-    draw.rounded_rectangle((x + 144, y, x + 224, y + 4), radius=2, fill=ACCENT_VIOLET)
-    draw.line((x + 240, y + 2, SVG_WIDTH - SVG_HORIZONTAL_PADDING, y + 2), fill=(211, 227, 218), width=1)
+    for start, end, color in ((0, 76, ACCENT_CYAN), (70, 150, ACCENT_BLUE), (144, 224, ACCENT_VIOLET)):
+        rounded_box(image, (x + start, y, x + end, y + 4), 2, color)
+    ImageDraw.Draw(image).line((x + 240, y + 2, SVG_WIDTH - x, y + 2), fill=(211, 227, 218))
 
 
 def _clamp_wrapped_lines(lines: list[str], max_lines: int) -> list[str]:

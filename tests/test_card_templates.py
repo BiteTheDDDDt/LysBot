@@ -12,7 +12,8 @@ from PIL import Image, ImageDraw
 nonebot.init()
 
 from src.plugins.llm_chat.card_templates import build_card, render_card, usage_models
-from src.plugins.llm_chat.card_renderer import render_command_pages, save_card_image
+from src.plugins.llm_chat.briefing_activity import render_activity_chart
+from src.plugins.llm_chat.card_renderer import CARD_BODY_WIDTH, render_command_pages, rounded_mask, save_card_image
 from src.plugins.llm_chat import commands
 
 
@@ -34,6 +35,31 @@ STATS = {
 
 
 class CardTemplateTests(unittest.TestCase):
+    def test_long_panel_uses_antialiased_corners_and_opaque_interior(self):
+        mask = rounded_mask((1008, 8000), 24)
+        corner = mask.crop((0, 0, 24, 24))
+        self.assertEqual(corner.getpixel((0, 0)), 0)
+        self.assertGreater(sum(corner.histogram()[16:240]), 10)
+        self.assertEqual(mask.crop((0, 24, 1008, 7976)).getextrema(), (255, 255))
+        opposite = mask.crop((984, 7976, 1008, 8000))
+        self.assertEqual(corner.tobytes(), opposite.transpose(Image.Transpose.ROTATE_180).tobytes())
+
+    def test_activity_chart_fits_without_upscaling_and_keeps_avatar_color(self):
+        days = [
+            {"date": f"2026-12-0{i}", "total": n, "leader_id": i if n else None, "leader_count": n // 2}
+            for i, n in enumerate([80, 0, 180], 1)
+        ]
+        avatar = BytesIO()
+        Image.new("RGB", (100, 100), "red").save(avatar, "PNG")
+        with render_activity_chart(days, {1: avatar.getvalue(), 3: b"invalid"}) as chart:
+            self.assertEqual(chart.width, CARD_BODY_WIDTH)
+            self.assertLessEqual(chart.height, 600)
+            self.assertEqual(chart.getpixel((0, 0))[3], 0)
+            red = sum(count for count, rgba in chart.getcolors(chart.width * chart.height)
+                      if rgba == (255, 0, 0, 255))
+            self.assertGreater(red, 3000)
+            self.assertLess(red, 4000)
+
     def test_command_report_paginates_and_renders_valid_png(self):
         pages = render_command_pages("系统状态", "\n".join(f"模型配置 {i}" for i in range(60)))
         self.assertEqual(len(pages), 3)

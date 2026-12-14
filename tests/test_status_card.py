@@ -12,10 +12,18 @@ from PIL import Image
 nonebot.init()
 
 from src.plugins.llm_chat import models, status, web_search
-from src.plugins.llm_chat.status_card import render_status_card
+from src.plugins.llm_chat.status_card import _route_symbol, render_status_card
 
 
 class StatusCardTests(unittest.TestCase):
+    def test_route_symbols_have_smooth_transparent_edges(self):
+        for state in ("ok", "error", "paused", "idle", "arrow"):
+            with self.subTest(state=state):
+                symbol = _route_symbol(state, 24)
+                alpha = symbol.getchannel("A")
+                self.assertEqual(alpha.getextrema(), (0, 255))
+                self.assertGreater(sum(alpha.histogram()[16:240]), 12)
+
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {
             **TEST_MODEL_ENV, "MODEL_CHAT": "openai:a | openai:a", "MODEL_TTS": "",
