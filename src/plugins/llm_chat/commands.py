@@ -37,7 +37,18 @@ async def _finish_card(matcher, title: str, text: str):
     await matcher.finish(pages[-1])
 
 
-memory_card_cmd = on_command("memory", aliases={"记忆回顾", "记忆卡片"}, priority=1, block=True)
+def _command(name, aliases=None, *, public=False, takes_args=False):
+    """Require the whole command name. Only text arguments after whitespace are supported."""
+    async def valid_args(args: Message | None = CommandArg()) -> bool:
+        return not args or (takes_args and all(segment.is_text() for segment in args))
+
+    return on_command(
+        name, aliases=aliases, rule=valid_args, force_whitespace=True,
+        permission=None if public else SUPERUSER, priority=1, block=True, _depth=1,
+    )
+
+
+memory_card_cmd = _command("memory", {"记忆回顾", "记忆卡片"}, public=True)
 
 
 @memory_card_cmd.handle()
@@ -164,7 +175,7 @@ async def _build_jrrp_memory_context(user_id: int, group_id: int = None, sender_
 
 
 # 模型切换命令 - 仅超级用户
-model_cmd = on_command("model", aliases={"模型"}, priority=1, block=True, permission=SUPERUSER)
+model_cmd = _command("model", {"模型"}, takes_args=True)
 
 
 @model_cmd.handle()
@@ -175,6 +186,8 @@ async def handle_model(event: MessageEvent, args: Message = CommandArg()):
     group_id = event.group_id if isinstance(event, GroupMessageEvent) else None
 
     arg_text = args.extract_plain_text().strip()
+    if arg_text and (len(arg_text.split()) != 1 or ":" not in arg_text):
+        return
 
     if not arg_text:
         await memory_manager.get_history(0 if group_id else user_id, group_id)
@@ -219,7 +232,7 @@ async def handle_model(event: MessageEvent, args: Message = CommandArg()):
 
 
 # 帮助命令 - 仅超级用户
-help_cmd = on_command("help", aliases={"帮助"}, priority=1, block=True, permission=SUPERUSER)
+help_cmd = _command("help", {"帮助"})
 
 
 
@@ -236,12 +249,12 @@ async def handle_help(event: MessageEvent):
 
     help_text += """
 【命令】
-/help - 显示此帮助
+/help - 显示此帮助 🔒
 /jrrp - 查询今日人品
 /dczx [主题] - 调查当前对话里的说法
 /memory - 查看本会话里与自己相关的记忆
 /model [模型名] - 切换/查看模型 🔒
-/status - 查看当前状态 🔒
+/status - 查看账号状态和模型回退
 /summary - 查看对话统计/摘要 🔒
 /usage [窗口] [global] - 查看模型用量 🔒
 /meme [子命令] - 管理表情包库 🔒
@@ -257,8 +270,7 @@ async def handle_help(event: MessageEvent):
     await _finish_card(help_cmd, "使用帮助", help_text)
 
 
-# 状态命令 - 仅超级用户
-status_cmd = on_command("status", aliases={"状态"}, priority=1, block=True, permission=SUPERUSER)
+status_cmd = _command("status", {"状态"}, public=True)
 
 
 @status_cmd.handle()
@@ -274,7 +286,7 @@ async def handle_status(event: MessageEvent):
 
 
 # 查看摘要命令 - 仅超级用户
-summary_cmd = on_command("summary", aliases={"摘要", "查看摘要", "统计"}, priority=1, block=True, permission=SUPERUSER)
+summary_cmd = _command("summary", {"摘要", "查看摘要", "统计"}, takes_args=True)
 
 
 @summary_cmd.handle()
@@ -285,6 +297,9 @@ async def handle_summary(event: MessageEvent, cmd_arg: Message = CommandArg(), b
     /summary - 只显示数据量
     /summary detail - 详细版（私聊发送）
     """
+    arg_text = cmd_arg.extract_plain_text().strip().lower()
+    if arg_text and arg_text not in ("detail", "详细", "full", "完整"):
+        return
     user_id = event.user_id
     group_id = event.group_id if isinstance(event, GroupMessageEvent) else None
 
@@ -295,10 +310,6 @@ async def handle_summary(event: MessageEvent, cmd_arg: Message = CommandArg(), b
     important_info = await memory_manager.get_all_important_info(session_id)
     history = await memory_manager.get_history(0 if group_id else user_id, group_id)
 
-    # 检查是否为详细模式
-    arg_text = cmd_arg.extract_plain_text().strip().lower()
-    is_detail = arg_text in ["detail", "详细", "full", "完整"]
-
     result_text = f"""【统计】
 • 近期记忆: {len(history)} 条
 • 历史摘要: {len(summaries)} 个
@@ -306,7 +317,7 @@ async def handle_summary(event: MessageEvent, cmd_arg: Message = CommandArg(), b
 """
 
     # 详细模式私聊发送
-    if is_detail:
+    if arg_text:
         # 摘要
         if summaries:
             result_text += "\n【历史摘要】\n"
@@ -354,7 +365,7 @@ async def handle_summary(event: MessageEvent, cmd_arg: Message = CommandArg(), b
 
 
 # 今日人品命令 - 所有人可用
-jrrp_cmd = on_command("jrrp", aliases={"今日人品", "-jrrp"}, priority=1, block=True)
+jrrp_cmd = _command("jrrp", {"今日人品", "-jrrp"}, public=True)
 
 
 @jrrp_cmd.handle()
@@ -433,7 +444,7 @@ async def handle_jrrp(event: MessageEvent, bot: Bot = None):
 
 
 
-dczx_cmd = on_command("dczx", aliases={"调查真相"}, priority=1, block=True)
+dczx_cmd = _command("dczx", {"调查真相"}, public=True, takes_args=True)
 
 
 @dczx_cmd.handle()
@@ -489,7 +500,7 @@ async def _investigate_recent(bot: Bot, event: MessageEvent, topic: str):
 
 
 # ============ /usage 命令 ============
-usage_cmd = on_command("usage", aliases={"用量", "token统计"}, priority=1, block=True, permission=SUPERUSER)
+usage_cmd = _command("usage", {"用量", "token统计"}, takes_args=True)
 
 
 def _fmt_usage_block(stats: dict, title: str) -> str:
@@ -525,14 +536,16 @@ def _fmt_usage_block(stats: dict, title: str) -> str:
 @usage_cmd.handle()
 async def handle_usage(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
     text = args.extract_plain_text().strip().lower()
-    parts = [p for p in text.split() if p]
     is_global = False
-    window = "24h"
-    for p in parts:
-        if p in ("global", "g", "全局"):
+    window = None
+    for p in text.split():
+        if not is_global and p in ("global", "g", "全局"):
             is_global = True
-        elif p in ("24h", "7d", "30d", "all"):
+        elif window is None and p in ("24h", "7d", "30d", "all"):
             window = p
+        else:
+            return
+    window = window or "24h"
     try:
         if is_global:
             stats = await usage_db.query_global(window)
@@ -552,7 +565,7 @@ async def handle_usage(bot: Bot, event: MessageEvent, args: Message = CommandArg
 
 
 # ===== 表情包管理命令 =====
-meme_cmd = on_command("meme", priority=1, block=True, permission=SUPERUSER)
+meme_cmd = _command("meme", takes_args=True)
 
 
 @meme_cmd.handle()
@@ -563,7 +576,7 @@ async def handle_meme(event: MessageEvent, args: Message = CommandArg()):
     parts = text.split()
     sub = parts[0].lower() if parts else "stats"
 
-    if sub == "stats" or sub == "":
+    if sub == "stats" and len(parts) <= 1:
         stats = await meme_manager.stats()
         recent = await meme_manager.recent(limit=5)
         total = sum(stats.values())
@@ -579,21 +592,13 @@ async def handle_meme(event: MessageEvent, args: Message = CommandArg()):
                 lines.append(f"  #{r['id']} [{r['topic']}] used={r['used_count']} {desc}")
         await _finish_card(meme_cmd, "表情包库", "\n".join(lines))
 
-    elif sub == "forget":
-        if len(parts) < 2:
-            await _finish_card(meme_cmd, "表情包库", "用法：/meme forget <id>")
-        try:
-            mid = int(parts[1])
-        except ValueError:
-            await _finish_card(meme_cmd, "表情包库", "id 必须是数字")
+    elif sub == "forget" and len(parts) == 2 and parts[1].isdecimal():
+        mid = int(parts[1])
         ok = await meme_manager.delete(mid)
         await _finish_card(meme_cmd, "表情包库", f"已删除 #{mid}" if ok else f"未找到 #{mid}")
 
-    elif sub == "prune":
+    elif sub == "prune" and len(parts) == 1:
         result = await meme_manager.prune_all_topics()
         total = sum(result.values())
         detail = "，".join(f"{k}:{v}" for k, v in sorted(result.items()) if v)
         await _finish_card(meme_cmd, "表情包库", f"已淘汰 {total} 张" + (f"（{detail}）" if detail else ""))
-
-    else:
-        await _finish_card(meme_cmd, "表情包库", "用法：/meme stats | /meme forget <id> | /meme prune")

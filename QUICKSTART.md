@@ -89,7 +89,7 @@ docker compose exec bot python scripts/healthcheck.py
 
 健康检查会同时检查插件、数据库、OneBot 连接及监听端口。首次扫码之前因尚未连接而 unhealthy 属于未完成接入，不能据此反复重建容器。
 
-在测试群 @ bot 发送文字，确认 QQ 收到实际回复。master 可发送 `/status` 检查路由、`/usage` 查看用量。语义检索还需等待后台索引，状态检查见 [配置说明](docs/configuration.md)。没有填专用模型时，相应能力关闭是正常行为。
+在测试群 @ bot 发送文字，确认 QQ 收到实际回复。所有人都可发送 `/status` 检查路由，master 可用 `/usage` 查看用量。语义检索还需等待后台索引，状态检查见 [配置说明](docs/configuration.md)。没有填专用模型时，相应能力关闭是正常行为。
 
 修改 `.env` 后执行 `docker compose up -d --no-deps --force-recreate bot`；源码更新按 [统一更新流程](docs/ai-operations.md#构建与更新) 构建、诊断、替换和验证。不要用 `docker compose down -v` 清理数据。
 

@@ -85,7 +85,7 @@ docker compose exec bot python scripts/database_maintenance.py snapshot /app/dat
 
 开发测试和可复现评估入口见 [贡献指南](../CONTRIBUTING.md#开发与评估脚本)。
 
-- 状态和用量优先由 master 在 QQ 使用 `/status`、`/usage` 查询。
+- 所有人均可在 QQ 使用 `/status` 查看状态。用量由 master 使用 `/usage` 查询。
 - AI 排错先读结构化诊断，再取必要且脱敏的日志；不把完整环境或群聊数据库放入答复。
 - 更新代码由 AI 构建并替换对应 bot 服务；生产数据、`.env` 和私人插件留在部署侧。
 - 测试通过 `scripts/run_tests.py` 和 `scripts/smoke_test.py` 验证。后者始终使用临时源码副本与本地模拟服务，不读取项目 `.env` 或加载私人扩展。

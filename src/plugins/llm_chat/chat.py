@@ -857,6 +857,11 @@ async def record_group_message(bot: Bot, event: GroupMessageEvent):
             event._llm_record_obsolete = True
 
 
+def _slash_message(event: MessageEvent) -> bool:
+    # Only the sender's own text matters, before expanding replies and forwards.
+    return event.get_plaintext().lstrip().startswith("/")
+
+
 async def _record_group_message(bot: Bot, event: GroupMessageEvent):
     """记录群聊中的所有消息到记忆中"""
     user_id = event.user_id
@@ -865,6 +870,9 @@ async def _record_group_message(bot: Bot, event: GroupMessageEvent):
     # 防御：某些 OneBot 适配器会把 bot 自己发的消息也以 message 事件回灌，
     # 这会污染记忆 + 干扰复读计数。直接短路。
     if str(user_id) == str(event.self_id):
+        return
+    # The priority-0 listener still archives traffic during a group mute.
+    if _slash_message(event) and not await _listen_only(event):
         return
     _mark_group_message_seen(event)
     # Freeze the conversation that existed on arrival, before any awaited work.
@@ -1106,7 +1114,7 @@ async def _enrich_group_record(bot, event, resolved, stored_message, sender_name
 
 async def should_respond(event: MessageEvent) -> bool:
     """判断是否应该响应消息"""
-    if getattr(event, "_llm_record_obsolete", False):
+    if getattr(event, "_llm_record_obsolete", False) or _slash_message(event):
         return False
     sid = session_key(event.user_id, getattr(event, "group_id", None))
     if getattr(event, "_llm_generation", current_generation(sid)) != current_generation(sid):
