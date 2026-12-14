@@ -60,7 +60,6 @@ class CommandMatchingTests(unittest.IsolatedAsyncioTestCase):
         for matcher, name, arg in (
             (commands.dczx_cmd, "/调查真相", "一个 主题"), (commands.model_cmd, "/模型", "openai:org/id"),
             (commands.summary_cmd, "/summary", "detail"), (commands.usage_cmd, "/用量", "global 7d"),
-            (commands.meme_cmd, "/meme", "stats"),
         ):
             self.assertFalse(await self.matches(matcher, message_event(name + arg, user_id=42)))
             self.assertTrue(await self.matches(matcher, message_event(name + " " + arg, user_id=42)))
@@ -104,15 +103,26 @@ class CommandMatchingTests(unittest.IsolatedAsyncioTestCase):
             patch.object(commands.memory_manager, "get_all_summaries", AsyncMock()) as read,
             patch.object(commands.memory_manager, "set_session_model", AsyncMock()) as set_model,
             patch.object(commands.usage_db, "query_session", AsyncMock()) as usage,
-            patch.object(memes.meme_manager, "delete", AsyncMock()) as delete,
-            patch.object(memes.meme_manager, "prune_all_topics", AsyncMock()) as prune,
         ):
             await commands.handle_usage(self.bot, event, Message("7d extra"))
             await commands.handle_summary(event, Message("detail extra"))
             await commands.handle_model(event, Message("openai:a extra"))
-            await commands.handle_meme(event, Message("prune extra"))
-            await commands.handle_meme(event, Message("forget 12 extra"))
-            for action in (send, read, set_model, usage, delete, prune):
+            for action in (send, read, set_model, usage):
                 action.assert_not_awaited()
-            await commands.handle_meme(event, Message("forget 12"))
-            delete.assert_awaited_once_with(12)
+
+    async def test_gallery_commands_are_read_only_even_for_master(self):
+        for text in ("/meme", "/meme stats"):
+            self.assertTrue(await self.matches(commands.meme_cmd, message_event(text, user_id=42)))
+            self.assertFalse(await self.matches(commands.meme_cmd, message_event(text)))
+        for text in ("/meme prune", "/meme forget 12", "/meme stats extra", "/memestats"):
+            event = message_event(text, user_id=42, private=True)
+            self.assertFalse(await self.matches(commands.meme_cmd, event))
+            self.assertFalse(await chat.should_respond(event))
+        recent = [{"topic": "开心", "description": "笑脸", "used_count": 2}]
+        with (
+            patch.object(memes.meme_manager, "stats", AsyncMock(return_value={"开心": 1})),
+            patch.object(memes.meme_manager, "recent", AsyncMock(return_value=recent)),
+            patch.object(commands, "_finish_card", AsyncMock()) as send,
+        ):
+            await commands.handle_meme()
+            self.assertIn("笑脸", send.await_args.args[2])

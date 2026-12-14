@@ -317,13 +317,6 @@ class MemeManager:
         logger.info(f"[meme] topic={topic} 按上限 {max_per_topic} 淘汰 {len(victims)} 张")
         return len(victims)
 
-    async def prune_all_topics(self) -> Dict[str, int]:
-        """对所有 topic 执行上限淘汰。"""
-        result: Dict[str, int] = {}
-        for topic in ALLOWED_TOPICS:
-            result[topic] = await self.prune_topic(topic)
-        return result
-
     # -------- 检索 --------
     async def pick_random(self, topic: Optional[str], *, meme_kind: str = "reaction") -> Optional[Tuple[int, str, str]]:
         """在指定 topic 的合格图片中等概率随机抽取，不按使用次数或时间加权。"""
@@ -383,28 +376,12 @@ class MemeManager:
         db = await self._get_db()
         rows = []
         async with db.execute(
-            "SELECT id, topic, description, used_count, created_at FROM memes ORDER BY id DESC LIMIT ?",
+            "SELECT topic, description, used_count FROM memes ORDER BY id DESC LIMIT ?",
             (limit,),
         ) as cur:
             async for r in cur:
-                rows.append({"id": r[0], "topic": r[1], "description": r[2], "used_count": r[3], "created_at": r[4]})
+                rows.append({"topic": r[0], "description": r[1], "used_count": r[2]})
         return rows
-
-    async def delete(self, meme_id: int) -> bool:
-        db = await self._get_db()
-        async with db.execute("SELECT file_path FROM memes WHERE id = ?", (meme_id,)) as cur:
-            row = await cur.fetchone()
-            if not row:
-                return False
-            fp = Path(row[0])
-        await db.execute("DELETE FROM memes WHERE id = ?", (meme_id,))
-        await db.commit()
-        try:
-            if fp.exists():
-                await asyncio.to_thread(fp.unlink)
-        except Exception as e:
-            logger.warning(f"[meme] 删除文件失败 {fp}: {e}")
-        return True
 
     async def close(self):
         if self._db is not None:

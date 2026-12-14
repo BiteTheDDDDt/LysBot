@@ -257,7 +257,7 @@ async def handle_help(event: MessageEvent):
 /status - 查看账号状态和模型回退
 /summary - 查看对话统计/摘要 🔒
 /usage [窗口] [global] - 查看模型用量 🔒
-/meme [子命令] - 管理表情包库 🔒
+/meme - 查看表情包统计 🔒
 
 🔒 = 仅超级用户可用
 
@@ -564,41 +564,22 @@ async def handle_usage(bot: Bot, event: MessageEvent, args: Message = CommandArg
         await _finish_card(usage_cmd, "Token 用量", f"统计查询失败：{e}")
 
 
-# ===== 表情包管理命令 =====
-meme_cmd = _command("meme", takes_args=True)
+meme_cmd = _command("meme", {"meme stats"})
 
 
 @meme_cmd.handle()
-async def handle_meme(event: MessageEvent, args: Message = CommandArg()):
-    from .memes import meme_manager, ALLOWED_TOPICS
+async def handle_meme():
+    from .memes import ALLOWED_TOPICS, meme_manager
 
-    text = args.extract_plain_text().strip()
-    parts = text.split()
-    sub = parts[0].lower() if parts else "stats"
-
-    if sub == "stats" and len(parts) <= 1:
-        stats = await meme_manager.stats()
-        recent = await meme_manager.recent(limit=5)
-        total = sum(stats.values())
-        from .config import config
-        limit_text = "不限" if config.meme_max_per_topic <= 0 else str(config.meme_max_per_topic)
-        lines = [f"共 {total} 张，每类上限 {limit_text}"]
-        for t in sorted(ALLOWED_TOPICS):
-            lines.append(f"  · {t}: {stats.get(t, 0)}")
-        if recent:
-            lines.append("\n最近入库 5 张：")
-            for r in recent:
-                desc = (r["description"] or "")[:30]
-                lines.append(f"  #{r['id']} [{r['topic']}] used={r['used_count']} {desc}")
-        await _finish_card(meme_cmd, "表情包库", "\n".join(lines))
-
-    elif sub == "forget" and len(parts) == 2 and parts[1].isdecimal():
-        mid = int(parts[1])
-        ok = await meme_manager.delete(mid)
-        await _finish_card(meme_cmd, "表情包库", f"已删除 #{mid}" if ok else f"未找到 #{mid}")
-
-    elif sub == "prune" and len(parts) == 1:
-        result = await meme_manager.prune_all_topics()
-        total = sum(result.values())
-        detail = "，".join(f"{k}:{v}" for k, v in sorted(result.items()) if v)
-        await _finish_card(meme_cmd, "表情包库", f"已淘汰 {total} 张" + (f"（{detail}）" if detail else ""))
+    stats = await meme_manager.stats()
+    recent = await meme_manager.recent(limit=5)
+    limit = config.meme_max_per_topic
+    lines = [f"共 {sum(stats.values())} 张，每类上限 {limit if limit > 0 else '不限'}"]
+    for topic in sorted(ALLOWED_TOPICS):
+        lines.append(f"  · {topic}  {stats.get(topic, 0)}")
+    if recent:
+        lines.append("\n最近入库")
+        for item in recent:
+            desc = (item["description"] or "")[:30]
+            lines.append(f"  [{item['topic']}] {desc}  ·  已用 {item['used_count']} 次")
+    await _finish_card(meme_cmd, "表情包库", "\n".join(lines))
