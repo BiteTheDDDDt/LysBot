@@ -35,7 +35,7 @@ from .execution import ExecutionPolicy, execution_scope
 BRIEFING_IMAGE_DIR = data_path("briefings")
 # A quiet group is not briefed; this is a fixed guard, not an operator knob.
 BRIEFING_MIN_MESSAGES = 200
-from .card_renderer import SVG_WIDTH as SVG_WIDTH, _get_font as _get_font, wrap_text_pixel as wrap_text_pixel, save_card_image
+from .card_renderer import save_card_image
 from .card_templates import BRIEFING_TITLE, render_card, format_usage_lines, briefing_member_section, MEMBER_LIMIT
 
 TOPIC_LIMIT = 5
@@ -169,7 +169,7 @@ def parse_briefing_payload(raw_text: str, *, source_messages=None) -> dict:
 
     if brace_match or cleaned.startswith(("{", "```json")):
         raise ValueError("briefing_payload_invalid: malformed JSON or missing topics")
-    plain_text = clean_response(cleaned, preserve_paragraphs=True)
+    plain_text = clean_response(cleaned)
     topic_section = re.search(r"热门话题\s*(.*?)(?:活跃选手|一句话总结|$)", plain_text, flags=re.DOTALL)
     active_section = re.search(r"活跃选手\s*(.*?)(?:一句话总结|$)", plain_text, flags=re.DOTALL)
     summary_section = re.search(r"一句话总结\s*(.*)$", plain_text, flags=re.DOTALL)

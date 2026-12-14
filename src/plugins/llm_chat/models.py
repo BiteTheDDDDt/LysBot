@@ -76,7 +76,6 @@ class ModelManager:
             cls._instance = super().__new__(cls)
             cls._instance._adapters: Dict[str, ModelAdapter] = {}
             cls._instance._model_cooldowns = {}
-            cls._instance._current_model_override: Optional[str] = None
             cls._instance._vision_analysis_cache: OrderedDict[str, dict] = OrderedDict()
             cls._instance._vision_pending: Dict[str, asyncio.Task[dict]] = {}
         return cls._instance
@@ -130,31 +129,12 @@ class ModelManager:
 
     @property
     def current_model(self) -> str:
-        if self._current_model_override:
-            return self._current_model_override
         primary, _ = resolve_role("chat")
         return primary
-
-    @current_model.setter
-    def current_model(self, spec: str):
-        provider, model_id = parse_spec(spec)
-        spec = f"{provider}:{model_id}"
-        if not provider_configured(provider):
-            raise ValueError(f"provider {provider!r} 未配置 API key，无法切换到 {spec}")
-        self.get_or_build_adapter(spec)
-        self._current_model_override = spec
 
     @property
     def available_providers(self) -> List[str]:
         return configured_providers()
-
-    def get_model_display_name(self, spec: str) -> str:
-        try:
-            provider, model_id = parse_spec(spec)
-            from .model_identity import format_provider_label
-            return f"{format_provider_label(provider, model_id)}:{model_id}"
-        except ValueError:
-            return spec
 
     def _resolve_candidates(
         self,

@@ -103,32 +103,6 @@ class NetworkRetryTests(unittest.IsolatedAsyncioTestCase):
         request.assert_awaited_once()
         self.sleep.assert_not_awaited()
 
-    async def test_stream_only_retries_rejected_connection_and_closes_it(self):
-        attempts = 0
-        def respond(request):
-            nonlocal attempts
-            attempts += 1
-            return httpx.Response(429 if attempts == 1 else 200, text='data')
-        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-            async with retry.stream_with_retry(client, 'https://test.invalid', headers={}, body={}, operation='image') as response:
-                self.assertEqual(await response.aread(), b'data')
-            self.assertTrue(response.is_closed)
-        self.assertEqual(attempts, 2)
-        self.sleep.assert_awaited_once_with(25)
-
-    async def test_accepted_stream_failure_is_not_replayed(self):
-        attempts = 0
-        def respond(request):
-            nonlocal attempts
-            attempts += 1
-            return httpx.Response(200, text='data')
-        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-            with self.assertRaises(httpx.ReadTimeout):
-                async with retry.stream_with_retry(client, 'https://test.invalid', headers={}, body={}, operation='image'):
-                    raise httpx.ReadTimeout('stream interrupted')
-        self.assertEqual(attempts, 1)
-        self.sleep.assert_not_awaited()
-
     async def test_local_step_deadline_is_not_replayed_as_a_network_fault(self):
         error = retry.StepTimeout('step budget exhausted after 30s')
         self.assertIsNone(retry.retry_delay(error))

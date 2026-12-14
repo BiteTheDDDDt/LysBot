@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 from contextlib import contextmanager
 
 import nonebot
+from memory_fixtures import queued_fact_job
 
 nonebot.init()
 
@@ -240,10 +241,12 @@ class SearchStorageTests(unittest.IsolatedAsyncioTestCase):
                 read.execute("SELECT count(*) FROM memory_index_jobs WHERE session_id='group_99'").fetchone()[0], 0
             )
 
-    async def test_deletion_rejects_old_vector_commit_and_old_source_id(self):
+    async def test_generation_change_rejects_old_vector_commit_and_old_source_id(self):
         rows = await asyncio.to_thread(self.index._pending_vectors)
         rows = [r for r in rows if r["session_id"] == "group_7"]
-        await self.manager.clear_history(0, 7, full=True)
+        self.assertTrue(rows)
+        with connect(self.manager._db_path) as db:
+            db.execute("INSERT OR REPLACE INTO kv_meta VALUES('memory_generation:group_7','1')")
         vector = struct.pack("<512f", 1, *([0] * 511))
         await asyncio.to_thread(self.index._commit_vectors, rows, [vector] * len(rows))
         with connect(self.manager._db_path, vectors=True) as db:
@@ -256,7 +259,9 @@ class SearchStorageTests(unittest.IsolatedAsyncioTestCase):
             )
         denied = await self.search.read("group_7", ids=["h:0:messages:1"])
         self.assertEqual(denied["status"], "invalid_arguments")
-        self.assertFalse((await self.search.search("group_7", query="RTX", mode="keyword"))["items"])
+        found = await self.search.search("group_7", query="RTX", mode="keyword")
+        self.assertTrue(found["items"])
+        self.assertTrue(all(item["id"].startswith("h:1:") for item in found["items"]))
 
     async def test_semantic_query_uses_real_sqlite_vec_and_respects_scope(self):
         vector = struct.pack("<512f", 1, *([0] * 511))
@@ -405,8 +410,7 @@ class SearchStorageTests(unittest.IsolatedAsyncioTestCase):
              "source_ids": [m.source_id], "assertion": "asserted"}
             for m in messages
         ]
-        await self.manager._enqueue_important_info_job("group_7", messages, 0, 0, 2)
-        job, _ = await self.manager._load_next_important_info_job()
+        job = await queued_fact_job(self.manager, "group_7", messages)
         with patch.object(models.model_manager, "chat", AsyncMock(return_value=json.dumps(answer))):
             await self.manager._process_important_info_job(job)
         with connect(self.manager._db_path) as db:
@@ -440,7 +444,7 @@ class SearchStorageTests(unittest.IsolatedAsyncioTestCase):
         ):
             await self.manager._extract_important_info("group_7", [message])
 
-    async def test_profile_keeps_plan_separate_and_hides_explicitly_superseded_fact(self):
+    async def test_inspection_preserves_plan_and_supersession_metadata(self):
         db = await self.manager._get_db()
         old = await db.execute(
             """INSERT INTO important_info(session_id,user_id,info_type,content,created_at,provenance_json)
@@ -476,10 +480,12 @@ class SearchStorageTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         await db.commit()
-        profile = await self.search.profile("group_7", [101])
-        self.assertNotIn("使用旧显卡", profile)
-        self.assertIn("陈述：现在使用 RTX 4090", profile)
-        self.assertIn("计划：计划升级显卡", profile)
+        from src.plugins.llm_chat.memory_changes import inspect
+        facts = inspect(self.manager._db_path, "group_7", owner_id=101)["memories"]
+        provenance = {fact["content"]: fact["provenance"] for fact in facts}
+        self.assertEqual(provenance["现在使用 RTX 4090"]["assertion"], "asserted")
+        self.assertEqual(provenance["现在使用 RTX 4090"]["supersedes"], [old.lastrowid])
+        self.assertEqual(provenance["计划升级显卡"]["assertion"], "planned")
 
     async def test_long_original_is_readable_in_complete_pages(self):
         db = await self.manager._get_db()
@@ -817,7 +823,9 @@ class SearchStorageTests(unittest.IsolatedAsyncioTestCase):
         root.mkdir(parents=True)
         cached = root / "page.json"
         cached.write_text("private cached page")
-        await self.manager.clear_history(0, 7, full=True)
+        with connect(self.manager._db_path) as db:
+            db.execute("INSERT OR REPLACE INTO kv_meta VALUES('memory_generation:group_7','1')")
+            db.execute("INSERT OR REPLACE INTO kv_meta VALUES('memory_purge:group_7','pending')")
         self.index.vector_available = False
         await asyncio.to_thread(self.index._purge)
         self.assertFalse(cached.exists())
@@ -993,13 +1001,15 @@ class RunnerContractTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await adapter.client.close()
 
-    async def test_recent_user_links_and_steering_register_without_trusting_bot_sources(self):
-        from types import SimpleNamespace
+    async def test_recent_user_links_register_without_trusting_bot_sources(self):
         from src.plugins.llm_chat.web_search import register_url
 
         run = AgentRunner("group_7")
         token = current_run.set(run)
         try:
+            # A source discovered by search becomes readable if the user supplied it too.
+            source = register_url(run, "https://user.example/article")
+            self.assertFalse(run.sources[source].get("input_url"))
             await run.start([
                 models.Message("assistant", "https://bot.example/answer"),
                 models.Message("user", "历史摘要 https://summary.example/", is_reference=True),
@@ -1007,16 +1017,8 @@ class RunnerContractTests(unittest.IsolatedAsyncioTestCase):
                 models.Message("user", "读上面这篇", sender_id=101),
             ])
             self.assertEqual({s["url"] for s in run.sources.values()}, {"https://user.example/article"})
-            # A source already discovered by search becomes readable when the
-            # requester explicitly supplies that same URL in a follow-up.
-            source = register_url(run, "https://user.example/new")
-            self.assertTrue(agent_runner.steer("group_7", 101, "还有 https://user.example/new"))
             self.assertTrue(run.sources[source]["input_url"])
-            backend = SimpleNamespace(model_name="test:fast", _create_completion=AsyncMock(return_value="ok"))
-            kwargs = {"messages": [], "tools": [tools.RECALL_HISTORY_TOOL]}
-            await run.step(backend, None, kwargs)
-            reader = next(t for t in backend._create_completion.await_args.args[1]["tools"]
-                          if t["function"]["name"] == "read_web")
+            reader = next(t for t in tools.get_chat_tools() if t["function"]["name"] == "read_web")
             self.assertIn(source, reader["function"]["description"])
         finally:
             await run.finish("complete")
@@ -1175,17 +1177,6 @@ class RunnerContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.agent_run.tool_round, 1)
         await one.client.close()
         await two.client.close()
-
-    async def test_only_current_requester_can_steer_active_run(self):
-        runner = AgentRunner("group_7")
-        runner.requester_id = 101
-        agent_runner.active_runs["group_7"] = runner
-        try:
-            self.assertFalse(agent_runner.steer("group_7", 202, "改成别人的问题"))
-            self.assertTrue(agent_runner.steer("group_7", 101, "我说的是去年"))
-            self.assertEqual(runner.steering, ["我说的是去年"])
-        finally:
-            agent_runner.active_runs.pop("group_7", None)
 
     async def test_malformed_arguments_never_execute(self):
         runner = AgentRunner()

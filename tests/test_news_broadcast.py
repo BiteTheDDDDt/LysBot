@@ -12,96 +12,31 @@ from PIL import ImageDraw
 
 nonebot.init()
 
-from src.plugins.llm_chat import news_broadcast
+from src.plugins.llm_chat import card_renderer, news_broadcast
 from src.plugins.llm_chat.memory import MemoryManager
 from src.plugins.llm_chat.models import ChatResponse
 
 
 class NewsPayloadTests(unittest.TestCase):
-    def test_parser_keeps_only_recent_linked_unique_news(self):
-        raw = json.dumps(
-            {
-                "intro": "这是今天值得看的更新。",
-                "items": [
-                    {
-                        "topic": "大模型",
-                        "headline": "模型发布新版本",
-                        "summary": "新版本改进了推理能力。",
-                        "source": "示例科技媒体",
-                        "published_at": "2026-08-26T09:00:00+08:00",
-                        "url": "https://example.com/model-v2",
-                    },
-                    {
-                        "topic": "大模型",
-                        "headline": "模型发布新版本",
-                        "summary": "同一篇新闻的重复结果。",
-                        "source": "重复来源",
-                        "published_at": "2026-08-26",
-                        "url": "https://mirror.example.com/model-v2",
-                    },
-                    {
-                        "topic": "游戏",
-                        "headline": "过期新闻",
-                        "summary": "这条已经超出时间窗。",
-                        "source": "游戏媒体",
-                        "published_at": "2026-08-22",
-                        "url": "https://example.com/old-news",
-                    },
-                    {
-                        "topic": "硬件",
-                        "headline": "没有有效链接",
-                        "summary": "链接协议不受支持。",
-                        "source": "硬件媒体",
-                        "published_at": "2026-08-25",
-                        "url": "ftp://example.com/hardware",
-                    },
-                ],
-            },
-            ensure_ascii=False,
+    def test_native_selection_keeps_only_recent_linked_unique_sources(self):
+        results = [
+            {"title": "新模型", "published_at": "2026-08-26T09:00:00+08:00", "url": "https://example.com/model"},
+            {"title": "旧闻", "published_at": "2026-08-22", "url": "https://old.example/story"},
+            {"title": "无效链接", "published_at": "2026-08-25", "url": "ftp://files.example/news"},
+        ]
+        sources = news_broadcast._native_sources({"search_info": {"search_results": results}})
+        self.assertEqual([source["index"] for source in sources], [1, 2])
+        raw = json.dumps({"items": [{"source_index": index, "summary": "更新"} for index in (1, 1, 2, 3)]})
+        items = news_broadcast.parse_native_news_selection(
+            raw, sources, interest_label="大模型", earliest_date=date(2026, 8, 24), latest_date=date(2026, 8, 26),
         )
+        self.assertEqual([item["headline"] for item in items], ["新模型"])
 
-        payload = news_broadcast.parse_news_payload(
-            raw,
-            earliest_date=date(2026, 8, 24),
-            latest_date=date(2026, 8, 26),
-            max_items=5,
-        )
-
-        self.assertIsNotNone(payload)
-        self.assertEqual(len(payload["items"]), 1)
-        self.assertEqual(payload["items"][0]["headline"], "模型发布新版本")
-        self.assertEqual(payload["focus_topics"], ["大模型"])
-
-    def test_parser_distinguishes_valid_empty_result_from_malformed_output(self):
-        payload = news_broadcast.parse_news_payload(
-            '{"intro":"没有合格新闻","items":[]}',
-            earliest_date=date(2026, 8, 24),
-            latest_date=date(2026, 8, 26),
-            max_items=5,
-        )
-        self.assertEqual(payload["items"], [])
-        self.assertIsNone(
-            news_broadcast.parse_news_payload(
-                "不是 JSON",
-                earliest_date=date(2026, 8, 24),
-                latest_date=date(2026, 8, 26),
-                max_items=5,
-            )
-        )
-
-    def test_search_prompt_only_exposes_topics(self):
-        card_data = {
-            "topics": ["大家在讨论某款新显卡"],
-            "active_members": ["真实群友昵称：说了很多话"],
-            "summary": "这里是完整群聊总结，不应发送给搜索模型。",
-        }
-        prompt = news_broadcast.build_news_search_prompt(
-            card_data,
-            now=datetime(2026, 8, 26, 8, 0),
-        )
-        self.assertIn("某款新显卡", prompt)
-        self.assertNotIn("真实群友昵称", prompt)
-        self.assertNotIn("完整群聊总结", prompt)
+    def test_native_selection_distinguishes_valid_empty_result_from_malformed_output(self):
+        window = {"earliest_date": date(2026, 8, 24), "latest_date": date(2026, 8, 26)}
+        select = news_broadcast.parse_native_news_selection
+        self.assertEqual(select('{"items":[]}', [], interest_label="游戏", **window), [])
+        self.assertIsNone(select("不是 JSON", [], interest_label="游戏", **window))
 
     def test_native_selection_uses_real_source_metadata(self):
         raw = json.dumps(
@@ -270,7 +205,7 @@ class NewsPayloadTests(unittest.TestCase):
             image = news_broadcast.render_news_image(payload, "测试群", 456, "2026-08-29")
 
         self.assertEqual(image.mode, "RGB")
-        self.assertEqual(image.width, news_broadcast.SVG_WIDTH)
+        self.assertEqual(image.width, card_renderer.SVG_WIDTH)
         for item in payload["items"]:
             self.assertIn(item["editor_title"], "".join(drawn))
             self.assertIn(item["summary"], "".join(drawn))
@@ -375,6 +310,14 @@ class NewsBroadcastAsyncTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("已发送", saved[1])
             await manager.close()
 
+    async def test_empty_topics_need_no_model_or_search(self):
+        with patch.object(news_broadcast.model_manager, "chat", AsyncMock()) as chat, \
+             patch.object(news_broadcast, "search_news_interest", AsyncMock()) as search:
+            payload = await news_broadcast.generate_news_payload({"topics": [" "]})
+        self.assertEqual(payload["items"], [])
+        chat.assert_not_awaited()
+        search.assert_not_awaited()
+
     async def test_interest_extraction_only_exposes_topics(self):
         response = ChatResponse(
             '{"intro":"大家最近比较关心新显卡。","interests":'
@@ -387,10 +330,12 @@ class NewsBroadcastAsyncTests(unittest.IsolatedAsyncioTestCase):
             "summary": "完整群聊总结",
         }
         with patch.object(news_broadcast.model_manager, "chat", AsyncMock(return_value=response)) as chat:
-            interests = await news_broadcast.extract_news_interests(card_data)
-        self.assertEqual(interests, [{"label": "显卡", "query": "新显卡 发布"}])
+            plan = await news_broadcast.extract_news_plan(card_data)
+        self.assertEqual(plan["interests"], [{"label": "显卡", "query": "新显卡 发布"}])
         self.assertEqual(chat.await_args.kwargs['role'], 'news_interest')
-        exposed = "\n".join(message.content for message in chat.await_args.args[0])
+        search = news_broadcast.build_native_news_prompt(plan["interests"][0], now=datetime(2026, 8, 26, 8, 0))
+        self.assertIn("新显卡 发布", search)
+        exposed = "\n".join(message.content for message in chat.await_args.args[0]) + search
         self.assertIn("某款新显卡", exposed)
         self.assertNotIn("真实群友昵称", exposed)
         self.assertNotIn("完整群聊总结", exposed)

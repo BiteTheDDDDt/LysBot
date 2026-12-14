@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 import nonebot
+from memory_fixtures import queued_fact_job
 
 nonebot.init()
 
@@ -23,7 +24,6 @@ from src.plugins.llm_chat import tools
 class MemoryCommandTests(unittest.TestCase):
     def test_no_chat_command_for_clearing_session_memory(self):
         from nonebot.rule import TrieRule
-        from src.plugins.llm_chat import commands  # register the chat commands
 
         self.assertIn("/memory", TrieRule.prefix)
         for command in ("/clear", "/清空", "/清除记忆"):
@@ -80,13 +80,16 @@ class MemoryChangesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_attribution_preview_apply_and_undo_preserve_original(self):
         preview = self.preview(owner_id=202)
-        before = await HistorySearch(self.path).profile("group_7", [101])
-        self.assertIn("咖啡", before)
+        def facts(user_id):
+            return inspect(self.path, "group_7", owner_id=user_id)["memories"]
+
+        self.assertEqual(facts(101)[0]["content"], "喜欢咖啡")
         self.assertEqual(json.loads(preview["after"]["provenance_json"])["assertion"], "reported")
         applied = self.apply(preview)
-        self.assertNotIn("咖啡", await HistorySearch(self.path).profile("group_7", [101]))
-        self.assertIn("转述", await HistorySearch(self.path).profile("group_7", [202]))
-        self.assertEqual((await self.manager.get_fixed_context_memory("group_7", [101]))["summaries"], [])
+        self.assertEqual(facts(101), [])
+        self.assertEqual(facts(202)[0]["provenance"]["assertion"], "reported")
+        stale = await query_history_sql(self.path, "group_7", "SELECT * FROM summaries")
+        self.assertEqual(stale["rows"], [])
         sql = await query_history_sql(self.path, "group_7", "SELECT user_id,content FROM facts")
         self.assertEqual(sql["rows"], [["202", "喜欢咖啡"]])
         with connect(self.path) as db:
@@ -103,7 +106,8 @@ class MemoryChangesTests(unittest.IsolatedAsyncioTestCase):
             confirmation=applied["undo_text"],
         )
         self.assertEqual(undone["status"], "undone")
-        self.assertIn("咖啡", await HistorySearch(self.path).profile("group_7", [101]))
+        self.assertEqual(facts(101)[0]["content"], "喜欢咖啡")
+        self.assertEqual(facts(202), [])
         self.assertEqual(self.apply_error(preview), "operation_state_conflict")
 
     def apply_error(self, preview):
@@ -153,7 +157,6 @@ class MemoryChangesTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual((await search.read("group_7", ids=["h:0:important_info:1"]))["status"], "ok")
         for table in ("facts", "summaries"):
             self.assertEqual((await query_history_sql(self.path, "group_7", f"SELECT * FROM {table}"))["rows"], [])
-        self.assertEqual((await self.manager.get_fixed_context_memory("group_7", [101]))["important_info"], [])
         self.assertTrue(inspect(self.path, "group_7", owner_id=101)["memories"])
 
     async def test_trace_survives_checkpoint_and_correction_blocks_old_working_context(self):
@@ -198,8 +201,10 @@ class MemoryChangesTests(unittest.IsolatedAsyncioTestCase):
         finally:
             current_run.reset(token)
 
-    async def test_clear_history_erases_change_snapshots(self):
+    async def test_correction_discards_inflight_extraction_of_the_old_fact(self):
+        job = await queued_fact_job(self.manager, "group_7", [Message(role="user", content="他说喜欢咖啡")])
         self.apply(self.preview(content="喜欢茶"))
-        await self.manager.clear_history(101, 7, full=True)
+        await self.manager._complete_important_info_job(job, [(101, "user_preference", "喜欢咖啡")])
         with connect(self.path) as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM memory_changes").fetchone()[0], 0)
+            self.assertEqual([r[0] for r in db.execute("SELECT content FROM important_info")], ["喜欢茶"])
+            self.assertEqual(db.execute("SELECT count(*) FROM important_info_jobs").fetchone()[0], 0)

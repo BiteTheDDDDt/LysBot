@@ -7,8 +7,7 @@ from urllib.parse import urljoin
 
 import httpx
 
-from .config import config
-from .public_net import FAKE_IP_RANGE, DOH_ENDPOINT, resolve_public_address  # noqa: F401 - re-exported for callers
+from .public_net import resolve_public_address
 
 
 def publication_date(value) -> str:
@@ -66,18 +65,14 @@ def extract_publication_date(html: str) -> str:
     return next(iter(dates)) if len(dates) == 1 else ""
 
 
-async def _public_address(url: str, client: httpx.AsyncClient) -> str:
-    """Resolve and pin a public destination, including hosts behind Fake-IP DNS."""
-    return await resolve_public_address(url, client)
+async def fetch_public_page(url: str, *, timeout: float, max_bytes: int) -> dict:
+    request_timeout = max(0.1, float(timeout))
 
-
-async def fetch_public_page(url: str, *, timeout=None, max_bytes=1024 * 1024) -> dict:
-    request_timeout=max(0.1,float(config.news_verify_timeout if timeout is None else timeout))
     async def fetch():
         current = url
         async with httpx.AsyncClient(timeout=request_timeout, trust_env=False) as client:
             for _ in range(4):
-                address = await _public_address(current, client)
+                address = await resolve_public_address(current, client)
                 original = httpx.URL(current)
                 # Host + TLS SNI retain the website identity while the connection
                 # uses exactly the address we validated, with no second DNS lookup.
@@ -91,34 +86,21 @@ async def fetch_public_page(url: str, *, timeout=None, max_bytes=1024 * 1024) ->
                     response.raise_for_status()
                     content_type=response.headers.get("content-type", "").lower()
                     if not any(t in content_type for t in ("html", "text/plain")):
-                        return {"status": "not_html", "published_at": ""}
+                        return {"status": "not_html"}
                     data = bytearray()
                     async for chunk in response.aiter_bytes():
                         data.extend(chunk)
                         if len(data) > max_bytes:
-                            return {"status": "too_large", "published_at": ""}
+                            return {"status": "too_large"}
                     return {"status":"ok","url":current,"content_type":content_type,
                             "body":data.decode(response.encoding or "utf-8",errors="replace")}
-        return {"status": "too_many_redirects", "published_at": ""}
+        return {"status": "too_many_redirects"}
+
     try:
         return await asyncio.wait_for(fetch(), timeout=request_timeout)
     except (TimeoutError, httpx.TimeoutException):
-        return {"status": "timeout", "published_at": ""}
+        return {"status": "timeout"}
     except httpx.HTTPStatusError as error:
-        return {"status": f"http_{error.response.status_code}", "published_at": ""}
+        return {"status": f"http_{error.response.status_code}"}
     except (ValueError, OSError, httpx.HTTPError, RecursionError) as error:
-        return {"status": type(error).__name__, "published_at": ""}
-
-
-async def inspect_publication_date(url: str) -> dict:
-    page=await fetch_public_page(url)
-    if page["status"]!="ok":
-        return {"status":page["status"],"published_at":""}
-    if "html" not in page["content_type"]:
-        return {"status":"not_html","published_at":""}
-    value=extract_publication_date(page["body"])
-    return {"status":"verified" if value else "missing_metadata","published_at":value}
-
-
-async def read_publication_date(url: str) -> str:
-    return (await inspect_publication_date(url))["published_at"]
+        return {"status": type(error).__name__}

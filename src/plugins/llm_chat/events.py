@@ -103,7 +103,7 @@ async def handle_poke(bot: Bot, event: PokeNotifyEvent):
 async def _handle_poke_chat(bot: Bot, user_id: int, group_id: int = None):
     """处理戳一戳触发的聊天"""
     from .context_builder import build_context_messages
-    from .reply_policy import POKE_REPLY, enforce_reply_budget, select_reply_policy
+    from .reply_policy import POKE_REPLY, finalize_reply_text, select_reply_policy
     from .models import model_manager
     from .memory import memory_manager
     from .utils import clean_response
@@ -153,21 +153,19 @@ async def _handle_poke_chat(bot: Bot, user_id: int, group_id: int = None):
         if getattr(result, "delivery_status", None) == "sent":
             target = user_id if decision.poke_target_id == "sender" else decision.poke_target_id
             await memory_manager.add_message(0, "assistant", f"[已戳一戳 QQ:{target}]", group_id)
-            from .proactive import proactive_manager
-            proactive_manager.mark_just_spoke(group_id)
         if not decision.parts:
             return
     from .turns import prepare_planned_meme, is_meme_only, send_response_turn
     planned_meme = await prepare_planned_meme(decision)
+    reply_policy = select_reply_policy(scene="poke", decision=decision)
     messages = await build_context_messages(
         history=history,
         session_id=session_id,
-        query="戳一戳",
         user_id=user_id,
         group_id=group_id,
         user_content=poke_message,
         user_name=sender_name,
-        reply_policy=select_reply_policy([], scene="poke", decision=decision),
+        reply_policy=reply_policy,
         planner_decision=decision,
         planned_meme=planned_meme,
     )
@@ -177,11 +175,11 @@ async def _handle_poke_chat(bot: Bot, user_id: int, group_id: int = None):
         response_text = "" if is_meme_only(decision) else await model_manager.run_turn(
             messages, model=memory_manager.get_session_model(user_id, group_id) or None,
             role="chat", caller="events:trigger", session_id=session_id,
-            reply_policy=select_reply_policy([], scene="poke", decision=decision), required_tool=decision.required_tool,
+            reply_policy=reply_policy, required_tool=decision.required_tool,
             media_followup=decision.media_followup,
         )
         reply_policy = getattr(response_text, "reply_policy", None) or POKE_REPLY
-        cleaned_response = enforce_reply_budget(clean_response(response_text), reply_policy)
+        cleaned_response = finalize_reply_text(clean_response(response_text))
         from .tools import (
             _meme_context,
             format_sent_meme_for_memory,
@@ -224,10 +222,6 @@ async def _handle_poke_chat(bot: Bot, user_id: int, group_id: int = None):
         if not history_text:
             return
         await memory_manager.add_message(0 if group_id else user_id, "assistant", history_text, group_id, model_spec=getattr(response_text, "model_spec", None) if cleaned_response else None)
-        if group_id:
-            from .proactive import proactive_manager
-            proactive_manager.mark_just_spoke(group_id)
-
         logger.info(f"[poke] 已响应戳一戳: user={user_id}, group={group_id}")
 
     except Exception as e:

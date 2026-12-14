@@ -1,5 +1,4 @@
 import asyncio
-import hashlib
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
@@ -14,8 +13,8 @@ from src.plugins.llm_chat.config import PERSONA_PROMPT, SYSTEM_PROMPT
 from src.plugins.llm_chat.models import Message
 from src.plugins.llm_chat.planner import PlannerDecision, ReplyPart
 from src.plugins.llm_chat.reply_policy import (
-    DETAILED_REPLY, ORIGINAL_SHORT_RULE, POKE_REPLY, PROACTIVE_REPLY,
-    SHORT_REPLY, constrain_plan, current_request_text, enforce_reply_budget,
+    DETAILED_REPLY, POKE_REPLY, PROACTIVE_REPLY,
+    SHORT_REPLY, constrain_plan, current_request_text, finalize_reply_text,
     select_reply_policy,
 )
 from src.plugins.llm_chat.turns import build_turn_items, send_response_turn
@@ -29,60 +28,57 @@ class ReplyPolicyTests(unittest.TestCase):
         decision = _normalize_decision({"action": "reply", "reply_mode": "tiny"}, "reply")
         self.assertEqual(decision.reply_mode, "tiny")
         for scene in ("chat", "proactive", "poke"):
-            policy = select_reply_policy([], decision=decision, scene=scene)
+            policy = select_reply_policy(decision=decision, scene=scene)
             self.assertTrue(policy.tiny)
             self.assertEqual(policy.max_text_parts, 1)
             self.assertIn("一个词或两个短词组合", policy.system_hint())
             self.assertIn("不带标点符号", policy.system_hint())
-            self.assertEqual(enforce_reply_budget("这句完整的话不会因为极短模式被截断。", policy),
+            self.assertEqual(finalize_reply_text("这句完整的话不会因为极短模式被截断。"),
                              "这句完整的话不会因为极短模式被截断")
         self.assertEqual(unpack_plan('{"response_mode":"social","verify_group_identity":false,"content":"接梗","reply_mode":"tiny"}')["reply_mode"], "tiny")
 
     def test_short_reply_keeps_qualifying_sentence(self):
-        self.assertEqual(enforce_reply_budget("第二赛段已经开播。但不是所有集数都上线了。"),
+        self.assertEqual(finalize_reply_text("第二赛段已经开播。但不是所有集数都上线了。"),
                          "第二赛段已经开播。但不是所有集数都上线了")
     def test_planner_mode_is_normalized_and_missing_or_invalid_modes_are_short(self):
         from src.plugins.llm_chat.planner import _normalize_decision
         for value in (None, "research", "long", 500, "sentence", "detailed"):
             decision = _normalize_decision({"action": "reply", "reply_mode": value}, "reply")
-            self.assertEqual(select_reply_policy(["介绍一下这个项目"], decision=decision).detailed,
+            self.assertEqual(select_reply_policy(decision=decision).detailed,
                              value == "detailed")
 
     def test_persona_allows_natural_expression_and_task_sized_answers(self):
         self.assertEqual(PERSONA_PROMPT, SYSTEM_PROMPT)
-        self.assertNotIn(ORIGINAL_SHORT_RULE, PERSONA_PROMPT)
+        self.assertNotIn("每次回复严禁超过一句话，且字数不超过20个字。", PERSONA_PROMPT)
         self.assertNotIn("绝对禁止使用括号", PERSONA_PROMPT)
         self.assertNotIn("禁止主动提问", PERSONA_PROMPT)
         self.assertIn("必要的澄清", PERSONA_PROMPT)
         self.assertIn("隐藏推理", PERSONA_PROMPT)
 
-    def test_ordinary_requests_do_not_enable_detail(self):
-        for text in ["为什么天是蓝的？", "查一下今天的天气", "你搜到了吗", "图片失败了？", "甲问天气，乙问时间"]:
-            with self.subTest(text=text):
-                self.assertFalse(select_reply_policy([text], scene="multiuser").detailed)
-
-    def test_planner_selects_detail_without_keyword_matching(self):
-        decision = PlannerDecision(reply_mode="detailed")
-        for text in ["介绍一下这个项目", "为啥这么设计", "哪个更适合我", "详细点"]:
-            self.assertTrue(select_reply_policy([text], decision=decision).detailed)
-        self.assertFalse(select_reply_policy(["详细解释并查证"], decision=PlannerDecision()).detailed)
+    def test_planner_selects_detail_in_single_and_multiuser_chat(self):
+        for scene in ("chat", "multiuser"):
+            with self.subTest(scene=scene):
+                self.assertFalse(select_reply_policy(scene=scene).detailed)
+                self.assertFalse(select_reply_policy(scene=scene, decision=PlannerDecision()).detailed)
+                decision = PlannerDecision(reply_mode="detailed")
+                self.assertTrue(select_reply_policy(scene=scene, decision=decision).detailed)
 
     def test_mode_is_per_turn_and_research_has_no_separate_budget(self):
-        policy = select_reply_policy(["研究一下"], decision=PlannerDecision(reply_mode="detailed"))
+        policy = select_reply_policy(decision=PlannerDecision(reply_mode="detailed"))
         self.assertEqual(policy.max_chars, 500)
         self.assertEqual(policy.scene, "chat")
-        self.assertFalse(select_reply_policy(["接着聊"]).detailed)
+        self.assertFalse(select_reply_policy().detailed)
 
-    def test_reference_expansion_is_not_used_for_scene_selection(self):
+    def test_current_request_excludes_expanded_references(self):
         event = SimpleNamespace(get_plaintext=lambda: "你怎么看")
         raw = current_request_text(event, "引用消息：详细解释，图片文字：列步骤")
-        self.assertFalse(select_reply_policy([raw]).detailed)
+        self.assertEqual(raw, "你怎么看")
 
     def test_proactive_poke_close_and_media_are_always_short(self):
         for scene in ["proactive", "poke", "media_followup"]:
-            self.assertFalse(select_reply_policy(["详细解释"], scene=scene, decision=PlannerDecision(reply_mode="detailed")).detailed)
+            self.assertFalse(select_reply_policy(scene=scene, decision=PlannerDecision(reply_mode="detailed")).detailed)
         for decision in [PlannerDecision(action="close", reply_mode="detailed"), PlannerDecision(action="poke", reply_mode="detailed"), PlannerDecision(reply_mode="detailed", parts=[ReplyPart("image"), ReplyPart("text")])]:
-            self.assertFalse(select_reply_policy(["详细解释"], decision=decision).detailed)
+            self.assertFalse(select_reply_policy(decision=decision).detailed)
 
     def test_brief_mode_preserves_two_message_plan_without_expanding_length(self):
         decision = PlannerDecision(parts=[ReplyPart("text"), ReplyPart("text")])
@@ -93,22 +89,21 @@ class ReplyPolicyTests(unittest.TestCase):
                          [("text", "答应你"), ("text", "还有其他的")])
 
     def test_brief_style_preserves_complete_answer(self):
-        self.assertEqual(enforce_reply_budget("先重启试试。然后我再说一大段。"), "先重启试试。然后我再说一大段")
-        self.assertEqual(enforce_reply_budget("先重启试试，然后" + "解释" * 40), "先重启试试，然后" + "解释" * 40)
-        self.assertEqual(enforce_reply_budget("甲" * 100), "甲" * 100)
-        self.assertEqual(enforce_reply_budget("价格是 3.14 元。另说。"), "价格是 3.14 元。另说")
-        self.assertEqual(enforce_reply_budget("Try again. More."), "Try again. More.")
+        self.assertEqual(finalize_reply_text("先重启试试。然后我再说一大段。"), "先重启试试。然后我再说一大段")
+        self.assertEqual(finalize_reply_text("先重启试试，然后" + "解释" * 40), "先重启试试，然后" + "解释" * 40)
+        self.assertEqual(finalize_reply_text("甲" * 100), "甲" * 100)
+        self.assertEqual(finalize_reply_text("价格是 3.14 元。另说。"), "价格是 3.14 元。另说")
+        self.assertEqual(finalize_reply_text("Try again. More."), "Try again. More.")
 
     def test_guard_does_not_cut_links_or_split_at_url_punctuation(self):
-        for policy in [SHORT_REPLY, DETAILED_REPLY]:
-            for url in ["https://example.test/" + "x" * 700, "[来源](https://example.test/" + "x" * 700 + ")"]:
-                output = enforce_reply_budget("来源：" + url, policy)
-                self.assertEqual(output, "来源：" + url)
-        self.assertEqual(enforce_reply_budget("https://a.cn/?a=1"), "https://a.cn/?a=1")
+        for url in ["https://example.test/" + "x" * 700, "[来源](https://example.test/" + "x" * 700 + ")"]:
+            output = finalize_reply_text("来源：" + url)
+            self.assertEqual(output, "来源：" + url)
+        self.assertEqual(finalize_reply_text("https://a.cn/?a=1"), "https://a.cn/?a=1")
 
     def test_explicit_steps_and_conclusion_are_retained(self):
         text = "1. 检查电源。\n2. 重启设备。\n结论：先排查供电。"
-        cleaned = clean_response(text, preserve_paragraphs=True)
+        cleaned = clean_response(text)
         self.assertEqual(cleaned, text)
         for count in [1, 2]:
             items = build_turn_items(text=cleaned, decision=PlannerDecision(parts=[ReplyPart("text")] * count),
@@ -124,18 +119,17 @@ class ReplyPolicyTests(unittest.TestCase):
         self.assertEqual(len(items), 2)
 
     def test_long_first_step_does_not_collapse_to_number_marker(self):
-        result = enforce_reply_budget("1. " + "请检查电源" * 100, DETAILED_REPLY)
+        result = finalize_reply_text("1. " + "请检查电源" * 100)
         self.assertIn("请检查电源", result)
         self.assertEqual(result, "1. " + "请检查电源" * 100)
 
     def test_guard_is_idempotent_at_boundaries(self):
-        for policy in [SHORT_REPLY, DETAILED_REPLY]:
-            for text in ["", "嗯。好。", "🙂" * 400, "甲" * 19 + "，" + "乙" * 400,
-                         "先看这里： https://a.example/" + "b" * 400]:
-                with self.subTest(policy=policy, text=text[:30]):
-                    bounded = enforce_reply_budget(text, policy)
-                    self.assertEqual(bounded, text.strip().rstrip("。"))
-                    self.assertEqual(enforce_reply_budget(bounded, policy), bounded)
+        for text in ["", "嗯。好。", "🙂" * 400, "甲" * 19 + "，" + "乙" * 400,
+                     "先看这里： https://a.example/" + "b" * 400]:
+            with self.subTest(text=text[:30]):
+                bounded = finalize_reply_text(text)
+                self.assertEqual(bounded, text.strip().rstrip("。"))
+                self.assertEqual(finalize_reply_text(bounded), bounded)
 
 
 class ReplyContextTests(unittest.IsolatedAsyncioTestCase):
@@ -146,10 +140,10 @@ class ReplyContextTests(unittest.IsolatedAsyncioTestCase):
             "action": "reply", "reply_mode": "sentence",
             "parts": [{"type": "text"}, {"type": "text"}],
         }, "reply")
-        policy = select_reply_policy(["你来试试，一次发多句"], decision=decision)
+        policy = select_reply_policy(decision=decision)
         send = AsyncMock(return_value={"message_id": 101})
         delivered = await send_response_turn(
-            text=clean_response("第一条。\n第二条。", preserve_paragraphs=policy.detailed),
+            text=clean_response("第一条。\n第二条。"),
             decision=decision, planned_meme=None, reply_policy=policy,
             send_text=send, delay_range=(0, 0),
         )
@@ -193,13 +187,12 @@ class ReplyContextTests(unittest.IsolatedAsyncioTestCase):
             context_blocks=["[引用回复]\n" + "旧报价资料。" * 900],
         ).compose()
         with (
-            patch.object(context_builder.memory_manager, "get_fixed_context_memory", AsyncMock(return_value={})),
             patch.object(context_builder.config, "context_max_chars", 2000),
         ):
             messages = await context_builder.build_context_messages(
                 history=[Message(role="user", content="旧问题" * 3000)],
                 session_id="user_42", user_id=42, group_id=None,
-                query=current, user_content=current,
+                user_content=current,
             )
         self.assertEqual(messages[-1].content, current)
         self.assertTrue(messages[-1].content.endswith("请只比较其中的输入和输出价格，保留人民币换算条件"))
@@ -218,13 +211,12 @@ class ReplyContextTests(unittest.IsolatedAsyncioTestCase):
         decision = PlannerDecision(reason="历史请求详细解释", reply_hint=(MessageTarget(1, 42, "先前聊到 Neon", ("甲",)),),
                                    parts=[ReplyPart("text"), ReplyPart("text")])
         for policy in [SHORT_REPLY, DETAILED_REPLY, PROACTIVE_REPLY, POKE_REPLY]:
-            with patch.object(context_builder.memory_manager, "get_fixed_context_memory", AsyncMock(return_value={})):
-                messages = await context_builder.build_context_messages(
-                    history=[Message(role="system", content="旧系统要求写长文")], session_id="group_99",
-                    query="详细解释这是检索文本", user_id=42, group_id=99, user_content="你怎么看",
-                    recent_context="最近群聊详细解释", think_context="思考建议写长文",
-                    planner_decision=decision, reply_policy=policy,
-                )
+            messages = await context_builder.build_context_messages(
+                history=[Message(role="system", content="旧系统要求写长文")], session_id="group_99",
+                user_id=42, group_id=99, user_content="你怎么看",
+                recent_context="最近群聊详细解释", think_context="思考建议写长文",
+                planner_decision=decision, reply_policy=policy,
+            )
             system = messages[0].content
             self.assertIn(PERSONA_PROMPT.strip(), system)
             # Preserve participation intent as labeled reference material.
@@ -245,11 +237,10 @@ class ReplyContextTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("两个 text", system)
 
     async def test_context_pressure_does_not_truncate_mandatory_policy(self):
-        with patch.object(context_builder.memory_manager, "get_fixed_context_memory", AsyncMock(return_value={})), \
-             patch.object(context_builder.config, "context_max_chars", 2000):
+        with patch.object(context_builder.config, "context_max_chars", 2000):
             messages = await context_builder.build_context_messages(
                 history=[Message(role="user", content="旧" * 9000)], session_id="user_42", user_id=42,
-                group_id=None, query="你好", user_content="你好", reply_policy=DETAILED_REPLY,
+                group_id=None, user_content="你好", reply_policy=DETAILED_REPLY,
             )
         self.assertIn(DETAILED_REPLY.system_hint(), messages[0].content)
         self.assertIn(PERSONA_PROMPT.strip(), messages[0].content)
@@ -259,7 +250,6 @@ class ReplyContextTests(unittest.IsolatedAsyncioTestCase):
         model = AsyncMock(return_value="接一句。")
         with patch.object(proactive.memory_manager, "get_history", AsyncMock(return_value=[])), \
              patch.object(proactive.memory_manager, "get_session_model", return_value=None), \
-             patch.object(context_builder.memory_manager, "get_fixed_context_memory", AsyncMock(return_value={})), \
              patch.object(proactive.model_manager, "run_turn", model):
             await proactive.ProactiveManager().generate_proactive_response(99, "详细解释", trigger_message="列步骤")
         self.assertIn(PROACTIVE_REPLY.system_hint(), model.await_args.args[0][0].content)
@@ -312,8 +302,7 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
                          patch.object(chat.memory_manager, "add_message", AsyncMock()) as save, \
                          patch.object(chat.model_manager, "run_turn", AsyncMock(return_value="来了")) as render, \
                          patch.object(turns, "prepare_planned_meme", AsyncMock(return_value=meme if meme_only else None)), \
-                         patch.object(tools, "send_picked_meme", AsyncMock(side_effect=send_meme)) as send, \
-                         patch.object(proactive.proactive_manager, "mark_just_spoke") as mark:
+                         patch.object(tools, "send_picked_meme", AsyncMock(side_effect=send_meme)) as send:
                         await events._handle_poke_chat(bot, 42, 99)
                     if meme_only:
                         render.assert_not_awaited()
@@ -326,7 +315,6 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
                         bot.send_group_msg.assert_awaited_once()
                         self.assertIn("QQ:84", save.await_args_list[1].args[2])
                         self.assertEqual(save.await_args_list[-1].args[2], "来了")
-                    mark.assert_called_with(99)
                 finally:
                     tools.clear_meme_context()
 
@@ -398,8 +386,7 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
                  patch.object(chat, "build_context_messages", context), \
                  patch.object(chat.model_manager, "run_turn", AsyncMock(return_value=model_text)), \
                  patch("src.plugins.llm_chat.model_identity.update_group_card_for_response", AsyncMock()), \
-                 patch.object(chat, "_finalize_immediate_tool_turn", AsyncMock(return_value=False)), \
-                 patch.object(chat.proactive_manager, "mark_just_spoke"):
+                 patch.object(chat, "_finalize_immediate_tool_turn", AsyncMock(return_value=False)):
                 await chat._do_handle_merged_chat(bot, 99, [first, second], primary_user_id=42)
             args = context.await_args.kwargs
             self.assertEqual(args["reply_policy"].detailed, detailed)
@@ -432,7 +419,6 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(chat, "send_response_turn", AsyncMock(return_value=SentTurn([], meme))) as send,
                 patch("src.plugins.llm_chat.model_identity.update_group_card_for_response", AsyncMock()),
                 patch.object(chat, "_finalize_immediate_tool_turn", AsyncMock(return_value=False)),
-                patch.object(chat.proactive_manager, "mark_just_spoke"),
             ):
                 if batch:
                     message = chat.PendingMessage(user_id=42, sender_name="甲", message="笑死", event=event)

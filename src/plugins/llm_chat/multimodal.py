@@ -103,16 +103,11 @@ async def close_downloads() -> None:
     _download_cache.clear()
 
 
-async def image_to_base64(image_data: bytes) -> str:
-    """图片转base64"""
-    return base64.b64encode(image_data).decode("utf-8")
-
-
 async def get_image_base64(url: str) -> Optional[str]:
     """从URL获取图片的base64编码"""
     image_data = await download_image(url)
     if image_data:
-        return await image_to_base64(image_data)
+        return base64.b64encode(image_data).decode("ascii")
     return None
 
 

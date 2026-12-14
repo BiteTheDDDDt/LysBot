@@ -23,7 +23,7 @@ from .providers import (
     parse_spec,
     provider_configured,
 )
-from .roles import env_key_for, model_allowed_for_role, resolve_role
+from .roles import model_allowed_for_role, resolve_role, role_available
 
 
 IMAGE_ORIENTATION_SIZES = {
@@ -64,7 +64,6 @@ class GeneratedImage:
     model_spec: str
     size: str
     revised_prompt: str = ""
-    driver_model_spec: str = ""  # Legacy result field; direct image requests leave this empty.
 
 
 def resolve_image_size(orientation: str = "auto") -> str:
@@ -250,17 +249,15 @@ async def _generate_openai_compatible_image(
             raise ImageGenerationError(f"图片接口返回格式异常：{exc}") from exc
 
 
-
-
 class ImageGenerationManager:
-    """Resolve image models separately; Responses drivers share the general chain."""
+    """Use only the configured image-generation chain."""
 
     @staticmethod
-    def _resolve_candidates(role: str = "image_gen") -> tuple[str, list[str]]:
+    def _resolve_candidates() -> tuple[str, list[str]]:
         try:
-            primary, fallback_chain = resolve_role(role)
+            primary, fallback_chain = resolve_role("image_gen")
         except Exception as exc:
-            raise ImageGenerationError(f"{env_key_for(role)} 路由解析失败：{exc}") from exc
+            raise ImageGenerationError(f"MODEL_IMAGE_GEN 路由解析失败：{exc}") from exc
 
         candidates: list[str] = []
         for spec in [primary] + fallback_chain:
@@ -268,11 +265,10 @@ class ImageGenerationManager:
                 provider, _ = parse_spec(spec)
             except ValueError:
                 continue
-            if not provider_configured(provider) or not model_allowed_for_role(role, spec):
+            if not provider_configured(provider) or not model_allowed_for_role("image_gen", spec):
                 continue
             candidates.append(spec)
         return primary, candidates
-
 
     async def generate(
         self,
@@ -282,7 +278,6 @@ class ImageGenerationManager:
         client: Optional[httpx.AsyncClient] = None,
         reference_images: Optional[list[str]] = None,
     ) -> GeneratedImage:
-        from .roles import role_available
         if not role_available("image_gen"):
             raise ImageGenerationError("当前未启用 AI 生图功能")
         clean_prompt = (prompt or "").replace("\x00", "").strip()

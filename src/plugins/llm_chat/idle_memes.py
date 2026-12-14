@@ -12,13 +12,12 @@ from . import followups
 from .delivery import has_message_receipt, is_definite_send_failure
 from .utils import clean_response
 from .response_safety import INVALID_REPLY
-from .reply_policy import enforce_reply_budget
+from .reply_policy import finalize_reply_text
 from nonebot.adapters.onebot.v11 import MessageSegment
 from .conversation import serialized_turn, tracked_job
 from .memory import memory_manager
 from .memes import meme_manager
 from .planner import plan_chat_action, _resolve_planner_context
-from .proactive import proactive_manager
 
 require("nonebot_plugin_apscheduler")
 from nonebot_plugin_apscheduler import scheduler
@@ -95,7 +94,7 @@ async def share_idle_meme(bot, group_id):
         cleaned = clean_response(response)
         if cleaned == INVALID_REPLY:
             return False
-        text = enforce_reply_budget(cleaned)
+        text = finalize_reply_text(cleaned)
         if not text or not await claim():
             return False
         try:
@@ -109,7 +108,6 @@ async def share_idle_meme(bot, group_id):
             return False
         followups.record_delivery(group_id, text, receipt)
         await memory_manager.add_message(0, "assistant", text, group_id, model_spec=getattr(response, "model_spec", None))
-        proactive_manager.mark_just_spoke(group_id)
         return True
 
     if meme_manager.is_on_cooldown(group_id):
@@ -142,7 +140,6 @@ async def share_idle_meme(bot, group_id):
         text = format_sent_meme_for_memory(sent)
         followups.record_delivery(group_id, text, sent)
         await memory_manager.add_message(0, "assistant", text, group_id)
-        proactive_manager.mark_just_spoke(group_id)
         return True
     finally:
         _meme_context.reset(token)

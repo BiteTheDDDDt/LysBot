@@ -112,9 +112,6 @@ class DigestRepository:
         db = await self._get_db()
         for attempt in range(SQLITE_WRITE_RETRIES):
             async with measured_write_lock(self._write_lock, "memory.save_published_briefing"):
-                from .conversation import memory_write_allowed
-                if not memory_write_allowed(f"group_{group_id}"):
-                    return
                 try:
                     await db.execute(
                         """
@@ -313,9 +310,6 @@ class DigestRepository:
         db = await self._get_db()
         for attempt in range(SQLITE_WRITE_RETRIES):
             async with measured_write_lock(self._write_lock, "memory.save_news_broadcast"):
-                from .conversation import memory_write_allowed
-                if not memory_write_allowed(f"group_{group_id}"):
-                    return
                 try:
                     await db.execute(
                         """

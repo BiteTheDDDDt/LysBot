@@ -656,7 +656,7 @@ class MediaValidationRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("超过 1000 字", str(result))
 
     async def test_fake_json_after_validation_failure_never_reaches_qq(self):
-        from src.plugins.llm_chat.reply_policy import enforce_reply_budget
+        from src.plugins.llm_chat.reply_policy import finalize_reply_text
         from src.plugins.llm_chat.utils import clean_response
 
         fake = '```json\n{"name":"generate_image","parameters":{"prompt":"漫画"}}\n```\nWait, I need to use the actual function call format.'
@@ -666,7 +666,7 @@ class MediaValidationRetryTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(requests), 2)
         execute.assert_awaited_once()
-        self.assertIn("超过 1000 字", enforce_reply_budget(clean_response(result)))
+        self.assertIn("超过 1000 字", finalize_reply_text(clean_response(result)))
 
     async def test_generation_failure_is_not_retried_or_rephrased_by_model(self):
         for error in ["generate_image 生成失败：上游超时", "generate_image 今日进程内额度已用完", "generate_image 暂时冷却中"]:

@@ -27,7 +27,6 @@ CONTEXT_MAX_CHARS = 40000
 TOOL_RESULT_LOG_MAX_CHARS = 2000
 
 _runtime_path = None
-active_runs: dict[str, AgentRunner] = {}
 
 
 def _context_chars(messages, sections, tools):
@@ -71,17 +70,6 @@ def clear_store(path):
         configure_store(None)
 
 
-def steer(session_id, requester_id, text):
-    run = active_runs.get(session_id)
-    if not run or run.requester_id != requester_id or not text or len(text) > 3000:
-        return False
-    run.steering = (run.steering + [text])[-5:]
-    from .web_search import register_user_links
-    register_user_links(run, text)
-    run.cache.clear()
-    return True
-
-
 class DeliveryUncertain(RuntimeError):
     """A side effect may have happened; automatic delivery replay is forbidden."""
 
@@ -114,7 +102,6 @@ class AgentRunner:
         self.evidence: dict[str, dict] = {}
         self.sources: dict[str, dict] = {}
         self.actions: dict[str, dict] = {}
-        self.steering: list[str] = []
         self.status = "running"
         self._read_slots = asyncio.Semaphore(max(1, config.agent_read_concurrency))
         self.memory_path = _runtime_path
@@ -188,7 +175,6 @@ class AgentRunner:
                 self.memory_generation, self.memory_correction_epoch, self.request_source_ids = await asyncio.to_thread(load)
             except Exception as error:  # noqa: BLE001 -- persistence failure must not lose the current user turn.
                 general_logger.warning(f"[agent_start] memory unavailable: {type(error).__name__}")
-        active_runs[self.session_id] = self
         self.user_question = request.content if request else ""
         from .working_context import restore_context
         from sqlite3 import Error as SQLiteError
@@ -265,7 +251,6 @@ class AgentRunner:
             "tool_calls": self.tool_calls,
             "rejected_tool_calls": self.rejected_tool_calls,
             "tool_round": self.tool_round,
-            "steering": self.steering,
             "remaining": self.remaining(),
             "step_metrics": self.step_metrics,
             "user_question": self.user_question,
@@ -347,8 +332,6 @@ class AgentRunner:
                     value for value in self.outcomes.values() if value.get("status") in {"partial", "unavailable"}
                 ],
             }
-        if active_runs.get(self.session_id) is self:
-            active_runs.pop(self.session_id, None)
         await self.checkpoint()
 
     async def deliver(self, text, send):
@@ -403,19 +386,7 @@ class AgentRunner:
         group_id = int(self.session_id[6:]) if self.session_id.startswith("group_") else None
         ensure_send_allowed(group_id)
         await self.validate_scope()
-        if self.steering:
-            correction = {"role": "user", "content": "用户对本次问题的补充：\n" + "\n".join(self.steering)}
-            kwargs["messages"].append(correction)
-            self.transcript.append(correction)
-            self.steering.clear()
         closing_research = self.planning_active and self.remaining() <= self.research_reserve()
-        if kwargs.get("tools"):
-            # A link may arrive after the initial request was prepared.
-            from .tools import get_chat_tools
-            kwargs["tools"] = [t for t in kwargs["tools"] if t["function"]["name"] != "read_web"]
-            reader = next((t for t in get_chat_tools() if t["function"]["name"] == "read_web"), None)
-            if reader:
-                kwargs["tools"].append(reader)
         if closing_research and kwargs.get("tools"):
             kwargs["tools"] = [t for t in kwargs["tools"]
                                if t["function"]["name"] not in READ_TOOLS | {"report_progress"}]
@@ -741,8 +712,6 @@ class AgentRunner:
         # The separate chat stage receives their outcome in the handoff.
         if tools_enabled or not self.revise_output:
             formatted.extend(self.transcript)
-        else:
-            formatted.extend(m for m in self.transcript if m.get("role") == "user")
         kwargs["messages"] = formatted
         log = general_logger.bind(category="llm")
         accumulated_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}

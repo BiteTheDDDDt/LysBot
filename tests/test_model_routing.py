@@ -19,7 +19,7 @@ class ModelRoutingTests(unittest.TestCase):
 
     def test_general_tasks_share_one_configuration(self):
         os.environ['MODEL_GENERAL'] = 'openai:general-first | openai:general-second'
-        for role in ('briefing', 'news_interest', 'jrrp', 'keyword_extract'):
+        for role in ('briefing', 'news_interest', 'general'):
             with self.subTest(role=role):
                 self.assertEqual(roles.resolve_role(role), (
                     'openai:general-first', ['openai:general-second', 'openai:test-fallback'],
@@ -49,7 +49,7 @@ class ModelRoutingTests(unittest.TestCase):
     def test_duplicates_remain_ordered_retry_slots(self):
         os.environ['MODEL_GENERAL'] = 'openai:a | openai:a | openai:b'
         os.environ['MODEL_FALLBACK'] = 'openai:b | openai:c | openai:a'
-        self.assertEqual(roles.resolve_role('jrrp'), (
+        self.assertEqual(roles.resolve_role('general'), (
             'openai:a', ['openai:a', 'openai:b', 'openai:b', 'openai:c', 'openai:a'],
         ))
         self.assertEqual(roles.resolve_role('fallback'), ('openai:b', ['openai:c', 'openai:a']))
@@ -91,12 +91,12 @@ class ModelRoutingTests(unittest.TestCase):
         self.assertTrue(any('MODEL_GENERAL' in error for error in roles.validate_all()))
         os.environ['MODEL_GENERAL'] = ' | '
         with self.assertRaisesRegex(ValueError, '不能为空'):
-            roles.resolve_role('jrrp')
+            roles.resolve_role('general')
 
     def test_unknown_role_does_not_silently_use_general(self):
         with self.assertRaisesRegex(ValueError, '未知'):
             roles.resolve_role('summmary')
-        self.assertNotIn('apology', roles.all_roles())
+        self.assertNotIn('apology', roles.ROLE_MODEL_KEYS)
 
     def test_legacy_settings_are_reported_instead_of_silently_ignored(self):
         os.environ['ROLE_BRIEFING'] = 'openai:legacy'
@@ -121,24 +121,11 @@ class ModelRoutingTests(unittest.TestCase):
         with patch.dict("os.environ", {"MODEL_TTS": ""}), patch.dict("os.environ", {"MODEL_IMAGE_GEN": ""}):
             self.assertEqual(roles.validate_all(), [])
 
-    def test_only_cliproxyapi_images_need_no_responses_driver(self):
-        os.environ["MODEL_GENERAL"]="openai:text-only"
-        with patch.dict("os.environ", {"MODEL_IMAGE_GEN": "cliproxyapi:gpt-image-test"}):
-            self.assertFalse(roles.role_is_required("image_driver"))
-            self.assertEqual(roles.validate_all(),[])
-
     def test_image_validation_is_independent_of_general_model(self):
         os.environ["MODEL_GENERAL"]="openai:text-only"
         with patch.dict("os.environ", {"MODEL_IMAGE_GEN": "cliproxyapi:gpt-image-test"}):
-            self.assertFalse(roles.role_is_required("image_driver"))
+            self.assertNotIn("image_driver", roles.ROLE_MODEL_KEYS)
             self.assertEqual(roles.validate_all(),[])
-
-    def test_driver_reuses_general_and_global_fallback(self):
-        os.environ['MODEL_GENERAL'] = 'google:text-only | cliproxyapi:driver-primary'
-        os.environ['MODEL_FALLBACK'] = 'cliproxyapi:driver-backup | openai:text-backup'
-        self.assertEqual(roles.role_config_source('image_driver'), 'MODEL_GENERAL')
-        self.assertEqual(roles.resolve_role('image_driver'), roles.resolve_role('general'))
-        self.assertEqual(roles.validate_all(), [])
 
     def test_direct_image_backup_can_cover_incompatible_general_models(self):
         os.environ['MODEL_GENERAL'] = 'openai:text-only'
@@ -147,15 +134,7 @@ class ModelRoutingTests(unittest.TestCase):
 
     def test_removed_driver_setting_is_reported(self):
         os.environ['MODEL_IMAGE_DRIVER'] = 'cliproxyapi:old-driver'
-        self.assertTrue(any('MODEL_IMAGE_DRIVER 已合并' in e for e in roles.validate_all()))
-
-    def test_status_shows_general_inheritance_without_driver_setting(self):
-        os.environ.pop('MODEL_PLANNER')
-        status = roles.model_config_status()
-        self.assertIn('MODEL_PLANNER（继承 MODEL_GENERAL）: cliproxyapi:test-general', status)
-        self.assertIn('MODEL_GENERAL: cliproxyapi:test-general', status)
-        self.assertNotIn('MODEL_IMAGE_DRIVER', status)
-        self.assertNotIn('ROLE_APOLOGY', status)
+        self.assertTrue(any('MODEL_IMAGE_DRIVER 已停用' in e for e in roles.validate_all()))
 
     def test_runtime_search_filter_also_rejects_explicit_text_override(self):
         _, candidates = models.model_manager._resolve_candidates(

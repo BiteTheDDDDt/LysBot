@@ -110,7 +110,6 @@ class TurnLifecycleTests(unittest.IsolatedAsyncioTestCase):
             worker = chat.aggregation_buffers[9701].task
             try:
                 await asyncio.wait_for(entered.wait(), 2)
-                self.assertIn("group_9701", agent_runner.active_runs)
                 await chat.handle_chat(bot, event("我说的是去年", message_id=2))
                 self.assertFalse(worker.done())
                 release.set()

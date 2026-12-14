@@ -36,7 +36,7 @@ class PlannerMediaTests(unittest.IsolatedAsyncioTestCase):
         from src.plugins.llm_chat.reply_policy import select_reply_policy
 
         decision = planner._normalize_decision({"action": "reply", "parts": ["text", "image"]}, "reply")
-        policy = select_reply_policy([], decision=decision)
+        policy = select_reply_policy(decision=decision)
         manager = models.ModelManager()
         bot = SimpleNamespace(send_private_msg=AsyncMock(return_value={"message_id": 7}))
 

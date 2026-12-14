@@ -40,7 +40,7 @@ def snapshot(path, target_version=None):
             "embedding_failed": items[3] or 0,
             "embedding_state": dict(
                 db.execute(
-                    "SELECT key,value FROM kv_meta WHERE key LIKE 'memory_embedding_pause:%' OR key LIKE 'memory_embedding_usage:%'"
+                    "SELECT key,value FROM kv_meta WHERE key LIKE 'memory_embedding_usage:%'"
                 )
             ),
         }
@@ -173,7 +173,6 @@ async def administer(args):
                 db.execute(
                     "UPDATE memory_items SET vector_attempts=0,vector_retry_at=0,vector_error=NULL WHERE vector_error IS NOT NULL"
                 )
-                db.execute("DELETE FROM kv_meta WHERE key LIKE 'memory_embedding_pause:%'")
             print(json.dumps(snapshot(args.database)))
     finally:
         await manager.close()

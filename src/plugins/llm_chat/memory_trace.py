@@ -8,21 +8,6 @@ from .memory_index import connect, generation
 from .memory_changes import version
 
 
-async def reference_labels(path, sid, memories):
-    if not any(item.get("memory_id") for kind in ("summaries", "important_info") for item in memories.get(kind, [])):
-        return
-
-    def load():
-        with connect(path) as db:
-            return generation(db, sid)
-
-    gen = await asyncio.to_thread(load)
-    for kind in ("summaries", "important_info"):
-        for item in memories.get(kind, []):
-            if item.get("memory_id"):
-                item["memory_ref"] = f"[h:{gen}:{kind}:{item['memory_id']}]"
-
-
 async def attach_refs(path, sid, messages):
     if not any(m.is_reference and re.search(r"h:\d+:(summaries|important_info):\d+", m.content) for m in messages):
         return

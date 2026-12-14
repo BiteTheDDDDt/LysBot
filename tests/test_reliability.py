@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 import nonebot
+from memory_fixtures import queued_fact_job
 
 nonebot.init()
 
@@ -120,20 +121,36 @@ class MemoryReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.manager._closing = True
         self.db = await self.manager._get_db()
 
-    async def test_cancelled_background_memory_write_releases_database_lock(self):
-        for write in (
-            lambda: self.manager._save_summary('group_71', 'summary', 'range'),
-            lambda: self.manager._enqueue_important_info_job(
-                'group_71', [Message(role='user', content='hello')], user_id=0, start_idx=1, end_idx=1),
+    async def test_cancelled_compression_rolls_back_summary_fact_job_and_cursor(self):
+        for text in ("first", "second", "third"):
+            await self.manager.add_message(0, "user", text, 71)
+
+        async def cancel_at_commit():
+            self.assertEqual(await self.scalar("SELECT COUNT(*) FROM summaries"), 1)
+            self.assertEqual(await self.scalar("SELECT COUNT(*) FROM important_info_jobs"), 1)
+            self.assertEqual(await self.scalar("SELECT compressed_count FROM sessions"), 2)
+            raise asyncio.CancelledError
+
+        with (
+            patch.object(memory_module.config, "enable_summary", True),
+            patch.object(memory_module.config, "enable_important_info", True),
+            patch.object(memory_module.config, "summary_threshold", 2),
+            patch.object(memory_module.config, "summary_messages", 2),
+            patch.object(memory_module.config, "max_history_messages", 1),
+            patch.object(memory_module.model_manager, "chat", AsyncMock(
+                return_value='{"summary":"摘要","memory_candidates":[1]}',
+            )),
+            patch.object(self.db, "commit", cancel_at_commit),
+            self.assertRaises(asyncio.CancelledError),
         ):
-            with patch.object(self.db, 'commit', AsyncMock(side_effect=asyncio.CancelledError)):
-                with self.assertRaises(asyncio.CancelledError):
-                    await write()
-            self.assertFalse(self.db.in_transaction)
-            def independent_write():
-                with closing(sqlite3.connect(self.manager._db_path, timeout=0.1)) as other, other:
-                    other.execute("INSERT OR REPLACE INTO kv_meta(key,value) VALUES('cancel_test','ok')")
-            await asyncio.to_thread(independent_write)
+            await self.manager._compress_history("group_71")
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(await self.scalar("SELECT COUNT(*) FROM summaries"), 0)
+        self.assertEqual(await self.scalar("SELECT COUNT(*) FROM important_info_jobs"), 0)
+        self.assertEqual(await self.scalar("SELECT compressed_count FROM sessions"), 0)
+        self.assertEqual(len(await self.manager.get_history(0, 71)), 3)
+        with closing(sqlite3.connect(self.manager._db_path, timeout=0.1)) as other, other:
+            other.execute("INSERT INTO kv_meta(key,value) VALUES('cancel_test','ok')")
 
     async def test_enrichment_retries_locked_write_without_duplicating_message(self):
         message = await self.manager.add_message(0, 'user', '待识别', 71)
@@ -191,10 +208,7 @@ class MemoryReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('别人的经历不能归给当前用户', text)
 
     async def test_valid_empty_fact_result_completes_job(self):
-        await self.manager._enqueue_important_info_job(
-            "group_71", [Message(role="user", content="hello")], user_id=0, start_idx=1, end_idx=1,
-        )
-        job, _ = await self.manager._load_next_important_info_job()
+        job = await queued_fact_job(self.manager, "group_71", [Message(role="user", content="hello")])
         with patch.object(memory_module.model_manager, "chat", AsyncMock(return_value="[]")):
             await self.manager._process_important_info_job(job)
         self.assertEqual(await self.scalar("SELECT COUNT(*) FROM important_info_jobs"), 0)
@@ -264,41 +278,6 @@ class MemoryReliabilityTests(unittest.IsolatedAsyncioTestCase):
         await self.manager.add_message(0, "user", "third", 71)
         self.assertEqual(await self.scalar("SELECT COUNT(*) FROM messages_detail"), 3)
         self.assertEqual(len(json.loads(await self.scalar("SELECT messages FROM sessions"))), 3)
-
-    async def test_clear_all_does_not_allow_inflight_fact_job_to_resurrect_memory(self):
-        await self.manager.add_message(0, "user", "first", 71)
-        await self.manager._save_summary("group_71", "summary", "range")
-        await self.manager._enqueue_important_info_job(
-            "group_71", [Message(role="user", content="first")], user_id=0, start_idx=1, end_idx=1,
-        )
-        job, _ = await self.manager._load_next_important_info_job()
-        await self.manager.clear_history(0, 71, full=True)
-        await self.manager._complete_important_info_job(job, [(0, "key_event", "old fact")])
-        for table in ("summaries", "important_info", "messages_detail", "important_info_jobs"):
-            self.assertEqual(await self.scalar(f"SELECT COUNT(*) FROM {table}"), 0)
-
-    async def test_short_reset_preserves_recall_and_model(self):
-        await self.manager.add_message(0, "user", "first", 71)
-        await self.manager.set_session_model(0, "openai:test", 71)
-        self.manager._cache.clear()
-        await self.manager.clear_history(0, 71)
-        self.assertEqual(await self.manager.get_history(0, 71), [])
-        self.assertEqual(await self.scalar("SELECT COUNT(*) FROM messages_detail"), 1)
-        self.assertEqual(self.manager.get_session_model(0, 71), "openai:test")
-
-    async def test_old_turn_cannot_restore_messages_after_full_clear(self):
-        entered, release = asyncio.Event(), asyncio.Event()
-        @conversation.serialized_turn(lambda: "group_71")
-        async def old_turn():
-            entered.set()
-            await release.wait()
-            await self.manager.add_message(0, "assistant", "sent before reset", 71)
-        task = asyncio.create_task(old_turn())
-        await entered.wait()
-        await self.manager.clear_history(0, 71, full=True)
-        release.set()
-        await task
-        self.assertEqual(await self.scalar("SELECT COUNT(*) FROM messages_detail"), 0)
 
     async def test_concurrent_append_keeps_every_detail_once(self):
         await asyncio.gather(*(self.manager.add_message(0, "user", str(i), 71) for i in range(20)))

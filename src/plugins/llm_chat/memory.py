@@ -6,7 +6,7 @@ import re
 import aiosqlite
 from collections.abc import Iterable
 from typing import Dict, List, Optional
-from dataclasses import dataclass, asdict, replace
+from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta
 import time
 
@@ -21,8 +21,6 @@ from .config import config
 from .logging_setup import memory_logger as _log
 from .paths import data_path
 from .text_safety import unicode_safe
-
-LLMMessage = Message
 
 MIGRATION_INSERT_BATCH_SIZE = 200
 IMPORTANT_INFO_RETRY_DELAYS = (60, 300, 900, 1800, 3600)
@@ -46,16 +44,6 @@ class FactRecord(tuple):
         obj=super().__new__(cls,(owner,kind,content))
         obj.provenance=provenance
         return obj
-
-
-def _is_expected_model_call_error(error: Exception) -> bool:
-    """模型链路失败已有 LLM 调用日志，这里避免重复打印长堆栈。"""
-    msg = str(error)
-    return (
-        "API 请求出现错误" in msg
-        or "所有候选模型均不可用" in msg
-        or "上游返回空" in msg
-    )
 
 
 def _parse_important_info_entries(
@@ -152,16 +140,6 @@ def _parse_scoped_important_info_entries(
 
 
 
-@dataclass
-class SessionInfo:
-    """会话信息"""
-    session_id: str  # user_{qq} 或 group_{group_id}
-    messages: List[Dict]
-    model: str
-    created_at: str
-    updated_at: str
-
-
 class MemoryManager:
     """记忆管理器 - 三层记忆体系"""
 
@@ -206,7 +184,6 @@ class MemoryManager:
         self._summary_tasks: Dict[str, asyncio.Task] = {}
         self._summary_retry_at: Dict[str, float] = {}
         self._summary_failures: Dict[str, int] = {}
-        self._session_epochs: Dict[str, int] = {}
         self._maintenance_task: Optional[asyncio.Task] = None
         self.search_index = None
 
@@ -426,52 +403,15 @@ class MemoryManager:
             await self._migrate_messages_detail_once()
             return self._db
 
-    async def _enqueue_important_info_job(
-        self,
-        session_id: str,
-        messages: List[Message],
-        user_id: int,
-        start_idx: int,
-        end_idx: int,
-    ) -> None:
-        now = datetime.now().isoformat()
-        job_key = f"{session_id}:{start_idx}-{end_idx}"
-        payload = [
-            {
-                "role": message.role,
-                "content": message.content,
-                "name": message.name,
-                "sender_id": message.sender_id,
-                "timestamp": message.timestamp,
-                "source_id": message.source_id,
-            }
-            for message in messages
-            if message.role in ("user", "assistant")
-        ]
-        messages_json = json.dumps(payload, ensure_ascii=False)
-
-        async with measured_write_lock(self._write_lock, "memory._enqueue_important_info_job"):
-            db = await self._get_db()
-            try:
-                await db.execute(
-                    """
-                    INSERT OR IGNORE INTO important_info_jobs (
-                        job_key, session_id, user_id, messages_json, attempts,
-                        next_retry_at, last_error, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, 0, ?, NULL, ?, ?)
-                    """,
-                    (job_key, session_id, user_id, messages_json, now, now, now),
-                )
-                await db.commit()
-            except BaseException:
-                await self._rollback_safely(db)
-                raise
-
-        self._ensure_important_info_worker()
-        self._important_info_worker_wakeup.set()
-        _log.info(
-            f"重要信息任务已入持久化队列: job={job_key}, "
-            f"messages={len(payload)}"
+    @staticmethod
+    async def _insert_important_info_job(db, session_id, messages, user_id, start_idx, end_idx, now):
+        """Queue the selected messages in the same transaction as their summary."""
+        await db.execute(
+            "INSERT OR IGNORE INTO important_info_jobs "
+            "(job_key,session_id,user_id,messages_json,attempts,next_retry_at,created_at,updated_at) "
+            "VALUES (?,?,?,?,0,?,?,?)",
+            (f"{session_id}:{start_idx}-{end_idx}", session_id, user_id,
+             json.dumps([asdict(m) for m in messages], ensure_ascii=False), now, now, now),
         )
 
     async def _load_next_important_info_job(self) -> tuple[Optional[dict], float]:
@@ -758,7 +698,6 @@ class MemoryManager:
         if not config.enable_summary or self._summarizing.get(session_id):
             return
         self._summarizing[session_id] = True
-        epoch = self._session_epochs.get(session_id, 0)
         split_remaining = 0
         try:
             while True:
@@ -832,8 +771,6 @@ class MemoryManager:
                     _log.warning(f"摘要失败，保留原消息待重试 session={session_id}: {error}")
                     return
                 async with self._session_lock(session_id):
-                    if self._session_epochs.get(session_id, 0) != epoch:
-                        return
                     current = self._cache.get(session_id, [])
                     visible = [m for m in current if m.role in {"user", "assistant"} and not m.is_thinking]
                     if ([id(m) for m in visible[:len(batch)]] != [id(m) for m in batch]
@@ -869,12 +806,8 @@ class MemoryManager:
                                         [(session_id, config.persona_file, mid, text) for mid, text in self_quotes.items()],
                                     )
                                 if config.enable_important_info and memory_candidates and not stale:
-                                    await db.execute(
-                                        "INSERT OR IGNORE INTO important_info_jobs "
-                                        "(job_key,session_id,user_id,messages_json,attempts,next_retry_at,created_at,updated_at) "
-                                        "VALUES (?,?,?,?,0,?,?,?)",
-                                        (f"{session_id}:{start_idx}-{end_idx}",session_id,user_id,
-                                         json.dumps([asdict(m) for m in memory_candidates],ensure_ascii=False),now,now,now),
+                                    await self._insert_important_info_job(
+                                        db, session_id, memory_candidates, user_id, start_idx, end_idx, now,
                                     )
                                 await self._persist_session(db, session_id, remaining, end_idx)
                                 await db.commit()
@@ -899,21 +832,6 @@ class MemoryManager:
                 self._important_info_worker_wakeup.set()
         finally:
             self._summarizing[session_id] = False
-
-    async def _save_summary(self, session_id: str, content: str, time_range: str):
-        """保存独立摘要到数据库（永久保留）"""
-        now = datetime.now().isoformat()
-        async with measured_write_lock(self._write_lock, "memory._save_summary"):
-            db = await self._get_db()
-            try:
-                await db.execute(
-                    "INSERT INTO summaries (session_id, content, time_range, created_at) VALUES (?, ?, ?, ?)",
-                    (session_id, content, time_range, now)
-                )
-                await db.commit()
-            except BaseException:
-                await self._rollback_safely(db)
-                raise
 
     async def _extract_important_info(
         self,
@@ -1050,161 +968,6 @@ class MemoryManager:
             records.append(FactRecord(owner,kind,content,metadata))
         return records
 
-    async def _extract_keywords(self, text: str, session_id: str = "_unknown_") -> List[str]:
-        """从文本中提取关键词（使用 judge 模型）"""
-        text_preview = (text or "").strip()
-        if not text_preview:
-            return []
-
-
-        system_prompt = """你是关键词提取器。
-【核心规则】
-1. 禁止进行长篇大论的推理。
-2. 请直接给出结果，不要在输出前进行任何自我对话。
-3. 必须在正式回复字段中输出关键词。
-
-要求：
-- 只输出关键词，用逗号分隔
-- 优先输出原文，覆盖主题和实体
-- 数量：3-10个
-"""
-
-
-
-        try:
-            raw_result = ""
-            _log.debug(f"关键词原始输入: {text_preview}")
-            user_prompt = f"文本：\n{text_preview}\n\n请仅输出关键词列表"
-
-            messages = [
-                LLMMessage(role="system", content=system_prompt),
-                LLMMessage(role="user", content=user_prompt)
-            ]
-
-            result = await model_manager.chat(messages, role="keyword_extract", caller="memory:keyword_extract", session_id=session_id)
-            raw_result = result if result is not None else ""
-            _log.debug(f"关键词模型原始返回: {raw_result!r}, 长度={len(raw_result)}")
-
-            raw = raw_result.strip()
-            if not raw:
-                return []
-            raw = raw.replace("，", ",")
-
-            parts = [p.strip() for p in raw.replace("\n", ",").split(",")]
-            keywords = [p for p in parts if p]
-            if not keywords:
-                _log.warning(f"关键词解析为空，原始输出: {raw}")
-            return list(dict.fromkeys(keywords))[:10]
-
-
-        except Exception as e:
-            if _is_expected_model_call_error(e):
-                _log.warning(f"关键词提取失败，返回空列表 session={session_id}: {type(e).__name__}: {e}")
-            else:
-                _log.exception(f"关键词提取失败: {e}")
-            return []
-
-
-
-
-
-
-    async def retrieve_related(self, session_id: str, query: str, user_id: int = 0, max_summaries: int = None, max_info: int = None) -> dict:
-        """根据当前对话检索相关历史记忆
-
-        Args:
-            session_id: 会话ID
-            query: 当前查询文本
-            user_id: 当前用户ID，用于过滤个人重要信息
-            max_summaries: 最多返回摘要数
-            max_info: 每种类型最多返回的重要信息数
-
-        检索策略：
-        1. 最近的N个摘要直接返回（不需要检索）
-        2. 历史摘要通过关键词匹配检索
-        3. 重要信息：按类型分别检索，每种类型返回最近的max_info条匹配结果
-        """
-        max_summaries = max_summaries or config.max_retrieve_summaries
-        max_info = max_info or config.max_retrieve_info
-        recent_count = config.recent_summaries
-
-        results = {
-            "summaries": [],
-            "important_info": []
-        }
-
-        # 提取查询关键词
-        _log.debug(f"检索query长度={len(query or '')}")
-        keywords = await self._extract_keywords(query, session_id=session_id)
-        _log.debug(f"检索关键词: {keywords}")
-
-
-
-        from .memory_changes import active_sql
-        db = await self._get_db()
-        # 1. 获取最近N个摘要（直接返回）
-        async with db.execute(
-            f"SELECT id, content, time_range FROM summaries WHERE session_id = ? AND {active_sql('summaries')} ORDER BY id DESC LIMIT ?",
-            (session_id, recent_count)
-        ) as cursor:
-            recent_rows = await cursor.fetchall()
-            recent_ids = [r[0] for r in recent_rows] if recent_rows else []
-            for row in recent_rows:
-                results["summaries"].append({
-                    "content": row[1],
-                    "time_range": row[2],
-                    "match_type": "recent"
-                })
-
-        # 2. 关键词搜索历史摘要（排除最近的）
-        if keywords and max_summaries > recent_count:
-            # 构建LIKE查询
-            like_conditions = " OR ".join(["content LIKE ?" for _ in keywords])
-            like_params = [f"%{kw}%" for kw in keywords]
-
-            exclude_ids = ",".join(["?" for _ in recent_ids]) if recent_ids else "0"
-
-            async with db.execute(f"""
-                SELECT content, time_range FROM summaries
-                WHERE session_id = ? AND {active_sql('summaries')} AND id NOT IN ({exclude_ids}) AND ({like_conditions})
-                ORDER BY id DESC LIMIT ?
-            """, [session_id] + recent_ids + like_params + [max_summaries - recent_count]) as cursor:
-                rows = await cursor.fetchall()
-                for row in rows:
-                    results["summaries"].append({
-                        "content": row[0],
-                        "time_range": row[1],
-                        "match_type": "keyword"
-                    })
-
-        # 3. 关键词搜索重要信息（按类型分别检索，优先最近）
-        if keywords:
-            like_conditions = " OR ".join(["content LIKE ?" for _ in keywords])
-            like_params = [f"%{kw}%" for kw in keywords]
-
-            # 对每种类型分别检索，每种类型取最近的max_info条匹配结果
-            for info_type in config.important_info_types:
-                async with db.execute(f"""
-                    SELECT user_id, info_type, content, created_at FROM important_info
-                    WHERE session_id = ? AND {active_sql('important_info')}
-                      AND (user_id = ? OR user_id = 0)
-                      AND info_type = ?
-                      AND ({like_conditions})
-                    ORDER BY created_at DESC
-                    LIMIT ?
-                """, [session_id, user_id, info_type] + like_params + [max_info]) as cursor:
-                    rows = await cursor.fetchall()
-                    for row in rows:
-                        results["important_info"].append({
-                            "user_id": row[0],
-                            "type": row[1],
-                            "content": row[2],
-                            "created_at": row[3]
-                        })
-
-        _log.info(f"检索结果: {len(results['summaries'])}个摘要, {len(results['important_info'])}条重要信息")
-        return results
-
     async def get_all_summaries(self, session_id: str) -> List[dict]:
         """获取所有摘要（用于查看）"""
         db = await self._get_db()
@@ -1224,124 +987,6 @@ class MemoryManager:
         ) as cursor:
             rows = await cursor.fetchall()
             return [{"user_id": r[0], "type": r[1], "content": r[2], "created_at": r[3]} for r in rows]
-
-    async def get_recent_important_info(self, session_id: str, user_id: int, limit_per_type: int = 1) -> List[dict]:
-        """获取指定用户最近的重要信息，不依赖关键词检索"""
-        if not config.enable_important_info:
-            return []
-
-        limit_per_type = max(1, limit_per_type)
-        from .memory_changes import active_sql
-        db = await self._get_db()
-        results = []
-
-        for info_type in config.important_info_types:
-            async with db.execute(
-                f"""
-                    SELECT user_id, info_type, content, created_at, id
-                    FROM important_info
-                    WHERE session_id = ? AND {active_sql('important_info')}
-                      AND (user_id = ? OR user_id = 0)
-                      AND info_type = ?
-                    ORDER BY created_at DESC
-                    LIMIT ?
-                """,
-                (session_id, user_id, info_type, limit_per_type)
-            ) as cursor:
-                rows = await cursor.fetchall()
-                for row in rows:
-                    results.append({
-                        "user_id": row[0],
-                        "type": row[1],
-                        "content": row[2],
-                        "created_at": row[3],
-                        "id": row[4]
-                    })
-
-        return results
-
-    async def get_fixed_context_memory(
-        self,
-        session_id: str,
-        participant_ids: List[int],
-    ) -> dict:
-        """Return deterministic recent summaries and participant profile facts."""
-        max_participants = max(1, int(config.fixed_context_max_participants))
-        per_type = max(1, int(config.fixed_context_info_per_type))
-        max_info = max(1, int(config.fixed_context_max_info))
-
-        normalized_ids: List[int] = []
-        for raw_user_id in participant_ids:
-            try:
-                normalized = int(raw_user_id)
-            except (TypeError, ValueError):
-                continue
-            if normalized <= 0 or normalized in normalized_ids:
-                continue
-            normalized_ids.append(normalized)
-            if len(normalized_ids) >= max_participants:
-                break
-
-        results = {"summaries": [], "important_info": []}
-        from .memory_changes import active_sql
-        db = await self._get_db()
-        recent_summary_count = max(0, int(config.recent_summaries))
-        if recent_summary_count:
-            async with db.execute(
-                f"""
-                SELECT id, content, time_range
-                FROM summaries
-                WHERE session_id = ? AND {active_sql('summaries')}
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (session_id, recent_summary_count),
-            ) as cursor:
-                for mid, content, time_range in await cursor.fetchall():
-                    results["summaries"].append({
-                        "content": content,
-                        "time_range": time_range,
-                        "match_type": "fixed_recent", "memory_id": mid,
-                    })
-
-        owner_ids = [0, *normalized_ids]
-        placeholders = ",".join("?" for _ in owner_ids)
-        async with db.execute(
-            f"""
-            SELECT user_id, info_type, content, created_at, id FROM (
-                SELECT user_id, info_type, content, created_at, id,
-                       ROW_NUMBER() OVER (PARTITION BY user_id,info_type ORDER BY created_at DESC,id DESC) AS rn
-                FROM important_info
-                WHERE session_id = ? AND {active_sql('important_info')} AND user_id IN ({placeholders})
-                  AND (info_type != 'emotion_state' OR created_at >= ?)
-            ) WHERE rn <= ?
-            ORDER BY created_at DESC, id DESC LIMIT ?
-            """,
-            [session_id, *owner_ids,
-             (datetime.now()-timedelta(hours=max(1, config.memory_emotion_max_age_hours))).isoformat(),
-             per_type, max_info],
-        ) as cursor:
-            rows = await cursor.fetchall()
-
-        counts: Dict[tuple[int, str], int] = {}
-        seen_content: set[tuple[int, str, str]] = set()
-        for owner_id, info_type, content, created_at, mid in rows:
-            key = (int(owner_id), str(info_type))
-            content_key = (key[0], key[1], str(content))
-            if counts.get(key, 0) >= per_type or content_key in seen_content:
-                continue
-            counts[key] = counts.get(key, 0) + 1
-            seen_content.add(content_key)
-            results["important_info"].append({
-                "memory_id": mid, "user_id": key[0],
-                "type": key[1],
-                "content": content,
-                "created_at": created_at,
-            })
-            if len(results["important_info"]) >= max_info:
-                break
-
-        return results
 
     def _trim_thinking_messages(self, session_id: str):
         """限制自我思考消息数量，清理最旧的思考内容"""
@@ -1433,55 +1078,6 @@ class MemoryManager:
         except Exception as e:
             _log.exception(f"[migrate] 迁移 messages_detail 失败（不影响运行）: {e}")
 
-    async def _insert_message_detail(self, session_id: str, msg: "Message"):
-        """把单条消息双写到 messages_detail。失败仅记录日志，不影响主流程。"""
-        try:
-            async with measured_write_lock(self._write_lock, "memory._insert_message_detail"):
-                db = await self._get_db()
-                await db.execute(
-                    "INSERT INTO messages_detail "
-                    "(session_id, role, name, sender_id, content, is_thinking, timestamp) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        session_id,
-                        msg.role,
-                        msg.name,
-                        msg.sender_id,
-                        msg.content if isinstance(msg.content, str) else str(msg.content),
-                        1 if msg.is_thinking else 0,
-                        msg.timestamp or datetime.now().isoformat(),
-                    ),
-                )
-                await db.commit()
-        except Exception as e:
-            _log.warning(f"[messages_detail] 写入失败 session={session_id}: {e}")
-
-    async def search_messages_detail(
-        self,
-        session_id: str,
-        keyword: Optional[str] = None,
-        sender_name: Optional[str] = None,
-        sender_ids: Optional[List[int]] = None,
-        since: Optional[str] = None,
-        until: Optional[str] = None,
-        role: Optional[str] = None,
-        roles: Optional[List[str]] = None,
-        keyword_mode: str = "all",
-        limit: int = 20,
-    ) -> List[Dict]:
-        return await self._queries.search_messages_detail(
-            session_id,
-            keyword,
-            sender_name,
-            sender_ids,
-            since,
-            until,
-            role,
-            roles,
-            keyword_mode,
-            limit,
-        )
-
     async def recall_memory(
         self,
         *,
@@ -1535,9 +1131,6 @@ class MemoryManager:
         _log.debug(f"add_message: session_id={session_id}, role={role}, content={content[:30] if content else None}...")
 
         async with self._session_lock(session_id):
-            from .conversation import memory_write_allowed
-            if not memory_write_allowed(session_id):
-                return
             if session_id not in self._cache:
                 await self._load_session(session_id)
             messages = self._cache.setdefault(session_id, [])
@@ -1563,8 +1156,6 @@ class MemoryManager:
 
     async def record_decision(self, session_id: str, source_ids: Iterable[int | None], decision: dict) -> None:
         """Attach participation and delivery to the incoming rows without changing their text."""
-        from .conversation import memory_write_allowed
-
         ids = {i for i in source_ids if isinstance(i, int) and i > 0}
         payload = _interaction_json(decision)
         if not ids or not payload:
@@ -1584,8 +1175,6 @@ class MemoryManager:
             return
         try:
             async with measured_write_lock(self._write_lock, "memory.record_decision"):
-                if not memory_write_allowed(session_id):
-                    return
                 try:
                     await db.execute(sql, (payload, session_id, *ids))
                     await db.commit()
@@ -1602,12 +1191,8 @@ class MemoryManager:
         Source UPDATE triggers rebuild its search projection. A reset/deletion
         must never turn late image analysis into a new message or a new session.
         """
-        from .conversation import memory_write_allowed
-
         session_id = self._get_session_id(user_id, group_id)
         async with self._session_lock(session_id):
-            if not memory_write_allowed(session_id):
-                return False
             if session_id not in self._cache:
                 await self._load_session(session_id)
             if self._pending_details.get(session_id):
@@ -1623,8 +1208,6 @@ class MemoryManager:
             for attempt in range(SQLITE_WRITE_RETRIES):
                 async with measured_write_lock(self._write_lock, "memory.enrich_message"):
                     try:
-                        if not memory_write_allowed(session_id):
-                            return False
                         cursor = await db.execute(
                             "UPDATE messages_detail SET content=?, interaction_json=CASE WHEN ? IS NULL "
                             "THEN interaction_json ELSE json_patch(COALESCE(interaction_json,'{}'),?) END "
@@ -1789,49 +1372,6 @@ class MemoryManager:
                     if not isinstance(error, aiosqlite.OperationalError) or not self._is_database_locked_error(error) or attempt >= SQLITE_WRITE_RETRIES - 1:
                         raise
             await asyncio.sleep(SQLITE_WRITE_RETRY_BASE_DELAY * (attempt + 1))
-
-    async def clear_history(self, user_id: int, group_id: Optional[int] = None, *, full: bool = False):
-        """Reset the short context, or explicitly remove all recallable conversation memory."""
-        session_id = self._get_session_id(user_id, group_id)
-        async with self._session_lock(session_id):
-            await self._load_session(session_id)
-            async with measured_write_lock(self._write_lock, "memory.clear_history"):
-                db = await self._get_db()
-                try:
-                    await db.execute("UPDATE sessions SET messages='[]' WHERE session_id=?", (session_id,))
-                    if full:
-                        # Persist the tombstone before source-delete triggers fire.
-                        await db.execute("""INSERT INTO kv_meta(key,value) VALUES(?, '1')
-                            ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1""",
-                            ("memory_generation:"+session_id,))
-                        for table in ("messages_detail", "summaries", "important_info", "important_info_jobs", "memory_changes"):
-                            await db.execute(f"DELETE FROM {table} WHERE session_id=?", (session_id,))
-                        async with db.execute("SELECT 1 FROM sqlite_master WHERE name='memory_fts'") as cursor:
-                            if await cursor.fetchone():
-                                await db.execute("DELETE FROM memory_fts WHERE rowid IN (SELECT id FROM memory_items WHERE session_id=?)", (session_id,))
-                        await db.execute("DELETE FROM memory_links WHERE item_id IN (SELECT id FROM memory_items WHERE session_id=?)", (session_id,))
-                        for table in ("memory_items", "memory_index_jobs", "agent_runs"):
-                            await db.execute(f"DELETE FROM {table} WHERE session_id=?", (session_id,))
-                        await db.execute("INSERT OR REPLACE INTO kv_meta(key,value) VALUES(?, 'pending')", ("memory_purge:"+session_id,))
-                        await db.execute("UPDATE sessions SET compressed_count=0 WHERE session_id=?", (session_id,))
-                    await db.commit()
-                except BaseException:
-                    await self._rollback_safely(db)
-                    raise
-            from .conversation import invalidate
-            invalidate(session_id, forget=True)
-            self._session_epochs[session_id] = self._session_epochs.get(session_id, 0) + 1
-            self._cache[session_id] = []
-            self._pending_details.pop(session_id, None)
-            self._dirty_sessions.discard(session_id)
-            self._summary_retry_at.pop(session_id, None)
-            self._summary_failures.pop(session_id, None)
-            if full:
-                self._compressed_count[session_id] = 0
-        task = self._summary_tasks.pop(session_id, None)
-        if task and task is not asyncio.current_task():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
 
     async def set_session_model(
         self,

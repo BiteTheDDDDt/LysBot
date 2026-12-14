@@ -79,7 +79,6 @@ class IdleMemeTests(unittest.IsolatedAsyncioTestCase):
         self.pick = patches.enter_context(patch.object(idle.meme_manager, 'pick_random', AsyncMock(return_value=self.meme)))
         self.send = patches.enter_context(patch.object(tools, 'send_picked_meme', AsyncMock(side_effect=self.mark_sent)))
         self.remember = patches.enter_context(patch.object(idle.memory_manager, 'add_message', AsyncMock()))
-        patches.enter_context(patch.object(idle.proactive_manager, 'mark_just_spoke'))
 
     async def mark_sent(self, *args, **kwargs):
         tools._meme_context.get()['last_sent'] = {

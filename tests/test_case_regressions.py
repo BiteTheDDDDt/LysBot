@@ -9,7 +9,7 @@ import nonebot
 
 nonebot.init()
 
-from src.plugins.llm_chat import incoming, model_adapters, agent_runner, chat, context_builder, models, tools
+from src.plugins.llm_chat import incoming, model_adapters, agent_runner, context_builder, models, tools
 from src.plugins.llm_chat.config import config
 from test_tool_rounds import FakeToolMessage, make_response, make_tool_call
 
@@ -166,14 +166,11 @@ class CaseRegressions(unittest.IsolatedAsyncioTestCase):
     async def test_empty_meme_selection_is_visible_without_changing_literal_user_content(self):
         from src.plugins.llm_chat.planner import PlannerDecision, ReplyPart
         question = '解释代码里的 "[表情: 捂脸笑]"'
-        with (
-            patch.object(context_builder.memory_manager, "get_fixed_context_memory", AsyncMock(return_value={})),
-        ):
-            messages = await context_builder.build_context_messages(
-                history=[], session_id="user_42", query="", user_id=42, group_id=None,
-                user_content=question, planner_decision=PlannerDecision(parts=[ReplyPart("meme", "cute")]),
-                planned_meme=None,
-            )
+        messages = await context_builder.build_context_messages(
+            history=[], session_id="user_42", user_id=42, group_id=None,
+            user_content=question, planner_decision=PlannerDecision(parts=[ReplyPart("meme", "cute")]),
+            planned_meme=None,
+        )
         self.assertIn("本轮表情预选结果", messages[0].content)
         self.assertIn("不代表没有图库", messages[0].content)
         self.assertEqual(messages[-1].content, question)

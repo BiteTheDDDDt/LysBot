@@ -22,13 +22,14 @@ from .execution import ExecutionPolicy, execution_scope, operation
 from .delivery import deliver_digest
 from .delivery_outbox import DeliveryOutbox
 
-from .card_renderer import SVG_WIDTH as SVG_WIDTH, save_card_image
+from .card_renderer import save_card_image
 from .card_templates import render_card
 from .config import config
 from .llm_logger import finish_call, start_call
 from .memory import memory_manager
 from .model_identity import format_model_spec_label
 from .models import Message as LLMMessage, model_manager
+from .news_sources import publication_date as source_publication_date
 from .paths import data_path
 from .providers import get_provider_proxy, parse_spec
 from .roles import resolve_role
@@ -36,14 +37,12 @@ from .roles import resolve_role
 
 AUTOMATED_NEWS_PREFIX = "【每日新闻播报】"
 NEWS_IMAGE_DIR = data_path("news_broadcasts")
-NEWS_CARD_GAP = 22
 NEWS_SIGNAL_LABELS = (
     "明确进展",
     "风向变化",
     "争议升温",
     "数据变化",
 )
-from .news_sources import publication_date as source_publication_date
 
 
 def _clean_editorial_text(raw_value: object, limit: int) -> str:
@@ -158,104 +157,6 @@ def _valid_http_url(raw_value: object) -> Optional[str]:
     return value
 
 
-def parse_news_payload(
-    raw_text: str,
-    *,
-    earliest_date: date,
-    latest_date: date,
-    max_items: int,
-) -> Optional[dict]:
-    """解析并校验联网模型输出；过期、无链接和重复新闻会被丢弃。"""
-    data = _json_object_from_text(raw_text)
-    if data is None:
-        return None
-
-    raw_items = data.get("items")
-    if raw_items is None:
-        raw_items = data.get("news")
-    if not isinstance(raw_items, list):
-        return None
-
-    items: list[dict] = []
-    seen_urls: set[str] = set()
-    seen_headlines: set[str] = set()
-    limit = max(1, min(int(max_items), 10))
-    for raw_item in raw_items:
-        if not isinstance(raw_item, dict):
-            continue
-        headline = str(raw_item.get("headline") or raw_item.get("title") or "").strip()
-        summary = str(raw_item.get("summary") or raw_item.get("description") or "").strip()
-        source = str(raw_item.get("source") or raw_item.get("publisher") or "").strip()
-        topic = str(raw_item.get("topic") or raw_item.get("interest") or "相关话题").strip()
-        published = _publication_date(
-            raw_item.get("published_at") or raw_item.get("published_date") or raw_item.get("date")
-        )
-        url = _valid_http_url(raw_item.get("url") or raw_item.get("link"))
-
-        if not headline or not summary or not source or published is None or url is None:
-            continue
-        if not (earliest_date <= published <= latest_date):
-            continue
-
-        url_key = url.rstrip("/").lower()
-        headline_key = re.sub(r"\W+", "", headline).lower()
-        if url_key in seen_urls or (headline_key and headline_key in seen_headlines):
-            continue
-        seen_urls.add(url_key)
-        seen_headlines.add(headline_key)
-        items.append(
-            {
-                "topic": topic[:40],
-                "headline": headline[:120],
-                "summary": summary[:240],
-                "source": source[:80],
-                "published_at": published.isoformat(),
-                "url": url,
-            }
-        )
-        if len(items) >= limit:
-            break
-
-    focus_topics: list[str] = []
-    for item in items:
-        if item["topic"] not in focus_topics:
-            focus_topics.append(item["topic"])
-
-    intro = str(data.get("intro") or "").strip()[:160]
-    return {
-        "title": "新闻",
-        "intro": intro,
-        "focus_topics": focus_topics,
-        "items": items,
-    }
-
-
-def build_news_search_prompt(card_data: dict, *, now: datetime) -> str:
-    """只向搜索模型提供简报话题，不发送成员名单或完整聊天内容。"""
-    topics = [
-        str(item).strip()
-        for item in (card_data.get("topics") or [])
-        if str(item).strip()
-    ][:8]
-    earliest = now - timedelta(hours=max(1, int(config.news_lookback_hours)))
-    topics_json = json.dumps(topics, ensure_ascii=False)
-    return (
-        "你是群聊新闻编辑。请先从候选话题中挑出适合检索公共新闻的兴趣点，再使用联网搜索查新闻。\n"
-        "纯群内玩笑、成员私事、无法对应公共实体的话题必须忽略；没有合格新闻时不要凑数。\n"
-        f"当前本地时间：{now.isoformat(timespec='minutes')}。\n"
-        f"只收录发布时间在 {earliest.isoformat(timespec='minutes')} 到 "
-        f"{now.isoformat(timespec='minutes')} 之间的报道。页面只有更新时间、无法确认首发时间时不要收录。\n"
-        f"最多返回 {max(1, min(int(config.news_max_items), 10))} 条，每个兴趣点优先 1-2 条。\n"
-        "每条必须来自实际搜索结果，包含可访问的原文 URL、媒体/官方来源名称和 YYYY-MM-DD 发布日期。\n"
-        "summary 用中文写 1-2 句客观摘要，不要加入搜索结果没有支持的推测。\n"
-        "只输出一个 JSON 对象，不要 markdown 或解释。结构：\n"
-        '{"intro":"一句简短开场，可为空","items":['
-        '{"topic":"对应兴趣点","headline":"标题","summary":"摘要",'
-        '"source":"来源","published_at":"YYYY-MM-DD","url":"https://..."}]}\n'
-        f"【群聊兴趣候选】{topics_json}"
-    )
-
-
 def _fallback_interests(topics: list[str], limit: int) -> list[dict]:
     return [
         {"label": topic[:40], "query": topic[:120]}
@@ -335,16 +236,6 @@ async def extract_news_plan(
         if len(interests) >= limit:
             break
     return {"intro": "", "interests": interests}
-
-
-async def extract_news_interests(
-    card_data: dict,
-    *,
-    session_id: Optional[str] = None,
-) -> list[dict]:
-    """兼容调用方：只返回新闻兴趣点列表。"""
-    plan = await extract_news_plan(card_data, session_id=session_id)
-    return plan["interests"]
 
 
 def _dashscope_native_base_url() -> str:
@@ -799,15 +690,6 @@ async def generate_news_payload(
 ) -> Optional[dict]:
     """从简报提取兴趣点，逐项原生搜索，并回填真实来源元数据。"""
     now = now or datetime.now()
-    topics = [str(item).strip() for item in (card_data.get("topics") or []) if str(item).strip()]
-    if not topics and not recent_topics:
-        return {
-            "title": "新闻",
-            "intro": "",
-            "focus_topics": [],
-            "items": [],
-        }
-
     interest_plan = await extract_news_plan(card_data, session_id=session_id, recent_topics=recent_topics)
     interests = interest_plan["interests"]
     if not interests:

@@ -102,20 +102,14 @@ class MemoryRecallTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["hits"][0]["source"], "generated_media")
         self.assertIn("实际画面", result["hits"][0]["content"])
 
-    async def test_fixed_context_contains_only_active_participant_facts(self):
-        with (
-            patch.object(memory_module.config, "fixed_context_max_participants", 5),
-            patch.object(memory_module.config, "fixed_context_info_per_type", 1),
-            patch.object(memory_module.config, "fixed_context_max_info", 20),
-            patch.object(memory_module.config, "recent_summaries", 2),
-        ):
-            result = await self.manager.get_fixed_context_memory("group_7", [101])
-
-        contents = [item["content"] for item in result["important_info"]]
+    async def test_recall_includes_only_requested_owners_and_group_facts(self):
+        result = await self.manager.recall_memory(
+            session_id="group_7", sources=["important_info"], sender_ids=[0, 101],
+        )
+        contents = [item["content"] for item in result["hits"]]
         self.assertIn("群里计划制作角色合影。", contents)
         self.assertIn("甲偏好蓝色汉服。", contents)
         self.assertNotIn("乙偏好红色外套。", contents)
-        self.assertEqual(len(result["summaries"]), 1)
 
     async def test_recall_tool_returns_structured_results_for_iterative_search(self):
         token = models.current_session_id.set("group_7")

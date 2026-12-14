@@ -445,25 +445,27 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("一只猫", enriched[0][1])
         self.assertTrue(await chat.should_respond(event))
 
-    async def test_clear_during_vision_discards_old_enrichment_and_passive_reply(self):
+    async def test_mute_during_vision_discards_old_enrichment_and_passive_reply(self):
         entered, release = self.blocked_vision()
         event = self.event(Message("这张是什么") + MessageSegment.image(self.image_url))
         recording = self.spawn_record(event)
         await asyncio.wait_for(entered.wait(), timeout=5)
-        self.assertEqual(len(await self.rows()), 1)
-        await self.manager.clear_history(123, self.group_id, full=True)
+        raw = await self.rows()
+        self.assertIn("等待识别", raw[0][1])
+        chat.pause_group_replies(self.group_id)
         release.set()
         await asyncio.wait_for(recording, timeout=5)
-        self.assertEqual(await self.rows(), [])
+        self.assertEqual(await self.rows(), raw)
         self.assertTrue(event._llm_record_obsolete)
         self.assertFalse(await chat.should_respond(event))
         self.bot.send.assert_not_awaited()
 
-    async def test_reset_after_recorder_returns_rejects_the_same_event_at_chat_matcher(self):
+    async def test_mute_after_recording_rejects_the_same_event_at_chat_matcher(self):
         event = self.event("请回答这个问题")
         await chat.record_group_message(self.bot, event)
         self.assertTrue(await chat.should_respond(event))
-        await self.manager.clear_history(123, self.group_id, full=True)
+        raw = await self.rows()
+        chat.pause_group_replies(self.group_id)
         self.assertFalse(await chat.should_respond(event))
         with (
             patch.object(chat, "resolve_incoming_message", AsyncMock()) as resolve,
@@ -475,9 +477,9 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         aggregate.assert_not_awaited()
         single.assert_not_awaited()
         self.assertTrue(event._llm_record_obsolete)
-        self.assertEqual(await self.rows(), [])
+        self.assertEqual(await self.rows(), raw)
 
-    async def test_reset_during_chat_download_prevents_image_cache_and_aggregation(self):
+    async def test_mute_during_chat_download_prevents_image_cache_and_aggregation(self):
         event = self.event(Message("看看这张图") + MessageSegment.image(self.image_url))
         await chat.record_group_message(self.bot, event)
         entered, release = asyncio.Event(), asyncio.Event()
@@ -497,14 +499,15 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
             task = asyncio.create_task(chat.handle_chat(self.bot, event))
             self.tasks.append(task)
             await asyncio.wait_for(entered.wait(), timeout=5)
-            await self.manager.clear_history(123, self.group_id, full=True)
+            raw = await self.rows()
+            chat.pause_group_replies(self.group_id)
             release.set()
             await asyncio.wait_for(task, timeout=5)
         capture.assert_not_called()
         aggregate.assert_not_awaited()
         single.assert_not_awaited()
         self.assertFalse(await chat.should_respond(event))
-        self.assertEqual(await self.rows(), [])
+        self.assertEqual(await self.rows(), raw)
 
     async def test_background_image_capacity_keeps_busy_placeholder_without_extra_vision(self):
         entered, release = self.blocked_vision()
@@ -520,7 +523,6 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
             rows = await self.rows()
             self.assertEqual(len(rows), 2)
             self.assertIn("后台繁忙", rows[1][1])
-            self.assertEqual(second._llm_memory_content, rows[1][1])
             self.assertEqual(chat._incoming_image_tasks, image_tasks)
             self.assertEqual(chat._incoming_tasks, all_tasks)
             self.assertEqual(chat.model_manager.analyze_image_for_meme.await_count, 1)
@@ -539,9 +541,8 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         chat.proactive_manager.try_proactive.assert_not_awaited()
         rows = await self.rows()
         self.assertIn("等待展开", rows[0][1])
-        self.assertEqual(event._llm_memory_content, rows[0][1])
 
-    async def test_existing_aggregation_worker_accepts_a_new_generation_after_reset(self):
+    async def test_existing_aggregation_worker_accepts_a_new_generation_after_mute(self):
         accepted = []
 
         async def merged(_bot, _group_id, batch, *, _collected_until=None):
@@ -558,7 +559,7 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
                 await chat.add_to_aggregation_buffer(self.bot, self.event("旧批次"), "旧批次", [], [])
             worker = chat.aggregation_buffers[self.group_id].task
             self.tasks.append(worker)
-            await self.manager.clear_history(123, self.group_id, full=True)
+            chat.pause_group_replies(self.group_id)
             self.assertFalse(worker.done())
             with conversation.session_scope(self.session_id):
                 await chat.add_to_aggregation_buffer(

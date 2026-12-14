@@ -163,7 +163,7 @@ class DeliveryOutboxTests(unittest.IsolatedAsyncioTestCase):
         original_claim = self.outbox.claim
         async def claim_then_reset(*args, **kwargs):
             result = await original_claim(*args, **kwargs)
-            conversation.invalidate("group_71", forget=True)
+            conversation.invalidate("group_71")
             return result
         with conversation.session_scope("group_71"), patch.object(self.outbox, "claim", claim_then_reset):
             with self.assertRaises(conversation.TurnSuperseded):
@@ -216,7 +216,7 @@ class DeliveryOutboxTests(unittest.IsolatedAsyncioTestCase):
     async def test_briefing_reset_during_generation_skips_only_affected_group(self):
         async def generate(*args, **kwargs):
             if kwargs["session_id"] == "group_71":
-                conversation.invalidate("group_71", forget=True)
+                conversation.invalidate("group_71")
             return '{"topics":["test"],"summary":"test"}'
         message = SimpleNamespace(timestamp="2026-10-16", role="user", name="user", sender_id=1, content="test")
         self.bot.get_group_list = AsyncMock(return_value=[{"group_id": 71}, {"group_id": 72}])
@@ -246,7 +246,7 @@ class DeliveryOutboxTests(unittest.IsolatedAsyncioTestCase):
             return {"id": group_id, "group_id": group_id, "card_data": {}}
         async def generate(*args, **kwargs):
             if kwargs["session_id"] == "group_71":
-                conversation.invalidate("group_71", forget=True)
+                conversation.invalidate("group_71")
             return payload
         async def guarded_delivery(bot, row, *args, **kwargs):
             conversation.ensure_send_allowed(row["group_id"])

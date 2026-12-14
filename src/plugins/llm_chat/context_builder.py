@@ -54,7 +54,6 @@ async def build_context_messages(
     *,
     history: List[LLMMessage],
     session_id: str,
-    query: str,
     user_id: int,
     group_id: Optional[int],
     user_content: Optional[str] = None,

@@ -50,10 +50,9 @@ class ImageReferenceStore:
         self._prune()
         return {ref.id: ref for (sid, _), ref in self._entries.items() if sid == session_id}
 
-    def clear(self, session_id: str | None = None):
-        for key in list(self._entries):
-            if session_id is None or key[0] == session_id:
-                self._remove(key)
+    def clear(self):
+        self._entries.clear()
+        self._bytes = 0
 
 
 image_reference_store = ImageReferenceStore()

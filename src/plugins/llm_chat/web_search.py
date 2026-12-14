@@ -103,7 +103,7 @@ def register_url(run, url, **metadata):
 
 
 def register_user_links(run, text):
-    """Keep explicitly supplied links available across nearby messages/steering."""
+    """Keep explicitly supplied links available across nearby user messages."""
     for url in re.findall(r"https?://[^\s<>\]\)]+", text or "")[:10]:
         try:
             register_url(run, url.rstrip("。，；！？、”’》】"), input_url=True)

@@ -92,7 +92,7 @@ class DeliveryTransactionTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(point=point):
                 await self.assert_cancel_rolls_back("news_broadcasts", point)
 
-    async def test_generation_is_checked_after_acquiring_write_lock(self):
+    async def test_mute_while_waiting_for_write_lock_preserves_published_receipts(self):
         await self.prepare_news()
         for table in ("daily_briefings", "news_broadcasts"):
             with self.subTest(table=table):
@@ -106,11 +106,11 @@ class DeliveryTransactionTests(unittest.IsolatedAsyncioTestCase):
                 task = asyncio.create_task(old_task())
                 try:
                     await asyncio.wait_for(entered.wait(), timeout=3)
-                    conversation.invalidate("group_71", forget=True)
+                    conversation.invalidate("group_71")
                 finally:
                     self.manager._write_lock.release()
                 await asyncio.wait_for(task, timeout=3)
-                self.assertEqual(self.visible_rows(table), before)
+                self.assertEqual(self.visible_rows(table), before + 1)
 
     async def test_database_lock_errors_still_retry(self):
         execute = self.db.execute

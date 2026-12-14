@@ -1,6 +1,6 @@
 """One bounded retry policy for outbound API requests, never whole tool turns."""
 import asyncio
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -135,26 +135,3 @@ async def post_with_retry(client, url, *, headers, body, operation, files=None, 
         return decode(response) if decode is not None else response
     return await request_with_retry(request, operation=operation, replay_safe=replay_safe,
                                     on_retry=call.retry if call is not None else None)
-
-
-@asynccontextmanager
-async def stream_with_retry(client, url, *, headers, body, operation, call=None):
-    """Retry connection/rejection only; never replay a stream already accepted."""
-    async def connect():
-        stack = AsyncExitStack()
-        try:
-            if call is not None:
-                call.start()
-            response = await stack.enter_async_context(client.stream('POST', url, headers=headers, json=body))
-            if response.status_code >= 400:
-                detail = (await response.aread()).decode('utf-8', errors='replace')[:300]
-                raise ResponseError(f'HTTP {response.status_code}: {detail}',
-                                    status_code=response.status_code, headers=response.headers)
-            return stack, response
-        except BaseException:
-            await stack.aclose()
-            raise
-    stack, response = await request_with_retry(connect, operation=operation, replay_safe=False,
-                                               on_retry=call.retry if call is not None else None)
-    async with stack:
-        yield response

@@ -13,7 +13,7 @@ import nonebot
 nonebot.init()
 
 from src.plugins.llm_chat import chat, image_generation, models, tools
-from src.plugins.llm_chat.config import TOOL_USAGE_PROMPT, config
+from src.plugins.llm_chat.config import config, get_tool_usage_prompt
 from src.plugins.llm_chat.providers import supports_image_generation
 from src.plugins.llm_chat.roles import resolve_role
 
@@ -47,8 +47,7 @@ class CLIProxyAPIImageGenerationTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(kind=kind):
                 receipt = {"prompt": "宝石", "text": "你好", "model": "test", "size": "1024x1024"}
                 with patch.object(tools, f"get_last_sent_{kind}", return_value=receipt), \
-                     patch.object(chat.memory_manager, "add_message", AsyncMock()) as save, \
-                     patch.object(chat.proactive_manager, "mark_just_spoke"):
+                     patch.object(chat.memory_manager, "add_message", AsyncMock()) as save:
                     with self.assertRaises(asyncio.CancelledError):
                         await getattr(chat, f"_finalize_{kind}_tool_turn")(
                             42, 99, followup_text="未发出的附言",
@@ -69,7 +68,7 @@ class CLIProxyAPIImageGenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured["url"],"https://proxy.test/v1/images/generations")
         self.assertEqual(captured["body"],{"model":"gpt-image-2.6-sunburst","prompt":"draw a circle","size":"1536x1024","n":1,"output_format":"png"})
         self.assertEqual(result.image_bytes,PNG_BYTES)
-        self.assertEqual(result.driver_model_spec,"")
+        self.assertEqual(result.model_spec, "cliproxyapi:gpt-image-2.6-sunburst")
 
     async def test_role_image_gen_falls_back_only_to_explicit_image_chain(self):
         calls = []
@@ -115,7 +114,7 @@ class CLIProxyAPIImageGenerationTests(unittest.IsolatedAsyncioTestCase):
             with patch.dict(os.environ,{"MODEL_IMAGE_GEN":"cliproxyapi:gpt-image-test","MODEL_GENERAL":"cliproxyapi:driver","MODEL_FALLBACK":"cliproxyapi:text-backup"}):
                 result=await image_generation.generate_image("test",client=client)
         self.assertEqual(calls,["gpt-image-test"])
-        self.assertEqual(result.driver_model_spec,"")
+        self.assertEqual(result.model_spec, "cliproxyapi:gpt-image-test")
 
     async def test_images_work_without_text_candidates(self):
         transport=httpx.MockTransport(lambda r:httpx.Response(200,json={"data":[{"b64_json":base64.b64encode(PNG_BYTES).decode()}]}))
@@ -152,7 +151,7 @@ class CLIProxyAPIImageGenerationTests(unittest.IsolatedAsyncioTestCase):
                 result = await image_generation.generate_image('direct image', client=client)
         self.assertEqual(captured['url'], 'https://image.test/v1/images/generations')
         self.assertEqual(captured['body']['model'], 'gpt-image-test')
-        self.assertEqual(result.driver_model_spec, '')
+        self.assertEqual(result.model_spec, "openai:gpt-image-test")
 
     async def test_direct_image_backup_works_without_compatible_general_driver(self):
         captured = []
@@ -297,10 +296,7 @@ class CLIProxyAPIImageGenerationTests(unittest.IsolatedAsyncioTestCase):
 
         add_message = AsyncMock()
         send_followup = AsyncMock()
-        with (
-            patch.object(chat.memory_manager, "add_message", add_message),
-            patch.object(chat.proactive_manager, "mark_just_spoke") as mark_spoke,
-        ):
+        with patch.object(chat.memory_manager, "add_message", add_message):
             finalized = await chat._finalize_image_tool_turn(
                 user_id=42,
                 group_id=99,
@@ -314,7 +310,6 @@ class CLIProxyAPIImageGenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("画面里是一块发光的绿色宝石", add_message.await_args.args[2])
         self.assertIn("喏，这块宝石还挺亮吧", add_message.await_args.args[2])
         send_followup.assert_awaited_once_with("喏，这块宝石还挺亮吧")
-        mark_spoke.assert_called_once_with(99)
 
     def test_generate_image_tool_is_exposed_to_chat_models(self):
         names = {item["function"]["name"] for item in tools.AVAILABLE_TOOLS}
@@ -332,7 +327,7 @@ class CLIProxyAPIImageGenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("当前人设", prompt_description)
         from src.plugins.llm_chat.config import PERSONA
         self.assertIn("薄荷绿色晶体头发", PERSONA.appearance)
-        self.assertIn("描绘当前角色时使用人设外貌", TOOL_USAGE_PROMPT)
+        self.assertIn("描绘当前角色时使用人设外貌", get_tool_usage_prompt("generate_image"))
 
 
 if __name__ == "__main__":

@@ -153,14 +153,14 @@ class AddressingTests(unittest.IsolatedAsyncioTestCase):
                      for name in ("recall_history", "search_web", "read_web", "get_group_facts")]
         try:
             with (
-                patch.object(tools, "get_chat_tools", return_value=available),
+                patch.object(tools, "get_chat_tools", return_value=available) as catalog,
                 patch.object(adapter, "_create_completion", AsyncMock(return_value=make_response(
                     FakeToolMessage([], content="请把原请求交给搭档")))) as create,
             ):
                 await adapter.chat([models.Message("user", "让搭档去找份资料")], tools_enabled=True)
             sent = create.await_args.args[1]
-            self.assertEqual([tool["function"]["name"] for tool in sent["tools"]],
-                             ["recall_history", "search_web", "get_group_facts", "read_web"])
+            catalog.assert_called_once()
+            self.assertEqual(sent["tools"], available)
         finally:
             agent_runner.current_run.reset(token)
 

@@ -16,7 +16,6 @@ from datetime import datetime
 from .models import model_manager, Message as LLMMessage
 from .memory import memory_manager
 from .config import config, PERSONA
-from .proactive import proactive_manager
 from . import usage_db
 from .conversation import serialized_turn, session_key
 from .daily_luck import daily_luck_score
@@ -381,7 +380,7 @@ async def handle_jrrp(event: MessageEvent, bot: Bot = None):
     memory_context = await _build_jrrp_memory_context(user_id, group_id, sender_name)
 
     from .config import PERSONA_PROMPT
-    from .reply_policy import ReplyPolicy, enforce_reply_budget
+    from .reply_policy import ReplyPolicy, finalize_reply_text
     from .utils import clean_response
     from .agent_runner import deliver_reply
     from . import followups
@@ -405,7 +404,7 @@ async def handle_jrrp(event: MessageEvent, bot: Bot = None):
     try:
         sid = memory_manager._get_session_id(0 if group_id else user_id, group_id)
         response_text = await model_manager.run_turn(messages, role="chat", caller="commands:jrrp", session_id=sid, reply_policy=policy)
-        final_text = enforce_reply_budget(clean_response(str(response_text or "")), policy)
+        final_text = finalize_reply_text(clean_response(str(response_text or "")))
     except Exception as e:
         logger.warning(f"[jrrp] 生成评论失败 user={user_id} group={group_id}: {e}")
         final_text = ""
@@ -471,7 +470,7 @@ async def _investigate_recent(bot: Bot, event: MessageEvent, topic: str):
     quote = quoted.extract_plain_text().strip() if quoted is not None else ""
     policy = ReplyPolicy(scene="fact_check", detailed=True, text_parts=1)
     messages = await build_context_messages(
-        history=[], session_id=sid, query=request, user_id=user_id, group_id=group_id,
+        history=[], session_id=sid, user_id=user_id, group_id=group_id,
         user_content=request, user_name=sender_name, reply_policy=policy,
         recent_context=f"指令引用的消息：{quote[:1000]}" if quote else "",
     )
@@ -487,13 +486,12 @@ async def _investigate_recent(bot: Bot, event: MessageEvent, topic: str):
         )
     finally:
         clear_poke_context()
-    text = clean_response(response, preserve_paragraphs=True)
+    text = clean_response(response)
     if not text:
         return
     card = await _command_card("调查真相", text)
     receipt = await deliver_reply(response, text, lambda: dczx_cmd.send(card), bot=bot, group_id=group_id)
     if group_id:
-        proactive_manager.mark_just_spoke(group_id)
         followups.record_delivery(group_id, text, receipt)
     await _record_command_interaction(event=event, user_text=request, assistant_text=text,
                                       sender_name=sender_name, model_spec=getattr(response, "model_spec", None))
@@ -534,7 +532,7 @@ def _fmt_usage_block(stats: dict, title: str) -> str:
 
 
 @usage_cmd.handle()
-async def handle_usage(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+async def handle_usage(event: MessageEvent, args: Message = CommandArg()):
     text = args.extract_plain_text().strip().lower()
     is_global = False
     window = None

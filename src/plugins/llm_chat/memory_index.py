@@ -23,22 +23,11 @@ from .logging_setup import memory_logger as log
 
 CHUNK_VERSION = "windows-v1-8-800-2-128"
 BLOCK_SIZE = 128
-EMBEDDING_TIMEOUT = 20.0
 EMBEDDING_BATCH_SIZE = 10
 SOURCE_TABLES = {"messages": "messages_detail", "summaries": "summaries", "important_info": "important_info"}
 MAX_ATTEMPTS = 8
 FTS_CURSOR = "memory_fts_before"
 FTS_SCHEMA = "CREATE VIRTUAL TABLE memory_fts USING fts5(text, names, session_id UNINDEXED)"
-
-
-class EmbeddingFailure(RuntimeError):
-    def __init__(self, code, *, cooldown=0, permanent=False):
-        self.code, self.cooldown, self.permanent = code, cooldown, permanent
-        super().__init__(code)
-
-
-class EmbeddingBatch(list):
-    usage = None
 
 
 def encode(value) -> str:
@@ -179,21 +168,14 @@ def embedding_version(settings: dict) -> str:
     return digest(encode(settings))[:16]
 
 
-async def embed(texts: list[str], settings: dict, client=None, *, query=False) -> list[bytes]:
+async def embed(texts: list[str], settings: dict, *, query=False) -> list[bytes]:
     from .local_embedding import encode_local, validate_settings
     validate_settings(settings)
     vectors = await encode_local(texts, settings, query=query)
-    return pack_embeddings([{"index": i, "embedding": vector} for i, vector in enumerate(vectors)],
-                           len(texts), settings, {})
-
-
-def pack_embeddings(data, count, settings, usage):
-    if len(data) != count or [item["index"] for item in data] != list(range(count)):
+    if len(vectors) != len(texts):
         raise ValueError("embedding_result_count_mismatch")
-    result = EmbeddingBatch()
-    result.usage = usage
-    for item in data:
-        vector = item["embedding"]
+    result = []
+    for vector in vectors:
         if len(vector) != settings["dimension"] or not all(math.isfinite(float(v)) for v in vector):
             raise ValueError("embedding_dimension_or_value_mismatch")
         norm = math.sqrt(sum(float(v) ** 2 for v in vector))
@@ -319,8 +301,6 @@ class MemoryIndex:
         self.vector_available = False
         self.last_error = None
         self._closing = False
-        self.client = None
-        self.embedding_pause_until = 0
         self._last_cache_sweep = 0
         self._fts_pending = False
         self._threads = set()
@@ -351,8 +331,6 @@ class MemoryIndex:
             await asyncio.gather(self.task, return_exceptions=True)
         if self._threads:
             await asyncio.gather(*tuple(self._threads), return_exceptions=True)
-        if self.client:
-            await self.client.aclose()
 
     def _bootstrap(self):
         with connect(self.path, operation="memory_index._bootstrap") as db:
@@ -369,10 +347,6 @@ class MemoryIndex:
                     )
                 db.execute("INSERT INTO kv_meta(key,value) VALUES(?,?)", (key, str(time.time())))
             db.execute("UPDATE memory_index_jobs SET lease_until=0")
-            pause = db.execute(
-                "SELECT value FROM kv_meta WHERE key=?", ("memory_embedding_pause:" + self.version,)
-            ).fetchone()
-            self.embedding_pause_until = float(pause[0]) if pause else 0
 
     def _prepare_vectors(self):
         with connect(self.path, vectors=True) as db:
@@ -606,7 +580,7 @@ class MemoryIndex:
                 for r in db.execute(
                     f"""SELECT * FROM memory_items WHERE chunk_version=? AND (vector_attempts<{MAX_ATTEMPTS})=1
                     AND vector_retry_at<=? AND {self._unembedded} ORDER BY vector_retry_at,id LIMIT ?""",
-                    (CHUNK_VERSION, time.time(), max(1, min(10, EMBEDDING_BATCH_SIZE)) * 3),
+                    (CHUNK_VERSION, time.time(), EMBEDDING_BATCH_SIZE * 3),
                 )
             ]
 
@@ -637,12 +611,7 @@ class MemoryIndex:
                     "UPDATE memory_items SET vector_version=?,vector_hash=?,vector_retry_at=0,vector_attempts=0,vector_error=NULL WHERE id=?",
                     (self.version, row["content_hash"], row["id"]),
                 )
-            usage = getattr(vectors, "usage", None) or {}
-            for metric, value in {
-                "requests": 1,
-                "texts": len(vectors),
-                "tokens": int(usage.get("total_tokens", 0) or 0),
-            }.items():
+            for metric, value in {"requests": 1, "texts": len(vectors)}.items():
                 db.execute(
                     """INSERT INTO kv_meta(key,value) VALUES(?,?) ON CONFLICT(key)
                     DO UPDATE SET value=CAST(value AS INTEGER)+CAST(excluded.value AS INTEGER)""",
@@ -651,22 +620,13 @@ class MemoryIndex:
 
     def _defer_vectors(self, rows, error):
         with connect(self.path, operation="memory_index._defer_vectors") as db:
-            cooldown = getattr(error, "cooldown", 0)
-            if cooldown:
-                self.embedding_pause_until = time.time() + cooldown
-                db.execute(
-                    "INSERT OR REPLACE INTO kv_meta(key,value) VALUES(?,?)",
-                    ("memory_embedding_pause:" + self.version, str(self.embedding_pause_until)),
-                )
             db.executemany(
                 """UPDATE memory_items SET vector_attempts=?,vector_retry_at=?,vector_error=?
                 WHERE id=? AND content_hash=?""",
                 [
                     (
-                        MAX_ATTEMPTS
-                        if getattr(error, "permanent", False)
-                        else row["vector_attempts"] + (0 if cooldown else 1),
-                        time.time() + max(cooldown, min(3600, 30 * 2 ** min(row["vector_attempts"], 7))),
+                        row["vector_attempts"] + 1,
+                        time.time() + min(3600, 30 * 2 ** min(row["vector_attempts"], 7)),
                         str(error)[:500],
                         row["id"],
                         row["content_hash"],
@@ -734,13 +694,13 @@ class MemoryIndex:
                     worked = True
                 await self._thread(self._purge)
                 if self.vector_available:
-                    rows = (
-                        await self._thread(self._pending_vectors) if time.time() >= self.embedding_pause_until else []
-                    )
+                    rows = await self._thread(self._pending_vectors)
                     if rows:
-                        batches = [rows[i : i + 10] for i in range(0, len(rows), 10)]
+                        batches = [
+                            rows[i : i + EMBEDDING_BATCH_SIZE] for i in range(0, len(rows), EMBEDDING_BATCH_SIZE)
+                        ]
                         outcomes = await asyncio.gather(
-                            *(embed([r["content"] for r in batch], self.settings, self.client) for batch in batches),
+                            *(embed([r["content"] for r in batch], self.settings) for batch in batches),
                             return_exceptions=True,
                         )
                         for batch, outcome in zip(batches, outcomes):

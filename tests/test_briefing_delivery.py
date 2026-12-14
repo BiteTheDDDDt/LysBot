@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw
 
 nonebot.init()
 
-from src.plugins.llm_chat import briefing
+from src.plugins.llm_chat import briefing, card_renderer
 
 
 def activity_fixture():
@@ -205,15 +205,15 @@ class BriefingRenderTests(unittest.TestCase):
         )
 
         self.assertEqual(image.mode, "RGB")
-        self.assertEqual(image.width, briefing.SVG_WIDTH)
+        self.assertEqual(image.width, card_renderer.SVG_WIDTH)
         self.assertGreater(image.height, 600)
 
     def test_pixel_wrap_does_not_leave_chinese_punctuation_on_its_own_line(self):
-        font = briefing._get_font(24)
+        font = card_renderer._get_font(24)
         draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
         text_width = draw.textbbox((0, 0), "两行内容", font=font)[2]
 
-        lines = briefing.wrap_text_pixel("两行内容。", font, text_width, draw)
+        lines = card_renderer.wrap_text_pixel("两行内容。", font, text_width, draw)
 
         self.assertEqual(lines, ["两行内容。"])
 

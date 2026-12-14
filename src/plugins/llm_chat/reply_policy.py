@@ -1,6 +1,6 @@
 """Reply style guidance and non-destructive delivery cleanup."""
 from dataclasses import dataclass, replace, field
-from typing import Iterable, Optional, TYPE_CHECKING
+from typing import Optional, TYPE_CHECKING
 from .qq_addressing import QQAddressing
 
 from nonebot import logger
@@ -73,39 +73,36 @@ DETAILED_REPLY = ReplyPolicy(detailed=True)
 PROACTIVE_REPLY = ReplyPolicy(scene="proactive")
 POKE_REPLY = ReplyPolicy(scene="poke")
 MEDIA_REPLY = ReplyPolicy(scene="media_followup")
-# Legacy import compatibility only; this rule is not injected into any prompt.
-ORIGINAL_SHORT_RULE = "每次回复严禁超过一句话，且字数不超过20个字。"
+
 
 def current_request_text(event, fallback: str = "") -> str:
-    """Exclude resolved reply/forward/image descriptions from scene selection."""
+    """Prefer the sender's own text over expanded references and image descriptions."""
     getter = getattr(event, "get_plaintext", None)
     return getter() if callable(getter) else fallback
 
 
-def _select_reply_policy(
-    current_messages: Iterable[str],
-    *,
-    scene: str = "chat",
-    decision: Optional["PlannerDecision"] = None,
+def select_reply_policy(
+    *, scene: str = "chat", decision: Optional["PlannerDecision"] = None,
 ) -> ReplyPolicy:
+    tiny = bool(decision and decision.reply_mode == "tiny")
     if scene in {"proactive", "poke", "media_followup"}:
-        return ReplyPolicy(scene=scene, tiny=bool(decision and decision.reply_mode == "tiny"))
-    if decision and decision.required_tool:
-        return MEDIA_REPLY
-    if decision and decision.action == "close":
-        return ReplyPolicy(scene="close", tiny=bool(decision and decision.reply_mode == "tiny"))
-    if decision and decision.action == "poke":
-        return replace(POKE_REPLY, tiny=decision.reply_mode == "tiny")
-    return ReplyPolicy(scene=scene, detailed=bool(decision and decision.reply_mode == "detailed"), tiny=bool(decision and decision.reply_mode == "tiny"))
-
-
-def select_reply_policy(current_messages, *, scene="chat", decision=None):
-    policy = _select_reply_policy(current_messages, scene=scene, decision=decision)
-    if decision:
-        return replace(policy, addressing=decision.addressing, implicit_followup=decision.followup_anchor is not None,
-                       followup_anchor=decision.followup_anchor,
-                       text_before_media=bool(decision.required_tool and decision.parts[0].type == "text"))
-    return policy
+        policy = ReplyPolicy(scene=scene, tiny=tiny)
+    elif decision and decision.required_tool:
+        policy = MEDIA_REPLY
+    elif decision and decision.action in {"close", "poke"}:
+        policy = ReplyPolicy(scene=decision.action, tiny=tiny)
+    else:
+        base = DETAILED_REPLY if decision and decision.reply_mode == "detailed" else SHORT_REPLY
+        policy = replace(base, scene=scene, tiny=tiny)
+    if not decision:
+        return policy
+    return replace(
+        policy,
+        addressing=decision.addressing,
+        implicit_followup=decision.followup_anchor is not None,
+        followup_anchor=decision.followup_anchor,
+        text_before_media=bool(decision.required_tool and decision.parts[0].type == "text"),
+    )
 
 
 def constrain_plan(
@@ -125,12 +122,8 @@ def constrain_plan(
     return replace(decision, parts=parts)
 
 
-def enforce_reply_budget(text: str, policy: ReplyPolicy = SHORT_REPLY) -> str:
-    """Compatibility entry point: clean text without imposing a length cap.
-
-    Length preferences belong in generation. Never discard generated content
-    to meet them; retain tool-JSON protection and trailing-period cleanup.
-    """
+def finalize_reply_text(text: str) -> str:
+    """Prevent tool payloads from being sent and remove trailing periods without clipping prose."""
     from .response_safety import INVALID_REPLY, is_tool_call_text
 
     result = (text or "").strip()

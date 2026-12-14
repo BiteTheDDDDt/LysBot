@@ -547,7 +547,7 @@ async def send_voice(text: str, emotion: str = "neutral") -> str:
             "connection_failed": "这次没连上语音服务。",
         }.get(failure["code"], "这次没合成出语音。")
         return MediaExecutionFailure(reason)
-    except Exception as exc:
+    except Exception:
         logger.exception(f"[send_voice] 未预期的生成错误 scope={scope_key}")
         return MediaExecutionFailure("这次没合成出语音。")
 

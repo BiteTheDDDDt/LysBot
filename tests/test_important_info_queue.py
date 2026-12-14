@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import nonebot
+from memory_fixtures import queued_fact_job
 
 
 nonebot.init()
@@ -36,16 +37,7 @@ class ImportantInfoQueueTests(unittest.IsolatedAsyncioTestCase):
             Message(role="user", content="我喜欢吃火锅", timestamp="2026-07-10T20:00:00"),
             Message(role="assistant", content="记住了", timestamp="2026-07-10T20:00:01"),
         ]
-        await self.manager._enqueue_important_info_job(
-            "group_1",
-            messages,
-            user_id=0,
-            start_idx=1,
-            end_idx=2,
-        )
-        job, _ = await self.manager._load_next_important_info_job()
-        self.assertIsNotNone(job)
-        return job
+        return await queued_fact_job(self.manager, "group_1", messages)
 
     async def test_summary_selects_original_candidates_or_skips_extraction(self):
         for group, candidates, expected in [(71, [], []), (72, [3], ["原文1", "原文2", "原文3"])]:

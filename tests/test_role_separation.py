@@ -72,7 +72,7 @@ class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
         original_call = manager._chat_impl
         decision = PlannerDecision(parts=[ReplyPart("image"), ReplyPart("text")])
         messages = await build_context_messages(
-            history=[], session_id="group_7", query="生成一个单子", user_id=101, group_id=7,
+            history=[], session_id="group_7", user_id=101, group_id=7,
             user_content="生成一个单子", planner_decision=decision, reply_policy=MEDIA_REPLY,
         )
 
@@ -194,7 +194,7 @@ class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
         from src.plugins.llm_chat.conversation_style import unpack_plan
         from src.plugins.llm_chat.planner import PlannerDecision
         from src.plugins.llm_chat.reply_policy import PROACTIVE_REPLY, SHORT_REPLY, select_reply_policy
-        followup = select_reply_policy([], scene="multiuser", decision=PlannerDecision(followup_anchor=42))
+        followup = select_reply_policy(scene="multiuser", decision=PlannerDecision(followup_anchor=42))
         parsed = unpack_plan(json.dumps({"response_mode": "factual", "verify_group_identity": False,
                                          "content": "这个条件刚解释过了", "should_reply": False}))
         self.assertFalse(parsed["should_reply"])

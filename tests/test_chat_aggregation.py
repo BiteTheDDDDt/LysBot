@@ -127,7 +127,6 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
             patch.object(chat.model_manager, "run_turn", AsyncMock(return_value="聚合回复")),
             patch("src.plugins.llm_chat.model_identity.update_group_card_for_response", AsyncMock()),
             patch.object(chat, "_finalize_immediate_tool_turn", finalize_turn),
-            patch.object(chat.proactive_manager, "mark_just_spoke") as mark_spoke,
         ):
             await chat.handle_merged_chat(bot, 99, [first, second])
 
@@ -137,7 +136,6 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(callable(finalize_turn.await_args.kwargs["send_followup"]))
         bot.send.assert_awaited_once_with(first.event, "聚合回复")
         add_message.assert_awaited_once_with(0, "assistant", "聚合回复", 99, model_spec=None)
-        mark_spoke.assert_called_once_with(99)
         self.planner.assert_awaited_once()
         self.assertIn("第一条", self.planner.await_args.kwargs["current_message"])
         self.assertIn("第二条", self.planner.await_args.kwargs["current_message"])
@@ -170,7 +168,7 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
               patch.object(chat.memory_manager, "add_message", AsyncMock()) as save):
             await chat._finish_response_turn(
                 SimpleNamespace(), self._pending_message(42, "甲", "还是那个条件").event, 42, 99,
-                direct=False, response=response, reply_policy=select_reply_policy([], decision=decision),
+                direct=False, response=response, reply_policy=select_reply_policy(decision=decision),
                 planner_decision=decision, planned_meme={"topic": "funny"},
             )
         finalize.assert_awaited_once()

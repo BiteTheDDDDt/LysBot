@@ -344,7 +344,6 @@ def _legacy_parts(
     *,
     legacy_meme_action: bool,
     default_topic: str,
-    mode: str,
 ) -> list[ReplyPart]:
     """Convert the previous response_shape/required_tool output into parts."""
     required_tool = _coerce_str(data, "required_tool").lower()
@@ -372,7 +371,6 @@ def _parse_reply_parts(
     *,
     action: str,
     legacy_meme_action: bool,
-    mode: str,
 ) -> list[ReplyPart]:
     """Normalize the Planner's ordered visible outputs to a safe executable plan."""
     top_level_topic = _coerce_str(data, "meme_topic").lower()
@@ -404,7 +402,6 @@ def _parse_reply_parts(
             data,
             legacy_meme_action=legacy_meme_action,
             default_topic=top_level_topic or "funny",
-            mode=mode,
         )
 
     media_index = next(
@@ -447,7 +444,7 @@ def _parse_reply_parts(
     return normalized or _fallback_parts(action)
 
 
-def _normalize_decision(data: Optional[dict], default_action: str, mode: str = "passive") -> PlannerDecision:
+def _normalize_decision(data: Optional[dict], default_action: str) -> PlannerDecision:
     if not isinstance(data, dict):
         return PlannerDecision(
             action=default_action,
@@ -474,7 +471,6 @@ def _normalize_decision(data: Optional[dict], default_action: str, mode: str = "
         data,
         action=action,
         legacy_meme_action=legacy_meme_action,
-        mode=mode,
     )
     has_media = any(part.type in MEDIA_PART_TYPES for part in parts)
     if has_media:
@@ -684,7 +680,7 @@ QQ表情: {'，'.join(faces or []) or '无'}
         payload = _extract_json_object(result)
         if not isinstance(payload, dict) or not isinstance(payload.get("action"), str) or payload["action"] not in actions:
             raise ValueError("Planner 返回无效动作，终止本轮")
-        decision = _normalize_decision(payload, default_action, mode)
+        decision = _normalize_decision(payload, default_action)
         if followup_context and not is_direct and decision.action != "silent":
             target = payload.get("followup_target")
             if target in ("other", "unclear"):

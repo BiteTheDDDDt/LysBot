@@ -63,13 +63,14 @@ class MemoryRepositoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row["id"] for row in found["items"]],
                          [f"h:0:messages:{m.source_id}" for m in (later, old)])
 
-        await self.manager.clear_history(0, 71, full=True)
+        db = await self.manager._get_db()
+        await db.execute("DELETE FROM messages_detail WHERE id=?", (current.source_id,))
+        await db.commit()
         await self.manager.add_message(0, "user", "又来", 71, sender_id=42)
         fresh = AgentRunner("group_71")
         fresh.memory_path = self.manager._db_path
         await fresh.start([Message("user", "又来")])
         await fresh.finish("complete")
-        self.assertEqual(fresh.memory_generation, 1)
         self.assertEqual(fresh.request_source_ids, [])
 
     async def test_repositories_follow_connection_reopening(self):
@@ -87,8 +88,8 @@ class MemoryRepositoryTests(unittest.IsolatedAsyncioTestCase):
         await db.commit()
         await self.manager.close()
         # Repositories must resolve the current connection, not retain the closed one.
-        hits = await self.manager.search_messages_detail("group_71", keyword="fixture")
-        self.assertEqual(len(hits), 1)
+        result = await self.manager.recall_memory(session_id="group_71", query="fixture", sources=["messages"])
+        self.assertEqual([hit["content"] for hit in result["hits"]], ["fixture"])
         self.assertIsNot(await self.manager._get_db(), db)
         card = await self.manager.get_latest_published_briefing(71, published_after=datetime(2026, 1, 1))
         self.assertEqual(card["card_data"], {"topics": ["fixture"]})

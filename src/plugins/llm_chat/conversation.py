@@ -26,7 +26,6 @@ class ActiveTurn:
 _locks: dict[str, asyncio.Lock] = {}
 _users: dict[str, int] = {}
 _generations: dict[str, int] = {}
-_forgotten_before: dict[str, int] = {}
 _active_tasks: set[asyncio.Task] = set()
 _current: ContextVar[Optional[ActiveTurn]] = ContextVar("conversation_turn", default=None)
 _closing = False
@@ -99,10 +98,8 @@ def session_key(user_id: int, group_id: Optional[int] = None) -> str:
     return f"group_{group_id}" if group_id else f"user_{user_id}"
 
 
-def invalidate(session_id: str, *, forget: bool = False) -> None:
+def invalidate(session_id: str) -> None:
     _generations[session_id] = _generations.get(session_id, 0) + 1
-    if forget:
-        _forgotten_before[session_id] = _generations[session_id]
 
 
 def current_generation(session_id: str) -> int:
@@ -146,12 +143,6 @@ def ensure_current_session() -> None:
     state = _current.get()
     if _closing or (state and state.generation != _generations.get(state.session_id, 0)):
         raise TurnSuperseded()
-
-
-def memory_write_allowed(session_id: str) -> bool:
-    state = _current.get()
-    return not (state and state.session_id == session_id
-                and state.generation < _forgotten_before.get(session_id, 0))
 
 
 def ensure_send_allowed(group_id: Optional[int] = None) -> None:

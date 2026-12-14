@@ -189,14 +189,14 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     if runner.reply_policy and runner.reply_policy.text_before_media:
         async def render_intro():
             from .utils import clean_response
-            from .reply_policy import enforce_reply_budget
+            from .reply_policy import finalize_reply_text
             intro = await manager._chat_impl(
                 [*messages, Message(role="system", content="媒体已准备好。写用户所需的媒体前短句，下一条消息由系统投递媒体。")],
                 model=model, role="chat", caller=caller + ":intro", session_id=session_id,
                 allow_fallback=allow_fallback, required_tool=None, media_followup=False,
             )
             intro.agent_run = runner
-            return enforce_reply_budget(clean_response(intro)), intro
+            return finalize_reply_text(clean_response(intro)), intro
         runner.render_media_intro = render_intro
 
     plan = await manager._chat_impl(

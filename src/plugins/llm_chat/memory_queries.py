@@ -1,107 +1,11 @@
 """Scoped SQL history queries. Connection lifetime belongs to MemoryManager."""
-from typing import Awaitable, Callable, Dict, List, Optional
+from typing import Awaitable, Callable, List, Optional
 import aiosqlite
 
 
 class MemoryQueries:
     def __init__(self, get_db: Callable[[], Awaitable[aiosqlite.Connection]]):
         self._get_db = get_db
-
-    async def search_messages_detail(
-        self,
-        session_id: str,
-        keyword: Optional[str] = None,
-        sender_name: Optional[str] = None,
-        sender_ids: Optional[List[int]] = None,
-        since: Optional[str] = None,
-        until: Optional[str] = None,
-        role: Optional[str] = None,
-        roles: Optional[List[str]] = None,
-        keyword_mode: str = "all",
-        limit: int = 20,
-    ) -> List[Dict]:
-        """按字段检索 messages_detail。用于 recall_history 工具。
-
-        keyword: 单关键词或多个空格分隔
-        keyword_mode: all=全部命中，any=任一命中
-        sender_name: 模糊匹配 name 字段
-        since/until: ISO 格式时间戳字符串
-        role: user/assistant/system/all
-        返回 [{id, role, name, sender_id, content, timestamp}, ...]，按时间升序
-        """
-        sql = [
-            "SELECT id, role, name, sender_id, content, timestamp, model_spec "
-            "FROM messages_detail WHERE session_id = ?"
-        ]
-        params: List = [session_id]
-
-        # 排除 thinking 消息（自我思考），通常用户不需要召回
-        sql.append("AND is_thinking = 0")
-
-        if keyword:
-            keywords = [k for k in keyword.split() if k.strip()][:5]
-            if keywords:
-                if (keyword_mode or "").lower() == "any" and len(keywords) > 1:
-                    sql.append("AND (" + " OR ".join(["content LIKE ?" for _ in keywords]) + ")")
-                    params.extend([f"%{kw}%" for kw in keywords])
-                else:
-                    for kw in keywords:
-                        sql.append("AND content LIKE ?")
-                        params.append(f"%{kw}%")
-        if sender_name:
-            sql.append("AND name LIKE ?")
-            params.append(f"%{sender_name}%")
-        normalized_sender_ids = []
-        for raw_sender_id in sender_ids or []:
-            try:
-                normalized_sender_ids.append(int(raw_sender_id))
-            except (TypeError, ValueError):
-                continue
-        if normalized_sender_ids:
-            placeholders = ",".join("?" for _ in normalized_sender_ids)
-            sql.append(f"AND sender_id IN ({placeholders})")
-            params.extend(normalized_sender_ids)
-
-        normalized_roles = []
-        for raw_role in roles or ([role] if role else []):
-            normalized_role = str(raw_role or "").strip().lower()
-            if normalized_role in ("bot", "assistant"):
-                normalized_role = "assistant"
-            if normalized_role in ("user", "assistant", "system") and normalized_role not in normalized_roles:
-                normalized_roles.append(normalized_role)
-        if normalized_roles:
-            placeholders = ",".join("?" for _ in normalized_roles)
-            sql.append(f"AND role IN ({placeholders})")
-            params.extend(normalized_roles)
-        if since:
-            sql.append("AND timestamp >= ?")
-            params.append(since)
-        if until:
-            sql.append("AND timestamp <= ?")
-            params.append(until)
-
-        # 倒序取最近 limit 条，再正序返回（更符合阅读习惯）
-        sql.append("ORDER BY timestamp DESC LIMIT ?")
-        params.append(max(1, min(int(limit), 100)))
-
-        db = await self._get_db()
-        async with db.execute(" ".join(sql), tuple(params)) as cursor:
-            rows = await cursor.fetchall()
-        results = [
-            {
-                "id": r[0],
-                "role": r[1],
-                "name": r[2],
-                "sender_id": r[3],
-                "content": r[4],
-                "timestamp": r[5],
-                "model_spec": r[6],
-            }
-            for r in rows
-        ]
-        results.reverse()
-        return results
-
 
     async def recall_memory(
         self,

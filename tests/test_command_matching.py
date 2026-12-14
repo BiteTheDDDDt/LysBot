@@ -104,7 +104,7 @@ class CommandMatchingTests(unittest.IsolatedAsyncioTestCase):
             patch.object(commands.memory_manager, "set_session_model", AsyncMock()) as set_model,
             patch.object(commands.usage_db, "query_session", AsyncMock()) as usage,
         ):
-            await commands.handle_usage(self.bot, event, Message("7d extra"))
+            await commands.handle_usage(event, Message("7d extra"))
             await commands.handle_summary(event, Message("detail extra"))
             await commands.handle_model(event, Message("openai:a extra"))
             for action in (send, read, set_model, usage):

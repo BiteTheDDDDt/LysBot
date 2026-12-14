@@ -14,7 +14,7 @@ import nonebot
 nonebot.init()
 
 from src.plugins.llm_chat import chat, tools, tts
-from src.plugins.llm_chat.config import TOOL_USAGE_PROMPT, config
+from src.plugins.llm_chat.config import config, get_tool_usage_prompt
 from src.plugins.llm_chat.providers import supports_tts
 from src.plugins.llm_chat.roles import resolve_role
 
@@ -208,10 +208,7 @@ class GeminiTTSTests(unittest.IsolatedAsyncioTestCase):
 
         add_message = AsyncMock()
         send_followup = AsyncMock()
-        with (
-            patch.object(chat.memory_manager, "add_message", add_message),
-            patch.object(chat.proactive_manager, "mark_just_spoke") as mark_spoke,
-        ):
+        with patch.object(chat.memory_manager, "add_message", add_message):
             finalized = await chat._finalize_voice_tool_turn(
                 user_id=42,
                 group_id=99,
@@ -224,7 +221,6 @@ class GeminiTTSTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("记到聊天历史", add_message.await_args.args[2])
         self.assertIn("只准听一遍", add_message.await_args.args[2])
         send_followup.assert_awaited_once_with("只准听一遍")
-        mark_spoke.assert_called_once_with(99)
 
     def test_voice_tool_is_exposed_to_chat_models(self):
         names = {item["function"]["name"] for item in tools.AVAILABLE_TOOLS}
@@ -236,7 +232,7 @@ class GeminiTTSTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("是否想收到合成语音", description)
         self.assertIn("用声音演绎当前的梗", description)
         self.assertIn("已有录音、原曲或视频", description)
-        self.assertIn("本轮用语音完成请求", TOOL_USAGE_PROMPT)
+        self.assertIn("本轮用语音完成请求", get_tool_usage_prompt("send_voice"))
 
 
 if __name__ == "__main__":

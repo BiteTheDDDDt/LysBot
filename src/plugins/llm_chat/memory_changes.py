@@ -11,7 +11,7 @@ from .memory_index import connect, digest, encode, generation
 
 
 def active_sql(kind, alias=None):
-    """Shared correction visibility; historical supersession remains profile policy."""
+    """Apply the same correction visibility to search and statistics."""
     if kind == "messages":
         return "1"
     table = alias or kind

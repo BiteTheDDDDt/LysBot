@@ -50,8 +50,19 @@ class LocalEmbeddingTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(local, "encode_local", AsyncMock(return_value=[[3, 4] + [0] * 510])) as encode:
             result = await embed(["中文问题"], self.settings(), query=True)
         self.assertAlmostEqual(struct.unpack("<512f", result[0])[0], 0.6)
-        self.assertEqual(result.usage, {})
+        self.assertAlmostEqual(struct.unpack("<512f", result[0])[1], 0.8)
         self.assertTrue(encode.call_args.kwargs["query"])
+
+    async def test_bad_vectors_are_rejected_before_indexing(self):
+        for vectors, error in [
+            ([], "result_count_mismatch"),
+            ([[1]], "dimension_or_value_mismatch"),
+            ([[float("nan")] * 512], "dimension_or_value_mismatch"),
+            ([[0] * 512], "zero_norm"),
+        ]:
+            with self.subTest(error=error), patch.object(local, "encode_local", AsyncMock(return_value=vectors)):
+                with self.assertRaisesRegex(ValueError, error):
+                    await embed(["text"], self.settings())
 
     async def test_cancel_waits_for_inflight_native_batch(self):
         entered, release, finished = threading.Event(), threading.Event(), threading.Event()

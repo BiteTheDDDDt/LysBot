@@ -156,73 +156,6 @@ class HistorySearch:
             (row["id"], sid),
         ).fetchone() is not None
 
-    async def profile(self, sid, owners, budget=1000):
-        """A bounded current view, computed from assertions and live support."""
-
-        def load():
-            lines = []
-            with self._connect() as db:
-                gen = generation(db, sid)
-                for owner in list(dict.fromkeys(owners))[:5]:
-                    records = []
-                    for row in db.execute(
-                        """SELECT * FROM important_info WHERE session_id=? AND user_id=?
-                        AND info_type<>'emotion_state' ORDER BY id DESC LIMIT 80""",
-                        (sid, owner),
-                    ):
-                        meta = json.loads(row["provenance_json"] or "{}")
-                        if not self._support_live(db, row, "important_info", sid):
-                            continue
-                        records.append((dict(row), meta))
-                    superseded = {
-                        mid
-                        for _, meta in records
-                        if meta.get("assertion") in {"asserted", "negated"}
-                        for mid in meta.get("supersedes", [])
-                    }
-                    grouped = {}
-                    legacy = []
-                    for row, meta in records:
-                        if row["id"] in superseded:
-                            continue
-                        if meta.get("provenance") not in {"derived", "manual"}:
-                            if len(legacy) < 2:
-                                legacy.append(
-                                    f"旧提取，当前有效性待核实：{row['content'][:120]} [h:{gen}:important_info:{row['id']}]"
-                                )
-                            continue
-                        label = {
-                            "asserted": "陈述",
-                            "planned": "计划",
-                            "negated": "否定",
-                            "reported": "转述",
-                            "uncertain": "未确认",
-                        }.get(meta.get("assertion"), "未确认")
-                        if meta.get("manual_change"):
-                            label = "人工纠正·" + label
-                        attr = meta.get("attribute") or row["info_type"]
-                        grouped.setdefault(attr, []).append((row, meta, label))
-                    for attr, group in list(grouped.items())[:5]:
-                        conflict = len({r["content"] for r, m, _ in group if m.get("assertion") == "asserted"}) > 1
-                        for row, meta, label in group[:2]:
-                            lines.append(
-                                f"用户 {owner} · {attr} · {'说法待核对' if conflict else label}：{row['content'][:180]} [h:{gen}:important_info:{row['id']}]"
-                            )
-                    lines.extend(f"用户 {owner} · {line}" for line in legacy)
-            chosen = []
-            length = 0
-            for line in lines:
-                if length + len(line) + 1 > budget:
-                    break
-                chosen.append(line)
-                length += len(line) + 1
-            return "\n".join(chosen)
-
-        try:
-            return await asyncio.to_thread(load)
-        except (sqlite3.Error, OSError):
-            return None
-
     def _snapshot(self, sid):
         with self._connect() as db:
             db.execute("BEGIN")
@@ -285,7 +218,6 @@ class HistorySearch:
         cursor=None,
         group_by=None,
         exclude_message_ids=None,
-        **unused,
     ):
         started = time.monotonic()
         metrics = {"candidate_counts": {}, "overlap_removed": 0}

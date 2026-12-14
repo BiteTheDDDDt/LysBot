@@ -9,7 +9,6 @@ from .card_renderer import (
     ACCENT_CORAL,
     ACCENT_BLUE,
     TEXT_MEMBER,
-    TEXT_SUMMARY,
 )
 from .model_identity import format_model_spec_label
 
@@ -60,14 +59,13 @@ def usage_models(stats):
         (
             name,
             f"{int(row.get('calls') or 0):,} 次（成功 {int(row.get('calls') or 0) - int(row.get('failures') or 0):,} / 失败 {int(row.get('failures') or 0):,}） · {_usage_total_label(row)}",
-            f"输入 {int(row.get('prompt_tokens') or 0):,} / 输出 {int(row.get('completion_tokens') or 0):,} · 失败 {int(row.get('failures') or 0):,}",
         )
         for name, row in rows
     ]
 
 
 def format_usage_lines(stats):
-    return usage_totals(stats) + [f"{name}  ·  {total}" for name, total, _ in usage_models(stats)]
+    return usage_totals(stats) + [f"{name}  ·  {total}" for name, total in usage_models(stats)]
 
 
 def build_card(template, data, *, group_name, group_id, date_label, activity_text="", portrait=None,

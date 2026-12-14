@@ -14,11 +14,10 @@ def normalize_qq_text(text: str) -> str:
     return ''.join(chunks)
 
 
-def clean_response(text: str, *, preserve_paragraphs: bool = False) -> str:
+def clean_response(text: str) -> str:
     """Remove explicit wrappers without guessing which prose is the answer.
 
     Paragraphs, lists, code and formulas are content in both reply modes.
-    ``preserve_paragraphs`` remains accepted for existing callers.
     """
     if is_tool_call_text(text):
         return INVALID_REPLY

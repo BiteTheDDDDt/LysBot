@@ -11,7 +11,7 @@ from nonebot.adapters.onebot.v11 import Message
 from .qq_addressing import MENTION_SLOT, QQAddressing
 
 from .planner import PlannerDecision, ReplyPart
-from .reply_policy import ReplyPolicy, SHORT_REPLY, constrain_plan, enforce_reply_budget
+from .reply_policy import ReplyPolicy, SHORT_REPLY, constrain_plan, finalize_reply_text
 
 
 TextSender = Callable[[str, Message | str], Awaitable[None]]
@@ -132,7 +132,7 @@ def build_turn_items(
     """Return ordered ('text'|'meme', payload) items, capped at two."""
     if decision:
         text = decision.addressing.strip_repeated_mentions(text)
-    text = enforce_reply_budget(text, reply_policy)
+    text = finalize_reply_text(text)
     decision = constrain_plan(decision, reply_policy)
     clean_text = text.strip()
     # The content planner can expand a one-text participation plan. Natural

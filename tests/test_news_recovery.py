@@ -23,7 +23,7 @@ class NewsSourceTests(unittest.IsolatedAsyncioTestCase):
         client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         with patch.object(sources.httpx, 'AsyncClient', return_value=client), \
              patch.object(public_net.socket, 'getaddrinfo', return_value=dns(address)):
-            return await sources.inspect_publication_date(url)
+            return await sources.fetch_public_page(url, timeout=5, max_bytes=1024 * 1024)
 
     async def test_fake_dns_is_resolved_independently_and_public_connection_is_pinned(self):
         requests = []
@@ -38,7 +38,8 @@ class NewsSourceTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, headers={'content-type': 'text/html'},
                                   text='<meta property="article:published_time" content="2026-09-12T10:00:00+08:00">')
         result = await self.inspect('https://example.com/news', handle)
-        self.assertEqual(result, {'status': 'verified', 'published_at': '2026-09-12'})
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(sources.extract_publication_date(result["body"]), "2026-09-12")
         self.assertEqual(len(requests), 2)
 
     async def test_private_destinations_and_private_dns_answers_are_not_fetched(self):
@@ -49,14 +50,14 @@ class NewsSourceTests(unittest.IsolatedAsyncioTestCase):
                              ('http://example.com/a', '192.168.1.1')]:
             calls = []
             result = await self.inspect(url, lambda r: calls.append(r), address=address)
-            self.assertEqual(result['published_at'], '')
+            self.assertNotEqual(result['status'], 'ok')
             self.assertEqual(calls, [])
         requests = []
         def private_answer(request):
             requests.append(request)
             return httpx.Response(200, json={'Status': 0, 'Answer': [{'type': 1, 'data': '169.254.169.254'}]})
         result = await self.inspect('https://example.com/a', private_answer)
-        self.assertEqual(result['published_at'], '')
+        self.assertNotEqual(result['status'], 'ok')
         self.assertEqual(len(requests), 1)
 
     async def test_redirect_is_validated_before_fetch(self):
@@ -65,7 +66,7 @@ class NewsSourceTests(unittest.IsolatedAsyncioTestCase):
             requests.append(request)
             return httpx.Response(302, headers={'location': 'http://169.254.169.254/latest/meta-data/'})
         result = await self.inspect('https://example.com/a', redirect, address='93.184.216.34')
-        self.assertEqual(result['published_at'], '')
+        self.assertNotEqual(result['status'], 'ok')
         self.assertEqual(len(requests), 1)
 
     async def test_unavailable_or_missing_metadata_remains_distinguishable(self):
@@ -73,7 +74,10 @@ class NewsSourceTests(unittest.IsolatedAsyncioTestCase):
             result = await self.inspect('https://example.com/a',
                 lambda r: httpx.Response(status, headers={'content-type': 'text/html'}, text='<html>no date</html>'),
                 address='93.184.216.34')
-            self.assertEqual(result['status'], 'missing_metadata' if status == 200 else 'http_403')
+            self.assertEqual(result['status'], 'ok' if status == 200 else 'http_403')
+            if status == 200:
+                self.assertEqual(sources.extract_publication_date(result["body"]), "")
+
     async def test_unknown_dates_trigger_fallback_not_successful_empty_search(self):
         source = {'index': 1, 'url': 'https://example.com/a', 'title': 'Update', 'site_name': 'Example', 'published_at': ''}
         native = {'content': '{"items":[{"source_index":1,"summary":"Update"}]}', 'sources': [source]}

@@ -19,7 +19,7 @@ class ReplyPresentationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(normalize_qq_text(text),
                          '标题\n重点\n• 说明\n`a ** b`\n```python\na ** b\n```\n$x ** y$')
 
-    def test_cleanup_preserves_answer_content_in_both_modes(self):
+    def test_cleanup_preserves_answer_content(self):
         examples = [
             '1. 输入3美元\n2. 输出15美元\n来源：https://example.com/pricing',
             '价格分别是3美元、15美元。结论：输入输出分别计费',
@@ -31,10 +31,9 @@ class ReplyPresentationTests(unittest.IsolatedAsyncioTestCase):
             '标签示例：<think>这里是文档中的字面内容</think>',
             '<think>没有闭合的示例',
         ]
-        for detailed in (False, True):
-            for original in examples:
-                with self.subTest(detailed=detailed, original=original):
-                    self.assertEqual(clean_response(original, preserve_paragraphs=detailed), original)
+        for original in examples:
+            with self.subTest(original=original):
+                self.assertEqual(clean_response(original), original)
 
     def test_cleanup_only_removes_explicit_leading_wrappers(self):
         self.assertEqual(clean_response('<think>内部内容</think>\n[助手]：完整答复'), '完整答复')
@@ -62,7 +61,6 @@ class ReplyPresentationTests(unittest.IsolatedAsyncioTestCase):
                         patch.object(chat, 'build_context_messages', AsyncMock(return_value=[])),
                         patch.object(chat.model_manager, 'run_turn', AsyncMock(return_value=original)),
                         patch.object(chat, '_finalize_immediate_tool_turn', AsyncMock(return_value=False)),
-                        patch.object(chat.proactive_manager, 'mark_just_spoke'),
                         patch('src.plugins.llm_chat.followups.answered'),
                         patch('src.plugins.llm_chat.model_identity.update_group_card_for_response', AsyncMock()),
                     ):
@@ -80,7 +78,7 @@ class ReplyPresentationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(saved.await_args.args[2], original)
 
     async def test_expanded_one_slot_sends_two_complete_paragraphs(self):
-        text = clean_response('核心结论。\n\n第一条依据。\n第二条依据。', preserve_paragraphs=True)
+        text = clean_response('核心结论。\n\n第一条依据。\n第二条依据。')
         send = AsyncMock(return_value={"message_id": 101})
         result = await send_response_turn(text=text,
             decision=PlannerDecision(parts=[ReplyPart('text')]), planned_meme=None,
@@ -115,7 +113,7 @@ class ReplyPresentationTests(unittest.IsolatedAsyncioTestCase):
                 result = await manager.run_turn([models.Message('user', '查一下模型定价')], reply_policy=policy)
             self.assertEqual(calls.call_count, 2)
             send = AsyncMock(return_value={"message_id": 101})
-            delivered = await send_response_turn(text=clean_response(str(result), preserve_paragraphs=policy.detailed),
+            delivered = await send_response_turn(text=clean_response(str(result)),
                 decision=PlannerDecision(parts=[ReplyPart('text')]), planned_meme=None,
                 reply_policy=policy, send_text=send, delay_range=(0, 0))
             self.assertEqual(delivered.text_for_memory, original)

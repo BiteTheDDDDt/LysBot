@@ -9,7 +9,7 @@ nonebot.init()
 
 from src.plugins.llm_chat import image_generation, tools, tts
 from src.plugins.llm_chat.config import config
-from src.plugins.llm_chat.reply_policy import enforce_reply_budget
+from src.plugins.llm_chat.reply_policy import finalize_reply_text
 from src.plugins.llm_chat.response_safety import INVALID_REPLY, is_tool_call_text
 from src.plugins.llm_chat.utils import clean_response
 
@@ -85,7 +85,7 @@ class ToolTextGuardTests(unittest.TestCase):
                 with self.subTest(text=text):
                     self.assertTrue(is_tool_call_text(text))
                     self.assertEqual(clean_response(text), INVALID_REPLY)
-                    self.assertEqual(enforce_reply_budget(text), INVALID_REPLY.rstrip("。"))
+                    self.assertEqual(finalize_reply_text(text), INVALID_REPLY.rstrip("。"))
         self.assertEqual(clean_response('<think>internal</think>```json\n' + json.dumps(call) + '\n```'), INVALID_REPLY)
 
     def test_incomplete_tool_json_is_also_blocked(self):

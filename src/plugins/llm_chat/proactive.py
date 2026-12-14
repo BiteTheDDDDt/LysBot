@@ -14,7 +14,7 @@ from .config import config
 from .utils import clean_response
 from .repeat import repeat_manager
 from .context_builder import build_context_messages
-from .reply_policy import PROACTIVE_REPLY, constrain_plan, enforce_reply_budget, select_reply_policy
+from .reply_policy import PROACTIVE_REPLY, constrain_plan, finalize_reply_text, select_reply_policy
 from .planner import PlannerDecision, execute_planned_side_effect, plan_chat_action
 from .qq_addressing import MessageTarget
 from .turns import is_meme_only, prepare_planned_meme, send_response_turn
@@ -45,8 +45,6 @@ class ProactiveManager:
         # Confirmed unsolicited deliveries and planning attempts have separate pacing.
         self.cooldowns: Dict[int, float] = {}
         self.planner_cooldowns: Dict[int, float] = {}
-        # 刚刚主动发言的群 {group_id: timestamp}
-        self._just_spoke: Dict[int, float] = {}
         # 最近消息缓存 {group_id: [RecentMessage]}，用于判断窗口
         self._recent_messages: Dict[int, List[RecentMessage]] = {}
         # Planner 主动选择 wait 后的延迟重规划任务。
@@ -123,16 +121,6 @@ class ProactiveManager:
         )
         return True
 
-
-    def mark_just_spoke(self, group_id: int):
-        """记录 Bot 最近一次发言时间。"""
-        self._just_spoke[group_id] = time.monotonic()
-
-    def just_spoke(self, group_id: int, within_seconds: float = 2.0) -> bool:
-        """检查是否刚刚主动发言过"""
-        if group_id not in self._just_spoke:
-            return False
-        return time.monotonic() - self._just_spoke[group_id] < within_seconds
 
     def is_on_cooldown(self, group_id: int) -> bool:
         """Throttle delivered proactive actions within each group."""
@@ -252,16 +240,16 @@ class ProactiveManager:
         if trigger_message and trigger_ids:
             covered = trigger_ids | {m.source_id for m in context_history if m.source_id is not None}
             recent_context = self.get_recent_messages_text(group_id, exclude_ids=covered)
+        reply_policy = select_reply_policy(scene="proactive", decision=planner_decision)
         messages = await build_context_messages(
             history=context_history,
             session_id=session_id,
-            query=trigger_message or recent_context,
             user_id=0,
             group_id=group_id,
             user_content=trigger_message.strip() or recent_context.strip(),
             recent_context=recent_context,
             extra_system=extra_system,
-            reply_policy=select_reply_policy([], scene="proactive", decision=planner_decision),
+            reply_policy=reply_policy,
             planner_decision=planner_decision,
             planned_meme=planned_meme,
         )
@@ -272,7 +260,7 @@ class ProactiveManager:
                 model=memory_manager.get_session_model(0, group_id) or None,
                 role="chat",
                 caller="proactive:speak",
-                reply_policy=select_reply_policy([], scene="proactive", decision=planner_decision),
+                reply_policy=reply_policy,
                 session_id=f"group_{group_id}",
                 required_tool=(planner_decision.required_tool if planner_decision else None),
                 media_followup=(planner_decision.media_followup if planner_decision else True),
@@ -399,7 +387,6 @@ class ProactiveManager:
                     trace.sent(message_ids=(receipt["message_id"],), text=True)
                 else:
                     trace.finish("unconfirmed")
-                self.mark_just_spoke(group_id)
                 self.set_cooldown(group_id)
                 await memory_manager.add_message(0, "assistant", repeat_candidate, group_id)
                 return True
@@ -450,7 +437,6 @@ class ProactiveManager:
                             return False
                         # The action already happened, even if a later text call fails.
                         trace.finish("sent", sent_parts=["poke"])
-                        self.mark_just_spoke(group_id)
                         self.set_cooldown(group_id)
                         await memory_manager.add_message(
                             0, "assistant", f"[已戳一戳 QQ:{user_id}]", group_id,
@@ -488,7 +474,7 @@ class ProactiveManager:
                         trace.sent(response, image=image, voice=voice)
                         image_memory = format_sent_image_for_memory(image)
                         voice_memory = format_sent_voice_for_memory(voice)
-                        followup_text = enforce_reply_budget(clean_response(response or ""), PROACTIVE_REPLY)
+                        followup_text = finalize_reply_text(clean_response(response or ""))
                         sent_followup = ""
                         cancelled = None
                         if followup_text:
@@ -532,7 +518,6 @@ class ProactiveManager:
                                     f"[主动发言] 即时媒体写入记忆失败 group={group_id} "
                                     f"type={media_type}: {exc}"
                                 )
-                        self.mark_just_spoke(group_id)
                         self.set_cooldown(group_id)
                         logger.info(
                             f"[主动发言] 即时媒体已发送并完成本轮 group={group_id} "
@@ -582,7 +567,6 @@ class ProactiveManager:
                         followups.answered(group_id, anchor_text, direct=True,
                                            requested_image_from=requested_image_from if sent_turn.sent_texts and sent_turn.all_text_sent else None,
                                            closed=planner_decision.action == "close", message_ids=sent_ids)
-                        self.mark_just_spoke(group_id)
                         self.set_cooldown(group_id)
 
                         # 记录到历史

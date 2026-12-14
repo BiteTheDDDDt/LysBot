@@ -155,7 +155,6 @@ class RuntimeConfig(Config):
     news_interest_limit: int = 3  # 每份简报最多提取几个公共新闻兴趣点
     news_search_freshness_days: int = 7  # DashScope 搜索召回窗口（API 最小支持 7 天，之后再本地精确过滤）
     news_dedup_days: int = 7
-    news_verify_timeout: float = 12.0
     news_context_days: int = 7  # 从最近几天的简报话题推测兴趣
     news_retry_interval_minutes: int = 90
     news_max_attempts: int = 3  # 每份简报的新闻尝试次数，跨重启保留
@@ -167,13 +166,6 @@ class RuntimeConfig(Config):
     summary_messages: int = 50       # 每次压缩的消息数
     enable_summary: bool = True      # 是否启用摘要压缩
     important_info_max_attempts: int = 10  # 达到上限后保留为死信，不再无限请求上游
-    max_retrieve_summaries: int = 1      # 检索时最多返回的摘要数
-    max_retrieve_info: int = 2           # 检索时每种类型最多返回的重要信息数
-    recent_summaries: int = 1            # 旧版检索优先返回的最近摘要数
-    fixed_context_max_participants: int = 5  # 每次读取固定记忆的成员上限
-    fixed_context_info_per_type: int = 1  # 每位成员、每种信息最多注入多少条
-    fixed_context_max_info: int = 20  # 每次读取固定人物信息的总上限
-    memory_emotion_max_age_hours: int = 24  # 更早的情绪仍可召回，但不再固定注入
     important_info_types: List[str] = [
         "user_preference",   # 用户偏好
         "user_agreement",    # 用户约定/承诺
@@ -285,14 +277,6 @@ def get_tool_usage_prompt(
     )
     return base + media_prompt + followup_prompt
 
-
-# 完整提示词保留给文档、能力检查和兼容旧测试；聊天请求使用上面的动态函数。
-TOOL_USAGE_PROMPT = (
-    BASE_TOOL_USAGE_PROMPT
-    + VOICE_TOOL_USAGE_PROMPT
-    + IMAGE_TOOL_USAGE_PROMPT
-    + MEDIA_WITH_TEXT_USAGE_PROMPT
-)
 
 # 无工具能力时的兜底提示词 - 模型不支持 tools 时附加，明确告知不要硬装调用工具
 NO_TOOL_PROMPT = """

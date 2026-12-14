@@ -98,7 +98,7 @@ class ProactiveMediaTests(unittest.IsolatedAsyncioTestCase):
         for success in (True, False):
             with self.subTest(success=success):
                 manager = proactive.ProactiveManager()
-                decision = _normalize_decision({'action': 'poke', 'parts': [], 'poke_target_id': '999'}, 'silent', 'proactive')
+                decision = _normalize_decision({'action': 'poke', 'parts': [], 'poke_target_id': '999'}, 'silent')
                 self.assertEqual(decision.parts, [])
                 bot = SimpleNamespace(self_id='999', send_group_msg=AsyncMock())
                 result_text = tools.ToolDeliveryResult('戳一戳结果', 'sent' if success else 'failed')

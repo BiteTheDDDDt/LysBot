@@ -28,7 +28,7 @@ MODEL_GROUPS = (
 )
 HIGH_VOLUME_ROLES = frozenset({"chat", "planner", "summary", "important_info"})
 SPECIAL_TOOL_ROLES = frozenset({"search", "vision", "tts", "image_gen"})
-GENERAL_ROLES = ("general", "briefing", "news_interest", "jrrp", "keyword_extract", "image_driver")
+GENERAL_ROLES = ("general", "briefing", "news_interest")
 ROLE_MODEL_KEYS = {
     "search": "MODEL_SEARCH",
     "vision": "MODEL_VISION",
@@ -80,10 +80,6 @@ def resolve_role(role: str) -> tuple[str, list[str]]:
     return chain[0], chain[1:]
 
 
-def all_roles() -> list[str]:
-    return list(ROLE_MODEL_KEYS)
-
-
 def model_allowed_for_role(role: str, spec: str) -> bool:
     """启动校验和运行时共用的工具能力边界。"""
     if role == "vision":
@@ -94,19 +90,11 @@ def model_allowed_for_role(role: str, spec: str) -> bool:
         return supports_tts(spec)
     if role == "image_gen":
         return supports_image_generation(spec)
-    if role == "image_driver":
-        try:
-            provider, _ = parse_spec(spec)
-        except ValueError:
-            return False
-        # 当前仅实现 CLIProxyAPI Responses 图片工具协议。模型是否支持该
-        # 上游工具由部署者选择，不能通过模型名称猜测，也不能使用绘图模型本身。
-        return provider == "cliproxyapi" and not supports_image_generation(spec)
     return True
 
 
 def role_is_required(role: str) -> bool:
-    return role not in SPECIAL_TOOL_ROLES | {"fallback", "image_driver"}
+    return role not in SPECIAL_TOOL_ROLES | {"fallback"}
 
 
 def role_available(role: str) -> bool:
@@ -125,7 +113,7 @@ def validate_all() -> list[str]:
             "参见 docs/configuration.md"
         ]
     if os.environ.get("MODEL_IMAGE_DRIVER", "").strip():
-        return ["MODEL_IMAGE_DRIVER 已合并到 MODEL_GENERAL，请移除旧配置项；外层模型沿用通用模型和全局备用链"]
+        return ["MODEL_IMAGE_DRIVER 已停用，请移除旧配置项并用 MODEL_IMAGE_GEN 配置生图模型"]
 
     errors: list[str] = []
     if config.enable_daily_news_broadcast:
@@ -160,21 +148,3 @@ def validate_all() -> list[str]:
                 errors.append(f"{key}: 没有能力匹配且已配置 API key 的模型候选")
 
     return errors
-
-
-def model_config_status() -> str:
-    """按配置层展示继承后的链，避免把所有业务 role 重复展开。"""
-    lines = []
-    for label, group_roles in MODEL_GROUPS:
-        lines.append(f"{label}:")
-        for role in group_roles:
-            key = env_key_for(role)
-            source = role_config_source(role)
-            inherited = "（继承 MODEL_GENERAL）" if source != key else ""
-            try:
-                primary, chain = resolve_role(role)
-                value = " → ".join([primary, *chain]) if primary else "未配置"
-            except ValueError:
-                value = "未配置" if role_is_required(role) else "未启用 / 无需配置"
-            lines.append(f"  · {key}{inherited}: {value}")
-    return "\n".join(lines)

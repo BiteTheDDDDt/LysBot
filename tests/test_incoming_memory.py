@@ -1,4 +1,3 @@
-import asyncio
 import json
 import tempfile
 import unittest
@@ -12,7 +11,6 @@ import nonebot
 nonebot.init()
 
 from src.plugins.llm_chat import memory as memory_module
-from src.plugins.llm_chat.conversation import session_scope
 from src.plugins.llm_chat.memory import MemoryManager
 
 
@@ -107,42 +105,16 @@ class IncomingMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(new_jobs), 1)
         self.assertEqual(new_jobs[0], (old_jobs[0][0], old_jobs[0][1] + 1, 0, 0.0, 0))
 
-    async def test_full_clear_rejects_late_enrichment_and_add_from_the_old_scope(self):
-        captured, resume = asyncio.Event(), asyncio.Event()
-
-        async def delayed_image_analysis():
-            with session_scope(self.session_id):
-                message = await self.add("旧图片待识别")
-                captured.set()
-                await resume.wait()
-                # Nested work must retain the obsolete generation.
-                with session_scope(self.session_id):
-                    enriched = await self.manager.enrich_message(101, message, "旧图片描述", self.group_id)
-                    added = await self.add("旧任务尝试重新保存")
-                return enriched, added
-
-        task = asyncio.create_task(delayed_image_analysis())
-        try:
-            await asyncio.wait_for(captured.wait(), timeout=5)
-            await self.manager.clear_history(101, self.group_id, full=True)
-            resume.set()
-            enriched, added = await asyncio.wait_for(task, timeout=5)
-        finally:
-            resume.set()
-            if not task.done():
-                task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-
-        self.assertFalse(enriched)
-        self.assertIsNone(added)
+    async def test_late_enrichment_never_recreates_a_missing_source(self):
+        message = await self.add("旧图片待识别")
+        await self.db.execute("DELETE FROM messages_detail WHERE id=?", (message.source_id,))
+        await self.db.commit()
+        context, jobs = await self.stored_context(), await self.jobs()
+        self.assertFalse(await self.manager.enrich_message(101, message, "旧图片描述", self.group_id))
         self.assertEqual(await self.source_rows(), [])
-        self.assertEqual(await self.stored_context(), [])
-        self.assertEqual(await self.manager.get_history(101, self.group_id), [])
-        self.assertEqual(await self.jobs(), [])
-        with session_scope(self.session_id):
-            fresh = await self.add("清空后的新消息")
-        self.assertIsNotNone(fresh)
-        self.assertEqual([row[1] for row in await self.source_rows()], ["清空后的新消息"])
+        self.assertEqual(await self.stored_context(), context)
+        self.assertEqual(await self.jobs(), jobs)
+        self.assertEqual(message.content, "旧图片待识别")
 
     async def test_failed_enrichment_rolls_back_source_context_and_index_changes(self):
         message = await self.add("原图占位")

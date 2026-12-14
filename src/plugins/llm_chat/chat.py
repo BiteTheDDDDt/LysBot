@@ -12,8 +12,6 @@ from nonebot.adapters.onebot.v11 import (
     GroupMessageEvent,
     PrivateMessageEvent,
     MessageEvent,
-    Message,
-    MessageSegment
 )
 from nonebot.exception import FinishedException
 from nonebot.rule import Rule
@@ -24,7 +22,7 @@ from .interaction import DecisionTrace, end_wait, track_decision
 from .config import config
 from .context_builder import build_context_messages
 from .reply_policy import (
-    MEDIA_REPLY, constrain_plan, current_request_text, enforce_reply_budget,
+    constrain_plan, current_request_text, finalize_reply_text,
     select_reply_policy,
 )
 from src.onebot_accounts import group_bot_ids, group_is_muted
@@ -403,7 +401,7 @@ async def _finalize_voice_tool_turn(
     if not sent_voice:
         return False
 
-    followup_text = enforce_reply_budget(followup_text, MEDIA_REPLY)
+    followup_text = finalize_reply_text(followup_text)
     sent_followup = ""
     cancelled = None
     if followup_text and send_followup:
@@ -425,8 +423,6 @@ async def _finalize_voice_tool_turn(
     except Exception as exc:
         logger.warning(f"[voice] 语音消息写入记忆失败 group={group_id} user={user_id}: {exc}")
 
-    if group_id:
-        proactive_manager.mark_just_spoke(group_id)
     logger.info(
         f"[voice] 本轮语音回复已完成 group={group_id} user={user_id} "
         f"chars={len(str(sent_voice.get('text') or ''))} followup_chars={len(sent_followup)}"
@@ -451,7 +447,7 @@ async def _finalize_image_tool_turn(
     if not sent_image:
         return False
 
-    followup_text = enforce_reply_budget(followup_text, MEDIA_REPLY)
+    followup_text = finalize_reply_text(followup_text)
     sent_followup = ""
     cancelled = None
     if followup_text and send_followup:
@@ -473,8 +469,6 @@ async def _finalize_image_tool_turn(
     except Exception as exc:
         logger.warning(f"[image_gen] 图片消息写入记忆失败 group={group_id} user={user_id}: {exc}")
 
-    if group_id:
-        proactive_manager.mark_just_spoke(group_id)
     logger.info(
         f"[image_gen] 本轮图片回复已完成 group={group_id} user={user_id} "
         f"model={sent_image.get('model')} size={sent_image.get('size')} "
@@ -519,7 +513,7 @@ async def _finish_response_turn(bot, event, user_id, group_id, *, direct, respon
     run = getattr(response, "agent_run", None)
     trace.finish("not_sent", run_id=getattr(run, "id", None))
     reply_policy = getattr(response, "reply_policy", None) or reply_policy
-    text = clean_response(response, preserve_paragraphs=reply_policy.detailed)
+    text = clean_response(response)
     model_spec = getattr(response, "model_spec", None)
     sent_ids = []
 
@@ -564,7 +558,6 @@ async def _finish_response_turn(bot, event, user_id, group_id, *, direct, respon
         return
     try:
         if group_id:
-            proactive_manager.mark_just_spoke(group_id)
             meme_id = _get_event_message_id(sent_turn.sent_meme)
             if meme_id is not None:
                 sent_ids.append(meme_id)
@@ -678,8 +671,7 @@ async def close_chat_tasks() -> None:
 
 
 async def add_to_aggregation_buffer(bot: Bot, event: GroupMessageEvent,
-                                     message: str, images_base64: list, faces: list,
-                                     planner_decision: Optional[PlannerDecision] = None):
+                                     message: str, images_base64: list, faces: list):
     group_id = event.group_id
     ensure_current_session()
     if not hasattr(event, "_llm_generation"):
@@ -903,7 +895,6 @@ async def _record_group_message(bot: Bot, event: GroupMessageEvent):
     )
     ensure_current_session()
     event._llm_memory_source_id = getattr(stored_message, "source_id", None)
-    event._llm_memory_content = initial_content
 
     # OneBot reply/forward 只在这里展开一次；后续响应 matcher 复用事件缓存。
     resolved = await resolve_incoming_message(bot, event)
@@ -930,7 +921,6 @@ async def _record_group_message(bot: Bot, event: GroupMessageEvent):
                 ensure_current_session()
                 if not updated:
                     return
-            event._llm_memory_content = content
             await _skip_group_events(group_id, [event], "图片处理队列已满")
             return
         _start_incoming_task(
@@ -949,7 +939,6 @@ async def _complete_group_record(bot, event, resolved, stored_message, sender_na
 
 async def _enrich_group_record(bot, event, resolved, stored_message, sender_name):
     from .conversation import ensure_current_session
-    from . import followups
 
     user_id, group_id = event.user_id, event.group_id
     plain_message, message = resolved.plain_text, resolved.compose()
@@ -1071,7 +1060,6 @@ async def _enrich_group_record(bot, event, resolved, stored_message, sender_name
         if not updated:
             return
     logger.info(f"[群聊记忆] 消息已保存")
-    event._llm_memory_content = formatted_content
     ensure_current_session()
     if await _listen_only(event):
         await _skip_group_events(group_id, [event], "群内处于只听状态")
@@ -1280,9 +1268,7 @@ async def handle_chat(bot: Bot, event: MessageEvent):
 
 
 async def _handle_chat(bot: Bot, event: MessageEvent):
-    # Corrections use the same conversation queue as other inputs.
-    # A model request already rendering its final answer cannot acknowledge a
-    # live steering update; returning early here used to lose that user message.
+    # Corrections go through the same queue and can form the next batch.
     # 私聊直接处理，不聚合
     if isinstance(event, PrivateMessageEvent):
         await _process_chat(bot, event)
@@ -1460,9 +1446,7 @@ async def _do_handle_single_chat(bot: Bot, event: MessageEvent, message: str,
                                   planner_decision: Optional[PlannerDecision] = None, *,
                                   image_slots: list[str | None] | None = None, trace=None):
     """实际处理单条聊天消息的逻辑"""
-    reply_policy = select_reply_policy(
-        [current_request_text(event, message)], decision=planner_decision,
-    )
+    reply_policy = select_reply_policy(decision=planner_decision)
     planner_decision = constrain_plan(planner_decision, reply_policy)
     sid = memory_manager._get_session_id(0 if group_id else user_id, group_id)
     trace = trace or DecisionTrace(sid, (), mode="direct")
@@ -1490,7 +1474,6 @@ async def _do_handle_single_chat(bot: Bot, event: MessageEvent, message: str,
 
     user_content = display_message
     user_images = images_base64 if images_base64 else None
-    query_text = message
     caller = "chat:plain"
     image_guidance = ""
 
@@ -1521,7 +1504,6 @@ async def _do_handle_single_chat(bot: Bot, event: MessageEvent, message: str,
         if failed:
             image_guidance = MISSING_IMAGE_GUIDANCE
         user_content = "\n".join(image_descriptions) + f"\n\n用户消息: {display_message}"
-        query_text = user_content
         user_images = None
         caller = "chat:private_with_imgs"
     elif images_base64 and group_id:
@@ -1562,7 +1544,6 @@ async def _do_handle_single_chat(bot: Bot, event: MessageEvent, message: str,
     messages = await build_context_messages(
         history=context_history,
         session_id=sid,
-        query=query_text,
         user_id=user_id,
         group_id=group_id,
         user_content=user_content,
@@ -1768,7 +1749,6 @@ async def _do_handle_merged_chat(
     trace = trace or DecisionTrace(sid, (), mode="direct")
     participant_count = len({pm.user_id for pm in pending_messages})
     reply_policy = select_reply_policy(
-        [current_request_text(pm.event, pm.message) for pm in pending_messages],
         scene="multiuser" if participant_count > 1 else "chat",
         decision=pending_messages[0].planner_decision,
     )
@@ -1830,7 +1810,6 @@ async def _do_handle_merged_chat(
     messages = await build_context_messages(
         history=context_history,
         session_id=sid,
-        query=combined_message,
         user_id=0,
         group_id=group_id,
         user_content=user_content,
