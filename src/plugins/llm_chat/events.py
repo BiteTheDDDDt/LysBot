@@ -1,6 +1,6 @@
 """事件处理器"""
 from .incoming import format_sender_name
-from .conversation import ensure_send_allowed, serialized_turn, session_key
+from .conversation import serialized_turn, session_key
 
 from nonebot import get_driver, on_request, on_notice, logger
 from nonebot.adapters.onebot.v11 import (
@@ -103,10 +103,9 @@ async def handle_poke(bot: Bot, event: PokeNotifyEvent):
 async def _handle_poke_chat(bot: Bot, user_id: int, group_id: int = None):
     """处理戳一戳触发的聊天"""
     from .context_builder import build_context_messages
-    from .reply_policy import POKE_REPLY, finalize_reply_text, select_reply_policy
+    from .reply_policy import POKE_REPLY, select_reply_policy
     from .models import model_manager
     from .memory import memory_manager
-    from .utils import clean_response
 
     sender_name = str(user_id)
     if group_id:
@@ -155,7 +154,7 @@ async def _handle_poke_chat(bot: Bot, user_id: int, group_id: int = None):
             await memory_manager.add_message(0, "assistant", f"[已戳一戳 QQ:{target}]", group_id)
         if not decision.parts:
             return
-    from .turns import prepare_planned_meme, is_meme_only, send_response_turn
+    from .turns import prepare_planned_meme, is_meme_only, make_turn_sender, send_response_turn
     planned_meme = await prepare_planned_meme(decision)
     reply_policy = select_reply_policy(scene="poke", decision=decision)
     messages = await build_context_messages(
@@ -179,7 +178,6 @@ async def _handle_poke_chat(bot: Bot, user_id: int, group_id: int = None):
             media_followup=decision.media_followup,
         )
         reply_policy = getattr(response_text, "reply_policy", None) or POKE_REPLY
-        cleaned_response = finalize_reply_text(clean_response(response_text))
         from .tools import (
             _meme_context,
             format_sent_meme_for_memory,
@@ -187,25 +185,23 @@ async def _handle_poke_chat(bot: Bot, user_id: int, group_id: int = None):
             meme_was_sent_this_round,
             voice_was_sent_this_round,
         )
-        from .agent_runner import deliver_reply as _deliver_agent_reply
-        async def send_text(text, payload):
-            ensure_send_allowed(group_id)
-            if group_id:
-                await _deliver_agent_reply(response_text, text, lambda: bot.send_group_msg(
-                    group_id=group_id, message=payload,
-                ), bot=bot, group_id=group_id)
-            else:
-                await _deliver_agent_reply(response_text, text, lambda: bot.send_private_msg(
-                    user_id=user_id, message=payload,
-                ))
 
+        def send(payload):
+            if group_id:
+                return bot.send_group_msg(group_id=group_id, message=payload)
+            return bot.send_private_msg(user_id=user_id, message=payload)
+
+        sent_ids = []
         sent_turn = await send_response_turn(
-            text=cleaned_response, decision=decision, planned_meme=planned_meme,
-            reply_policy=reply_policy, send_text=send_text,
+            text=response_text, decision=decision, planned_meme=planned_meme,
+            reply_policy=reply_policy, send_text=make_turn_sender(bot, group_id, response_text, send, sent_ids),
             group_chat=bool(group_id) and not (image_was_sent_this_round() or voice_was_sent_this_round()),
             allow_addressing=bool(group_id) and not (image_was_sent_this_round() or voice_was_sent_this_round()),
         )
         cleaned_response = sent_turn.text_for_memory
+        if group_id and cleaned_response and reply_policy.reply_format != "text":
+            from . import followups
+            followups.answered(group_id, cleaned_response, direct=True, message_ids=sent_ids)
         history_text = cleaned_response
         if meme_was_sent_this_round():
             sent = (_meme_context.get() or {}).get("last_sent") or {}

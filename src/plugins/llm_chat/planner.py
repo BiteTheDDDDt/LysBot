@@ -130,7 +130,7 @@ class PlannerDecision:
         """Return a compact instruction block for the final chat model."""
         hints = [
             f"规划动作: {self.action}",
-            f"用户可见输出顺序: {self.parts_label}",
+            f"暂定输出顺序: {self.parts_label}",
         ]
         if include_reasoning and self.reason:
             hints.append(f"原因: {self.reason}")
@@ -149,10 +149,7 @@ class PlannerDecision:
             if self.text_part_count == 0:
                 hints.append("本轮没有 text 部分，无需再补文字。")
         if self.text_part_count >= 2:
-            hints.append(
-                "本轮包含两个 text 部分；你仍只输出自然语言。"
-                "请写成两句短话，最好用换行分隔，系统会按两条消息连续发送。"
-            )
+            hints.append("普通聊天若保留两个 text，在自然断点换行。以本轮回复规则为准。")
         if self.action == "poke":
             target = self.poke_target_id or "sender"
             hints.append(f"已优先尝试戳一戳目标: {target}；文字回复不要再重复承诺未执行的动作。")

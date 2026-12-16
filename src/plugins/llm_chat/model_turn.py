@@ -142,7 +142,9 @@ def _planning_background(messages, index=None):
 async def run_stages(manager, messages, *, model, role, caller, session_id,
                       allow_fallback, required_tool, media_followup):
     from .agent_runner import current_run
-    from .conversation_style import PLANNING_STYLE, RENDERING_STYLE, build_rendering_handoff
+    from .conversation_style import (
+        GROUP_REPLY_FORMAT_GUIDANCE, PLANNING_STYLE, RENDERING_STYLE, build_rendering_handoff,
+    )
     from .qq_addressing import ADDRESSING_GUIDE, MessageIndex
 
     runner = current_run.get()
@@ -150,8 +152,13 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     request = current_user_message(messages)
     instructions = [m for m in messages if m.role == "system"]
     background = [m for m in messages if m is not request and m.role != "system" and not m.is_thinking]
-    optional_participation = runner.reply_policy and runner.reply_policy.optional_participation
-    addressing = getattr(runner.reply_policy, "addressing", None)
+    policy = runner.reply_policy
+    optional_participation = policy and policy.optional_participation
+    addressing = getattr(policy, "addressing", None)
+    allow_format = (
+        policy and policy.text_only and policy.scene in {"chat", "multiuser", "proactive", "poke"}
+        and session_id.startswith("group_") and not required_tool
+    )
     index = MessageIndex(addressing.candidates, allow_reply=addressing.allow_reply) if addressing else None
     timeline = _planning_background(background, index) if background else None
     if addressing is not None and addressing.candidates:
@@ -163,6 +170,8 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
             "媒体工具沿用参与规划的送达，媒体已经发送后本轮送达保持不变。引用仅选QQ候选；收话人和 @ 也可以用本轮 get_group_facts(scope=member) 确认在本群的成员。"
         ))
     planning_messages = [Message(role="system", content=PLANNING_STYLE), *instructions]
+    if allow_format:
+        planning_messages.append(Message(role="system", content=GROUP_REPLY_FORMAT_GUIDANCE))
     if runner.reply_policy and runner.reply_policy.scene == "fact_check":
         planning_messages.append(Message(role="system", content=(
             "按指定主题或引用直接查证。只有调查对象还不明确时，用 start_fact_check 回看对话，挑一句值得查的。"
@@ -219,10 +228,12 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         return ChatResponse("", usage=getattr(plan, "usage", None))
     # The execution planner has the latest context and can shorten or expand
     # ordinary replies. An earlier participation decision is only provisional.
-    policy = runner.reply_policy
     if policy and policy.scene in {"chat", "multiuser", "close", "proactive", "poke"} and not required_tool and runner.reply_mode:
         runner.reply_policy = replace(policy, detailed=runner.reply_mode == "detailed" and policy.scene in {"chat", "multiuser"}, tiny=runner.reply_mode == "tiny")
-    if runner.reply_policy and runner.text_parts:
+    if (allow_format and runner.reply_format != "text" and runner.text_parts != 0
+            and not runner.media_delivered and not media_failure):
+        runner.reply_policy = replace(runner.reply_policy, reply_format=runner.reply_format, text_parts=1)
+    elif runner.reply_policy and runner.text_parts:
         policy_for_delivery = runner.reply_policy
         count = min(runner.text_parts, policy_for_delivery.max_text_parts)
         if required_tool or policy_for_delivery.scene in {"close", "jrrp"}:
@@ -231,7 +242,8 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     draft = "" if runner.identity_verdict else runner.answer_draft
     rendering_messages = instructions.copy()
     if addressing is not None:
-        rendering_messages.append(Message(role="system", content=addressing.rendering_hint(allow_inline=not runner.media_delivered)))
+        allow_inline = not runner.media_delivered and runner.reply_policy.reply_format == "text"
+        rendering_messages.append(Message(role="system", content=addressing.rendering_hint(allow_inline=allow_inline)))
     if runner.reply_policy:
         old_hint, final_hint = policy.system_hint(), runner.reply_policy.system_hint()
         if any(old_hint in m.content for m in rendering_messages):

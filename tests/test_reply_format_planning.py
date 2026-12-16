@@ -1,0 +1,106 @@
+import json
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import nonebot
+
+nonebot.init()
+
+from src.plugins.llm_chat import models
+from src.plugins.llm_chat.agent_runner import current_run
+from src.plugins.llm_chat.conversation_style import GROUP_REPLY_FORMAT_GUIDANCE, looks_like_plan, unpack_plan
+from src.plugins.llm_chat.planner import PlannerDecision, ReplyPart
+from src.plugins.llm_chat.qq_addressing import QQAddressing
+from src.plugins.llm_chat.reply_policy import ReplyPolicy, select_reply_policy
+from test_tool_rounds import FakeToolMessage, make_response
+
+
+class ReplyFormatPlanningTests(unittest.IsolatedAsyncioTestCase):
+    def test_format_is_optional_and_invalid_values_keep_the_answer(self):
+        plan = {"response_mode": "factual", "verify_group_identity": False, "content": "事实依据"}
+        self.assertEqual(unpack_plan(json.dumps(plan))["reply_format"], "text")
+        for value in ("text", None, "image", ["forward"]):
+            parsed = unpack_plan(json.dumps({**plan, "reply_format": value}))
+            self.assertEqual((parsed["reply_format"], parsed["content"]), ("text", "事实依据"))
+        self.assertTrue(looks_like_plan('{"reply_format":"forward",'))
+
+    async def test_group_plan_and_chat_produce_one_composite_without_extra_call(self):
+        manager = models.ModelManager()
+        adapter = models.OpenAICompatibleAdapter("openai:test", "dummy", "https://example.test/v1", "test")
+        self.addAsyncCleanup(adapter.client.close)
+        decision = PlannerDecision(parts=[ReplyPart("text"), ReplyPart("text")],
+                                   addressing=QQAddressing(mention=123))
+        policy = select_reply_policy(scene="multiuser", decision=decision)
+        for fmt, body, hint in (
+            ("markdown_card", "# 路线对比\n\n- A 线快十分钟", "# 标题"),
+            ("forward", "A 线快十分钟\n\n线路图 https://example.test/a", "合并转发"),
+        ):
+            payload = json.dumps({"response_mode": "factual", "verify_group_identity": False,
+                                  "content": "A 线快十分钟", "reply_mode": "detailed",
+                                  "reply_format": fmt, "text_parts": 2})
+            answer = "赶时间就走 A 线\n\n" + body
+            with (
+                self.subTest(fmt=fmt),
+                patch.object(manager, "_resolve_candidates", return_value=("openai:test", ["openai:test"])),
+                patch.object(manager, "get_or_build_adapter", return_value=adapter),
+                patch.object(adapter, "_create_completion", AsyncMock(side_effect=[
+                    make_response(FakeToolMessage([], content=payload)),
+                    make_response(FakeToolMessage([], content=answer)),
+                ])) as complete,
+            ):
+                result = await manager.run_turn([
+                    models.Message("system", policy.system_hint() + "\n" + decision.system_hint(include_reasoning=False)),
+                    models.Message("user", "比较一下两条路线"),
+                ], session_id="group_7", reply_policy=policy)
+                self.assertEqual(str(result), answer)
+                self.assertEqual(result.reply_policy.reply_format, fmt)
+                self.assertTrue(result.reply_policy.detailed)
+                self.assertEqual(result.reply_policy.text_parts, 1)
+                self.assertEqual(result.reply_policy.addressing.mentions, (123,))
+                self.assertEqual(policy.reply_format, "text")
+                planner, chat = [str(call.args[1]["messages"]) for call in complete.await_args_list]
+                self.assertIn("reply_format", planner)
+                self.assertIn(hint, chat)
+                self.assertIn("空一行", chat)
+                for conflict in ("⟦at1⟧", "reply_format", "两句短话", "本轮发两条", "通常一句自然短话"):
+                    self.assertNotIn(conflict, chat)
+
+    async def test_format_is_confined_to_regular_group_text_turns(self):
+        manager = models.ModelManager()
+        meme = PlannerDecision(parts=[ReplyPart("text"), ReplyPart("meme", "开心")])
+        for session, policy, required, eligible in (
+            ("user_7", ReplyPolicy(), None, False),
+            ("group_7", ReplyPolicy(scene="jrrp"), None, False),
+            ("group_7", ReplyPolicy(scene="fact_check"), None, False),
+            ("group_7", select_reply_policy(decision=meme), None, False),
+            ("group_7", select_reply_policy(decision=PlannerDecision(parts=[])), None, False),
+            ("group_7", ReplyPolicy(), "send_voice", False),
+            ("group_7", ReplyPolicy(scene="poke"), None, True),
+            ("group_7", ReplyPolicy(scene="proactive"), None, True),
+        ):
+            async def call(messages, **kwargs):
+                if kwargs["role"] == "planner":
+                    self.assertEqual(GROUP_REPLY_FORMAT_GUIDANCE in [m.content for m in messages], eligible)
+                    current_run.get().reply_format = "forward"
+                    current_run.get().should_reply = True
+                return models.ChatResponse("答复")
+
+            with self.subTest(session=session, policy=policy, tool=required), patch.object(manager, "_chat_impl", side_effect=call):
+                result = await manager.run_turn([models.Message("user", "测试")], session_id=session,
+                                                reply_policy=policy, required_tool=required)
+                self.assertEqual(result.reply_policy.reply_format, "forward" if eligible else "text")
+
+    async def test_media_or_zero_text_after_planning_cannot_make_a_document(self):
+        manager = models.ModelManager()
+        for delivered, parts in ((True, 1), (False, 0)):
+            async def call(messages, **kwargs):
+                if kwargs["role"] == "planner":
+                    current_run.get().media_delivered = delivered
+                    current_run.get().reply_format = "markdown_card"
+                    current_run.get().text_parts = parts
+                return models.ChatResponse("补充")
+
+            with patch.object(manager, "_chat_impl", side_effect=call):
+                result = await manager.run_turn([models.Message("user", "还要文字说明")],
+                                                session_id="group_7", reply_policy=ReplyPolicy())
+            self.assertEqual(result.reply_policy.reply_format, "text")

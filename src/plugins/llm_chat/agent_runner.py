@@ -121,6 +121,7 @@ class AgentRunner:
         self.requested_image_from: int | None = None
         self.reply_requirements = []
         self.reply_mode = ""
+        self.reply_format = "text"
         self.answer_draft = ""
         self.reply_policy = None
         self.revise_output = False  # The staged planner can revise delivery after a tool result.
@@ -262,6 +263,7 @@ class AgentRunner:
             "request_source_ids": self.request_source_ids,
             "reply_requirements": self.reply_requirements,
             "reply_mode": self.reply_mode,
+            "reply_format": getattr(self.reply_policy, "reply_format", "text"),
             "answer_draft": self.answer_draft,
             "context_run_ids": self.context_run_ids,
             "injected_memories": self.injected_memories,
@@ -342,7 +344,8 @@ class AgentRunner:
             if prior["status"] == "sent":
                 return prior.get("receipt")
             raise DeliveryUncertain("已有发送尝试，不能自动重复发送")
-        self.actions[key] = {"status": "started", "text": text}
+        # Checkpoint JSON sorts hash keys. Keep the explanation before the attached body on recall.
+        self.actions[key] = {"status": "started", "text": text, "order": len(self.actions)}
         await self.checkpoint(strict=True)
         # Persistence yields to mute/reset commands. Check the live turn again
         # immediately before the transport call, after all awaited preparation.
@@ -1028,6 +1031,7 @@ class AgentRunner:
                 self.should_reply = plan["should_reply"]
                 self.reply_requirements = plan["reply_requirements"]
                 self.reply_mode = plan["reply_mode"]
+                self.reply_format = plan["reply_format"]
                 self.text_parts = plan["text_parts"]
                 self.answer_draft = plan["answer_draft"]
                 self.identity_question |= plan["verify_group_identity"] and self.response_mode != "social"
@@ -1082,8 +1086,9 @@ async def deliver_reply(response,text,send, *, bot=None, group_id=None):
 
 def confirmed_reply(state):
     """Research completion does not imply successful delivery to the user."""
+    actions = (state.get("actions") or {}).values()
     return "\n".join(
-        action["text"] for action in (state.get("actions") or {}).values()
+        action["text"] for action in sorted(actions, key=lambda a: a.get("order", -1))
         if action.get("status") == "sent" and isinstance(action.get("text"), str)
         # Older records without a receipt field only recorded a delivery status.
         and ("receipt" not in action or has_message_receipt(action["receipt"]))

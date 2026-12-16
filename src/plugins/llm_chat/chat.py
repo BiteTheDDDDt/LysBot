@@ -31,7 +31,7 @@ from .planner import PlannerDecision, execute_planned_side_effect, plan_chat_act
 from .qq_addressing import MessageTarget, QQAddressing
 from .proactive import proactive_manager
 from .repeat import repeat_manager
-from .turns import is_meme_only, prepare_planned_meme, send_response_turn
+from .turns import is_meme_only, make_turn_sender, prepare_planned_meme, send_response_turn
 from .utils import clean_response
 from .conversation import (
     TurnSuperseded, current_generation, ensure_current_session, ensure_send_allowed,
@@ -401,7 +401,7 @@ async def _finalize_voice_tool_turn(
     if not sent_voice:
         return False
 
-    followup_text = finalize_reply_text(followup_text)
+    followup_text = finalize_reply_text(clean_response(followup_text))
     sent_followup = ""
     cancelled = None
     if followup_text and send_followup:
@@ -447,7 +447,7 @@ async def _finalize_image_tool_turn(
     if not sent_image:
         return False
 
-    followup_text = finalize_reply_text(followup_text)
+    followup_text = finalize_reply_text(clean_response(followup_text))
     sent_followup = ""
     cancelled = None
     if followup_text and send_followup:
@@ -513,17 +513,9 @@ async def _finish_response_turn(bot, event, user_id, group_id, *, direct, respon
     run = getattr(response, "agent_run", None)
     trace.finish("not_sent", run_id=getattr(run, "id", None))
     reply_policy = getattr(response, "reply_policy", None) or reply_policy
-    text = clean_response(response)
     model_spec = getattr(response, "model_spec", None)
     sent_ids = []
-
-    async def send_text(value, payload):
-        ensure_send_allowed(group_id)
-        receipt = await _deliver_agent_reply(response, value, lambda: bot.send(event, payload),
-                                             bot=bot, group_id=group_id)
-        message_id = _get_event_message_id(receipt)
-        if message_id is not None:
-            sent_ids.append(message_id)
+    send_text = make_turn_sender(bot, group_id, response, lambda payload: bot.send(event, payload), sent_ids)
 
     def record_followup(value, *, all_text_sent=True):
         if group_id:
@@ -544,14 +536,14 @@ async def _finish_response_turn(bot, event, user_id, group_id, *, direct, respon
     image, voice = get_last_sent_image(), get_last_sent_voice()
     if image or voice:
         trace.sent(response, image=image, voice=voice)
-    if await _finalize_immediate_tool_turn(user_id, group_id, followup_text=text,
+    if await _finalize_immediate_tool_turn(user_id, group_id, followup_text=response,
                                            send_followup=send_media_followup, model_spec=model_spec):
         return
 
     if reply_policy.optional_participation and not getattr(run, "should_reply", True):
         trace.finish("silent")
         return
-    sent_turn = await send_response_turn(text=text, decision=planner_decision, planned_meme=planned_meme,
+    sent_turn = await send_response_turn(text=response, decision=planner_decision, planned_meme=planned_meme,
                                          send_text=send_text, reply_policy=reply_policy, group_chat=bool(group_id))
     trace.record_turn(response, sent_turn, sent_ids, planned_meme)
     if not sent_turn.sent_anything:

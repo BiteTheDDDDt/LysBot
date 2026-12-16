@@ -26,6 +26,8 @@ class ReplyPolicy:
     implicit_followup: bool = False
     text_before_media: bool = False
     followup_anchor: int | None = None
+    text_only: bool = True
+    reply_format: str = "text"
 
     @property
     def optional_participation(self) -> bool:
@@ -37,9 +39,21 @@ class ReplyPolicy:
 
     @property
     def max_text_parts(self) -> int:
-        return 1 if self.tiny else 2
+        return 1 if self.tiny or self.reply_format != "text" else 2
 
     def system_hint(self) -> str:
+        if self.reply_format != "text":
+            body_rule = (
+                "正文会渲染为图片卡片，用 Markdown 排版，可用 # 标题、列表和表格。标题避免重复引言，整篇不用代码块包裹。"
+                if self.reply_format == "markdown_card" else
+                "正文会放入合并转发，按便于阅读和复制的方式分段，保留必要原文、代码缩进和完整链接。"
+            )
+            return (
+                f"【本轮回复规则：{self.scene}】\n"
+                "首行用群聊口吻写一句能单独成立的简短结论或具体发现，让群友直接看到重点。空一行，再写完整正文。"
+                "引言用纯文本，直接写内容，省去“导语”“正文”等标签、JSON 包装和 @ 标记。"
+                + body_rule
+            )
         if self.tiny:
             length_rule = "本轮为极短反应，只用一个词或两个短词组合，不必组成完整句子，不带标点符号，只表达一个反应，说完就停。"
         elif self.detailed:
@@ -102,6 +116,7 @@ def select_reply_policy(
         implicit_followup=decision.followup_anchor is not None,
         followup_anchor=decision.followup_anchor,
         text_before_media=bool(decision.required_tool and decision.parts[0].type == "text"),
+        text_only=bool(decision.parts) and decision.text_part_count == len(decision.parts) and not decision.media_unavailable,
     )
 
 

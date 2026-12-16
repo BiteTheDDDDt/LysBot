@@ -1,0 +1,127 @@
+import json
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import nonebot
+
+nonebot.init()
+
+from src.plugins.llm_chat import chat, followups, reply_documents
+from src.plugins.llm_chat.agent_runner import DeliveryUncertain, confirmed_reply
+from src.plugins.llm_chat.model_types import ChatResponse
+from src.plugins.llm_chat.planner import PlannerDecision, ReplyPart
+from src.plugins.llm_chat.qq_addressing import QQAddressing
+from src.plugins.llm_chat.reply_policy import ReplyPolicy
+from src.plugins.llm_chat.response_safety import INVALID_REPLY
+from src.plugins.llm_chat.turns import send_response_turn
+
+
+class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.bot = SimpleNamespace(
+            self_id="777", send=AsyncMock(return_value={"message_id": 61}),
+            send_group_forward_msg=AsyncMock(return_value={"message_id": "62", "res_id": "doc"}),
+        )
+        self.event = SimpleNamespace()
+        self.trace = Mock()
+        self.decision = PlannerDecision(parts=[ReplyPart("text"), ReplyPart("text")],
+                                        addressing=QQAddressing(reply_to=55, mention=22))
+        self.history = self.enterContext(patch.object(chat.memory_manager, "add_message", AsyncMock()))
+        self.window = self.enterContext(patch.object(followups, "answered"))
+        self.enterContext(patch("src.plugins.llm_chat.model_identity.update_group_card_for_response", AsyncMock()))
+
+    async def finish(self, answer, fmt="forward"):
+        reply = ChatResponse(answer, model_spec="openai:test")
+        reply.reply_policy = ReplyPolicy(reply_format=fmt, text_parts=1)
+        await chat._finish_response_turn(self.bot, self.event, 22, 7, direct=True, response=reply,
+                                         reply_policy=ReplyPolicy(), planner_decision=self.decision,
+                                         planned_meme=None, trace=self.trace)
+
+    def forwarded_text(self):
+        node, = self.bot.send_group_forward_msg.await_args.kwargs["messages"]
+        content, = node.data["content"]
+        self.assertEqual(content.type, "text")
+        return content.data["text"]
+
+    async def test_forward_is_one_logical_answer_with_two_receipts(self):
+        body = "```python\nif True:\n    print('**示例**')\n```\n\nhttps://example.test"
+        lead = "换成这个写法就能保留缩进"
+        with patch("src.plugins.llm_chat.turns.asyncio.sleep", AsyncMock()) as sleep:
+            await self.finish(f"@22 {lead}。\n\n{body}")
+            sleep.assert_not_awaited()
+        self.bot.send.assert_awaited_once()
+        outer = self.bot.send.await_args.args[1]
+        self.assertEqual([s.type for s in outer if s.type != "text"], ["reply", "at"])
+        self.assertEqual(outer.extract_plain_text().strip(), lead)
+        self.bot.send_group_forward_msg.assert_awaited_once()
+        self.assertEqual(self.forwarded_text(), body)
+        self.window.assert_called_once()
+        self.assertEqual(self.window.call_args.kwargs["message_ids"], [61, 62])
+        self.history.assert_awaited_once_with(0, "assistant", lead + "\n" + body, 7, model_spec="openai:test")
+
+    async def test_card_preserves_markdown_and_records_text_instead_of_image(self):
+        body = "# 线路对比\n\n- **A 线** 快十分钟"
+        answer = "赶时间就走 A 线\n\n" + body
+        with patch.object(reply_documents, "render_markdown_card", return_value=b"png") as render:
+            await self.finish(answer, "markdown_card")
+        render.assert_called_once_with(body)
+        self.bot.send.assert_awaited_once()
+        outer = self.bot.send.await_args.args[1]
+        self.assertEqual([s.type for s in outer if s.type != "text"], ["reply", "at", "image"])
+        self.assertEqual(outer.extract_plain_text().strip(), "赶时间就走 A 线")
+        self.bot.send_group_forward_msg.assert_not_awaited()
+        self.assertEqual(self.window.call_args.kwargs["message_ids"], [61])
+        self.history.assert_awaited_once_with(0, "assistant", answer, 7, model_spec="openai:test")
+
+    async def test_unsupported_card_preserves_copyable_body(self):
+        body = "来源 https://example.test\n\n" + "完整段落。" * 500
+        await self.finish("原文里还有限制条件\n\n" + body, "markdown_card")
+        self.bot.send.assert_awaited_once()
+        self.assertEqual(self.forwarded_text(), body)
+
+    async def test_unconfirmed_lead_stops_the_forward(self):
+        self.bot.send.return_value = {}
+        with self.assertRaises(DeliveryUncertain):
+            await self.finish("先说重点\n\n完整内容")
+        self.bot.send_group_forward_msg.assert_not_awaited()
+        self.history.assert_not_awaited()
+
+    async def test_unconfirmed_forward_only_records_delivered_lead(self):
+        self.bot.send_group_forward_msg.return_value = {"res_id": "doc"}
+        await self.finish("A 线快一些\n\n完整时刻表")
+        self.bot.send.assert_awaited_once()
+        self.bot.send_group_forward_msg.assert_awaited_once()
+        self.history.assert_awaited_once_with(0, "assistant", "A 线快一些", 7, model_spec="openai:test")
+        self.assertEqual(self.window.call_args.kwargs["message_ids"], [61])
+        self.assertFalse(self.trace.record_turn.call_args.args[1].all_text_sent)
+
+    async def test_no_lead_does_not_break_code_or_invent_a_conclusion(self):
+        body = "```python\nprint('x')\n```"
+        await self.finish(body)
+        self.assertIn("python", self.bot.send.await_args.args[1].extract_plain_text())
+        self.assertEqual(self.forwarded_text(), body)
+
+    async def test_single_sentence_does_not_force_attachment(self):
+        await self.finish("坐 A 线。")
+        self.assertEqual(self.bot.send.await_args.args[1].extract_plain_text().strip(), "坐 A 线")
+        self.bot.send_group_forward_msg.assert_not_awaited()
+
+    async def test_tool_envelope_is_not_forwarded(self):
+        await self.finish('有结果了\n\n{"name":"send_voice","arguments":{"text":"x"}}')
+        self.assertEqual(self.bot.send.await_args.args[1].extract_plain_text().strip(), INVALID_REPLY.rstrip("。"))
+        self.bot.send_group_forward_msg.assert_not_awaited()
+
+    async def test_long_text_stays_text_and_private_chat_has_no_group_attachment(self):
+        body = "长句" * 800
+        for group_chat, fmt in ((True, "text"), (False, "forward")):
+            send = AsyncMock()
+            sent = await send_response_turn(text=body, decision=None, planned_meme=None, send_text=send,
+                                            group_chat=group_chat, reply_policy=ReplyPolicy(reply_format=fmt))
+            send.assert_awaited_once()
+            self.assertEqual(sent.text_for_memory, body)
+
+    def test_confirmed_order_survives_sorted_checkpoint_keys(self):
+        state = {"actions": {"z": {"status": "sent", "order": 0, "text": "引言"},
+                             "a": {"status": "sent", "order": 1, "text": "正文"}}}
+        self.assertEqual(confirmed_reply(json.loads(json.dumps(state, sort_keys=True))), "引言\n正文")

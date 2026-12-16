@@ -17,7 +17,7 @@ from .context_builder import build_context_messages
 from .reply_policy import PROACTIVE_REPLY, constrain_plan, finalize_reply_text, select_reply_policy
 from .planner import PlannerDecision, execute_planned_side_effect, plan_chat_action
 from .qq_addressing import MessageTarget
-from .turns import is_meme_only, prepare_planned_meme, send_response_turn
+from .turns import is_meme_only, make_turn_sender, prepare_planned_meme, send_response_turn
 from .conversation import ensure_send_allowed, serialized_turn
 
 # Internal participation tuning; not operator-facing settings.
@@ -531,29 +531,20 @@ class ProactiveManager:
                         trace.finish("silent", run_id=run_id)
                         return poke_sent
                     if response or planned_meme:
-                        # 清理回复内容
-                        generated_response = response
-                        response = clean_response(response or "")
                         sent_ids = []
-
-                        async def send_text_reply(text, payload) -> None:
-                            ensure_send_allowed(group_id)
-                            from .agent_runner import deliver_reply as _deliver_agent_reply
-                            receipt = await _deliver_agent_reply(generated_response, text, lambda: bot.send_group_msg(
-                                group_id=group_id, message=payload,
-                            ), bot=bot, group_id=group_id)
-                            message_id = _get_event_message_id(receipt)
-                            if message_id is not None:
-                                sent_ids.append(message_id)
+                        send_text_reply = make_turn_sender(
+                            bot, group_id, response,
+                            lambda payload: bot.send_group_msg(group_id=group_id, message=payload), sent_ids,
+                        )
 
                         sent_turn = await send_response_turn(
                             text=response,
                             decision=planner_decision,
                             planned_meme=planned_meme,
                             send_text=send_text_reply, group_chat=True,
-                            reply_policy=getattr(generated_response, "reply_policy", None) or PROACTIVE_REPLY,
+                            reply_policy=getattr(response, "reply_policy", None) or PROACTIVE_REPLY,
                         )
-                        trace.record_turn(generated_response, sent_turn, sent_ids, planned_meme)
+                        trace.record_turn(response, sent_turn, sent_ids, planned_meme)
                         if not sent_turn.sent_anything:
                             return poke_sent
 
@@ -574,7 +565,7 @@ class ProactiveManager:
                         history_text = "\n".join(
                             part for part in [meme_memory, sent_turn.text_for_memory] if part
                         )
-                        await memory_manager.add_message(0, "assistant", history_text, group_id, model_spec=getattr(generated_response, "model_spec", None) if sent_turn.text_for_memory else None)
+                        await memory_manager.add_message(0, "assistant", history_text, group_id, model_spec=getattr(response, "model_spec", None) if sent_turn.text_for_memory else None)
                         return True
                     trace.finish("failed", run_id=run_id)
                     return poke_sent

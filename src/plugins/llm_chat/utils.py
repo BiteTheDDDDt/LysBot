@@ -14,7 +14,7 @@ def normalize_qq_text(text: str) -> str:
     return ''.join(chunks)
 
 
-def clean_response(text: str) -> str:
+def clean_response(text: str, *, preserve_markdown: bool = False) -> str:
     """Remove explicit wrappers without guessing which prose is the answer.
 
     Paragraphs, lists, code and formulas are content in both reply modes.
@@ -31,4 +31,4 @@ def clean_response(text: str) -> str:
     text = re.sub(rf'\A(?:\[{role}\][:：]?\s*|{role}[:：]\s*)', '', text, flags=re.IGNORECASE)
     if is_tool_call_text(text):
         return INVALID_REPLY
-    return normalize_qq_text(text).strip()
+    return text if preserve_markdown else normalize_qq_text(text).strip()

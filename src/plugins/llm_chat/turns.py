@@ -8,13 +8,34 @@ from typing import Awaitable, Callable, Optional
 from nonebot import logger
 from nonebot.adapters.onebot.v11 import Message
 
-from .qq_addressing import MENTION_SLOT, QQAddressing
-
+from .forward_reply import send_group_forward
 from .planner import PlannerDecision, ReplyPart
+from .qq_addressing import MENTION_SLOT, QQAddressing
+from .reply_documents import GroupForward, prepare_document
 from .reply_policy import ReplyPolicy, SHORT_REPLY, constrain_plan, finalize_reply_text
+from .utils import clean_response
 
 
-TextSender = Callable[[str, Message | str], Awaitable[None]]
+TextSender = Callable[[str, Message | str | GroupForward], Awaitable[None]]
+
+
+def make_turn_sender(bot, group_id, response, send, sent_ids: list[int]) -> TextSender:
+    """Keep ordinary messages, cards and native forwards in the same delivery ledger."""
+    from .agent_runner import deliver_reply
+
+    async def send_text(text, payload):
+        async def transport():
+            if isinstance(payload, GroupForward):
+                return await send_group_forward(bot, group_id, payload.body)
+            return await send(payload)
+
+        receipt = await deliver_reply(response, text, transport, bot=bot, group_id=group_id)
+        try:
+            sent_ids.append(int(receipt["message_id"]))
+        except (TypeError, ValueError):
+            pass  # Only numeric receipts can be targeted by QQ replies.
+
+    return send_text
 
 
 @dataclass
@@ -195,9 +216,16 @@ async def send_response_turn(
     """Send complete text in the planned order and record delivered content."""
     from .tools import send_picked_meme
 
-    items = build_turn_items(text=text, decision=decision, planned_meme=planned_meme,
-                             reply_policy=reply_policy, group_chat=group_chat)
-    addressing = decision.addressing if decision and allow_addressing else QQAddressing()
+    addressing = (decision.addressing if decision else reply_policy.addressing) if allow_addressing else None
+    addressing = addressing or QQAddressing()
+    if (group_chat and reply_policy.reply_format in {"markdown_card", "forward"}
+            and not planned_meme and reply_policy.text_only
+            and (not decision or all(part.type == "text" for part in decision.parts))):
+        documents = await prepare_document(text, reply_policy.reply_format, addressing)
+        items = [("document", part) for part in documents]
+    else:
+        items = build_turn_items(text=clean_response(text or ""), decision=decision, planned_meme=planned_meme,
+                                 reply_policy=reply_policy, group_chat=group_chat)
     slots = addressing.mention_slots()
     reserved = frozenset(slots[marker] for kind, value in items if kind == "text"
                          for marker in MENTION_SLOT.findall(str(value)) if marker in slots)
@@ -208,6 +236,11 @@ async def send_response_turn(
     for idx, (kind, payload) in enumerate(items):
         is_first = not (sent_texts or sent_meme)
         try:
+            if kind == "document":
+                await send_text(payload.text, payload.payload)
+                sent_texts.append(payload.text)
+                continue
+
             if idx > 0:
                 await asyncio.sleep(random.uniform(*delay_range))
 
@@ -239,5 +272,5 @@ async def send_response_turn(
             logger.warning("[turn] 后续发送中断，保留已经发出的回复记录")
             break
 
-    planned_texts = sum(kind == "text" for kind, _ in items)
+    planned_texts = sum(kind in {"text", "document"} for kind, _ in items)
     return SentTurn(sent_texts=sent_texts, sent_meme=sent_meme, all_text_sent=len(sent_texts) == planned_texts)
