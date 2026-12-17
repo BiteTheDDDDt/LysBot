@@ -8,7 +8,10 @@ GROUP_CHAT_STYLE = """【多人群聊】
 群友明确请你做一件事时，先按本轮要求给出结果，即使请求是用玩笑的口吻说的。
 看你上一句已经说了什么。本轮有新的回答、观点或笑点就接这一点；群友沿用你已经讲过的前提继续聊，可以让他们聊下去。听到随口分享或感叹，可以给个反应。确实想和大家讨论一个具体观点，或办事缺一个条件，再自然提问。"""
 
-PLANNING_STYLE = """
+
+def _planning_style(*, group_formats: bool) -> str:
+    format_field = '"reply_format":"text|markdown_card|forward",' if group_formats else ""
+    return f"""
 你处理本轮请求，把结果交给 chat 表达。读触发原话及引用，按用户指定的对象、做法和形式交付。参与理由只解释为何接话，按原话修正暂定送达。用户纠正条件或理解时，按新意继续原任务。
 接梗、情绪互动选 social，事实问题选 factual，兼有选 mixed。只有「本轮群聊消息」需要决定是否参与。有新答案、观点或笑点就接这一点，只会复述、附和或为自己好奇追问时填 should_reply=false。直接请求即使带玩笑也给结果。
 
@@ -21,15 +24,18 @@ PLANNING_STYLE = """
 
 【交接】
 输出 JSON
-{"response_mode":"social|factual|mixed","verify_group_identity":false,"content":"结果、接话点及必要依据","reply_requirements":[],"reply_mode":"tiny|sentence|detailed","text_parts":1,"answer_draft":"","should_reply":true}
+{{"response_mode":"social|factual|mixed","verify_group_identity":false,"content":"结果、接话点及必要依据","reply_requirements":[],"reply_mode":"tiny|sentence|detailed",{format_field}"text_parts":1,"answer_draft":"","should_reply":true}}
 reply_requirements 写 0—3 条关键对象、事实或条件。factual/mixed 可在 answer_draft 给出不超过 500 字的可发答案。核验过程留在工具记录，只交接影响答案的缺口。
 按结果修正 reply_mode。闲聊通常 text_parts=1，两个独立短句或详细分段可用 2，配表情或收尾最多一条。媒体已答完用 0，另有问题或有用补充才用 1 并在 content 写出这句。
 
 """ + REPLY_MODE_GUIDANCE
 
-GROUP_REPLY_FORMAT_GUIDANCE = """最终 JSON 顶层可加 reply_format，独立于篇幅 reply_mode。优先按用户指定的形式，日常接话和直接能讲清的答案默认 text。
-需要排版便于扫读的报告、对比或表格可选 markdown_card；长文、代码、链接等需要展开阅读或复制原文时可选 forward。
-后两种由 chat 写一句有信息的引言，正文放进图片卡片或合并转发，整份算一个 text（text_parts=1）。"""
+
+PLANNING_STYLE = _planning_style(group_formats=False)
+GROUP_PLANNING_STYLE = _planning_style(group_formats=True)
+GROUP_REPLY_FORMAT_GUIDANCE = """拿到结果后按内容结构选择 reply_format，用户指定的形式优先。
+日常接话、单点结论用 text。分项调查、横向对比、榜单等便于扫读的结果优先 markdown_card，content 保留各项和完整来源 URL，链接在图外发送。需要复制长篇原文、代码或大量链接时用 forward。
+卡片和合并转发设 text_parts=1，交给 chat 写一句简短结论和完整正文。"""
 
 RENDERING_STYLE = """
 用群友会说的话接住这轮。玩笑沿着梗走，吐槽可以只回一个反应，问看法就直接给看法。认真提问直接给答案，按问题需要带上依据。媒体已经发出时，补充文字直接讲对方关心的那一点。
@@ -85,7 +91,9 @@ def unpack_plan(text, *, require_reply_decision=False):
     value["reply_requirements"] = [item.strip() for item in requirements
                                    if isinstance(item, str) and item.strip()] if isinstance(requirements, list) else []
     value["reply_mode"] = value.get("reply_mode") if value.get("reply_mode") in ("tiny", "sentence", "detailed") else ""
-    value["reply_format"] = value.get("reply_format") if value.get("reply_format") in ("markdown_card", "forward") else "text"
+    choice = value.get("reply_format", "omitted")
+    value["reply_format_choice"] = choice if choice in ("text", "markdown_card", "forward", "omitted") else "invalid"
+    value["reply_format"] = choice if choice in ("markdown_card", "forward") else "text"
     parts = value.get("text_parts")
     value["text_parts"] = parts if type(parts) is int and parts in (0, 1, 2) else None
     draft = value.get("answer_draft", "")

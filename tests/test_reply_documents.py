@@ -63,7 +63,7 @@ class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
     async def test_card_preserves_markdown_and_records_text_instead_of_image(self):
         body = "# 线路对比\n\n- **A 线** 快十分钟"
         answer = "赶时间就走 A 线\n\n" + body
-        with patch.object(reply_documents, "render_markdown_card", return_value=b"png") as render:
+        with patch.object(reply_documents, "render_markdown_cards", return_value=[b"png"]) as render:
             await self.finish(answer, "markdown_card")
         render.assert_called_once_with(body)
         self.bot.send.assert_awaited_once()
@@ -73,6 +73,50 @@ class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
         self.bot.send_group_forward_msg.assert_not_awaited()
         self.assertEqual(self.window.call_args.kwargs["message_ids"], [61])
         self.history.assert_awaited_once_with(0, "assistant", answer, 7, model_spec="openai:test")
+
+    async def test_report_pages_share_one_receipt_with_clickable_sources_outside(self):
+        first = "https://example.test/a_(b)?a=1&b=2"
+        second = "https://example.test/b"
+        lead = "A 线更快"
+        body = f"# 比较\n\n|线路|依据|\n|---|---|\n|A|[时刻表]({first})|\n\n另见 {second}。\n\n<{first}>\n{second}"
+        answer = f"{lead}\n\n{body}"
+        with patch.object(reply_documents, "render_markdown_cards", return_value=[b"first", b"second"]) as render:
+            await self.finish(answer, "markdown_card")
+        render.assert_called_once_with("# 比较\n\n|线路|依据|\n|---|---|\n|A|时刻表〔1〕|\n\n另见 〔2〕。")
+        self.bot.send.assert_awaited_once()
+        outer = self.bot.send.await_args.args[1]
+        self.assertEqual([s.type for s in outer if s.type != "text"], ["reply", "at", "image", "image"])
+        self.assertEqual(outer[-1].data["text"], f"\n〔1〕 {first}\n〔2〕 {second}")
+        self.assertEqual(outer.extract_plain_text().strip(), lead + outer[-1].data["text"])
+        self.bot.send_group_forward_msg.assert_not_awaited()
+        self.assertEqual(self.window.call_args.kwargs["message_ids"], [61])
+        self.history.assert_awaited_once_with(0, "assistant", answer, 7, model_spec="openai:test")
+
+    async def test_source_section_preserves_link_targets_and_renders(self):
+        first = "https://example.test/a（版本）"
+        second = "https://example.test/d?q=foo(bar(x))!"
+        body = f"# 报告\n\n正文（**{first}**）\n\n## 参考\n\n{second}"
+        await self.finish("先看第一项\n\n" + body, "markdown_card")
+        self.bot.send_group_forward_msg.assert_not_awaited()
+        outer = self.bot.send.await_args.args[1]
+        self.assertEqual(outer[-2].type, "image")
+        self.assertEqual(outer[-1].data["text"], f"\n〔1〕 {first}\n〔2〕 {second}")
+
+    async def test_only_sources_or_unsupported_markup_preserve_original_forward(self):
+        for body in ("https://example.test/a\nhttps://example.test/b", "![图](https://example.test/a.png)",
+                     "正文\n\n```py\nprint(1)\n```\n\n[出处](https://example.test/a)"):
+            with self.subTest(body=body):
+                await self.finish("资料在这里\n\n" + body, "markdown_card")
+                self.assertEqual(self.forwarded_text(), body)
+
+    async def test_unconfirmed_card_does_not_resend_as_forward_or_record_success(self):
+        self.bot.send.return_value = {}
+        with patch.object(reply_documents, "render_markdown_cards", return_value=[b"first", b"second"]):
+            with self.assertRaises(DeliveryUncertain):
+                await self.finish("A 线更快\n\n# 比较\n\n- 约 5 分钟\n\nhttps://example.test", "markdown_card")
+        self.bot.send.assert_awaited_once()
+        self.bot.send_group_forward_msg.assert_not_awaited()
+        self.history.assert_not_awaited()
 
     async def test_unsupported_card_preserves_copyable_body(self):
         body = "来源 https://example.test\n\n" + "完整段落。" * 500

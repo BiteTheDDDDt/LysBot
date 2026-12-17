@@ -149,7 +149,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
                       allow_fallback, required_tool, media_followup):
     from .agent_runner import current_run
     from .conversation_style import (
-        GROUP_REPLY_FORMAT_GUIDANCE, PLANNING_STYLE, RENDERING_STYLE, build_rendering_handoff,
+        GROUP_PLANNING_STYLE, GROUP_REPLY_FORMAT_GUIDANCE, PLANNING_STYLE, RENDERING_STYLE, build_rendering_handoff,
     )
     from .qq_addressing import ADDRESSING_GUIDE, MessageIndex
 
@@ -184,9 +184,17 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
             + "按原请求分别处理自己要完成和要转交的部分。"
             "媒体工具沿用参与规划的送达，媒体已经发送后本轮送达保持不变。引用仅选QQ候选；收话人和 @ 也可以用本轮 get_group_facts(scope=member) 确认在本群的成员。"
         ))
-    planning_messages = [Message(role="system", content=PLANNING_STYLE)]
+    planning_messages = [Message(role="system", content=GROUP_PLANNING_STYLE if allow_format else PLANNING_STYLE)]
+    planning_instructions = instructions
     if allow_format:
         planning_messages.append(Message(role="system", content=GROUP_REPLY_FORMAT_GUIDANCE))
+        # The provisional chat length rules would bias format selection before tool results arrive.
+        mode = "tiny" if policy.tiny else "detailed" if policy.detailed else "sentence"
+        provisional = policy.system_hint()
+        planning_instructions = [
+            replace(m, content=m.content.replace(provisional, f"参与规划暂定 reply_mode={mode}。", 1))
+            for m in instructions
+        ]
     if runner.reply_policy and runner.reply_policy.scene == "fact_check":
         planning_messages.append(Message(role="system", content=(
             "按指定主题或引用直接查证。只有调查对象还不明确时，用 start_fact_check 回看对话，挑一句值得查的。"
@@ -195,7 +203,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         )))
     if addressing is not None and addressing.candidates:
         planning_messages.append(planning_address_message)
-    planning_messages.extend(instructions)
+    planning_messages.extend(planning_instructions)
     if addressing is not None:
         planning_messages.append(Message(role="system", content=addressing.system_hint()))
     from .memory import memory_manager

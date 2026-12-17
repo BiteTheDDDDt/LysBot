@@ -30,6 +30,12 @@ def make_turn_sender(bot, group_id, response, send, sent_ids: list[int]) -> Text
             return await send(payload)
 
         receipt = await deliver_reply(response, text, transport, bot=bot, group_id=group_id)
+        planned = getattr(getattr(response, "reply_policy", None), "reply_format", "text")
+        if planned in ("markdown_card", "forward"):
+            pages = sum(part.type == "image" for part in payload) if isinstance(payload, Message) else 0
+            actual = "forward" if isinstance(payload, GroupForward) else "markdown_card" if pages else "text"
+            run_id = getattr(getattr(response, "agent_run", None), "id", "-")
+            logger.info(f"[turn] 报告投递确认 run={run_id} planned={planned} delivered={actual} pages={pages}")
         try:
             sent_ids.append(int(receipt["message_id"]))
         except (TypeError, ValueError):

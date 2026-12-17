@@ -45,6 +45,7 @@ class ReplyPolicy:
         if self.reply_format != "text":
             body_rule = (
                 "正文会渲染为图片卡片，用 Markdown 排版，可用 # 标题、列表和表格。标题避免重复引言，整篇不用代码块包裹。"
+                "来源链接会在卡片外发送。正文和表格中只标来源名，有链接就在文末空一行后每行写一个完整 URL，可带简短来源名或用 Markdown 链接。"
                 if self.reply_format == "markdown_card" else
                 "正文会放入合并转发，按便于阅读和复制的方式分段，保留必要原文、代码缩进和完整链接。"
             )

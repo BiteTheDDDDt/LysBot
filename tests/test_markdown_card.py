@@ -7,7 +7,12 @@ from PIL import Image, ImageDraw
 
 nonebot.init()
 
-from src.plugins.llm_chat.markdown_card import MarkdownCardUnsupported, render_markdown_card  # noqa: E402
+from src.plugins.llm_chat.markdown_card import MarkdownCardUnsupported, render_markdown_card, render_markdown_cards
+
+
+def _ranking(count):
+    rows = [f"| {i} | team{i:03} |" for i in range(1, count + 1)]
+    return "# 今日排名\n\n## 详细名单\n\n| 名次 | 参赛队 |\n|---:|---|\n" + "\n".join(rows)
 
 
 class MarkdownCardTests(unittest.TestCase):
@@ -58,8 +63,7 @@ class MarkdownCardTests(unittest.TestCase):
         colors = {text: color for text, color, _ in runs}
         self.assertNotEqual(colors["总量"], colors["有所上升。"])
 
-    def test_report_without_heading_keeps_lines_and_does_not_crop_after_sixteen(self):
-        source = "\r\n".join(f"记录 {item}" for item in range(1, 21))
+    def _render_with_text(self, source):
         drawn = []
         original = ImageDraw.ImageDraw.text
 
@@ -68,8 +72,54 @@ class MarkdownCardTests(unittest.TestCase):
             return original(draw, xy, text, *args, **kwargs)
 
         with patch.object(ImageDraw.ImageDraw, "text", capture):
-            render_markdown_card(source)
+            cards = render_markdown_cards(source)
+        return cards, drawn
+
+    def test_report_without_heading_keeps_lines_and_does_not_crop_after_sixteen(self):
+        source = "\r\n".join(f"记录 {item}" for item in range(1, 21))
+        _, drawn = self._render_with_text(source)
         self.assertEqual(drawn, source.splitlines())
+
+    def test_rankings_fit_one_sheet_with_a_wide_name_column(self):
+        long_name = "SyntheticResearchLongModelVersion"
+        source = _ranking(25).replace("team001", long_name) + (
+            "\n\n## 分组统计\n\n| 组别 | 数量 |\n|---|---:|\n"
+            + "\n".join(f"| 第{i}组 | {i} |" for i in range(1, 6))
+            + "\n\n> " + "仅统计当日已完成测试的队伍。" * 9
+        )
+        cards, drawn = self._render_with_text(source)
+        self.assertEqual(len(cards), 1)
+        self.assertIn(long_name, drawn)
+        self.assertIn("team025", drawn)
+        self.assertIn("第5组", drawn)
+        self.assertEqual("".join(drawn).count("仅统计当日已完成测试的队伍。"), 9)
+
+    def test_single_page_does_not_reserve_space_for_an_unused_page_number(self):
+        with Image.open(BytesIO(render_markdown_card(_ranking(42)))) as card:
+            self.assertEqual(card.height, 2676)
+
+    def test_long_table_pages_repeat_headers_without_losing_or_duplicating_rows(self):
+        for count, total in ((60, 2), (100, 3)):
+            with self.subTest(rows=count):
+                cards, drawn = self._render_with_text(_ranking(count))
+                self.assertEqual(len(cards), total)
+                start = 0
+                for number in range(1, total + 1):
+                    end = drawn.index(f"{number} / {total}", start)
+                    page = drawn[start:end]
+                    for header in ("今日排名", "详细名单", "名次", "参赛队"):
+                        self.assertEqual(page.count(header), 1)
+                    self.assertTrue(any(t.startswith("team") for t in page))
+                    start = end + 1
+                self.assertEqual(start, len(drawn))
+                self.assertEqual([t for t in drawn if t.startswith("team")],
+                                 [f"team{i:03}" for i in range(1, count + 1)])
+
+    def test_page_limits_reject_the_whole_report(self):
+        with self.assertRaises(MarkdownCardUnsupported):
+            render_markdown_card(_ranking(60))
+        with self.assertRaises(MarkdownCardUnsupported):
+            render_markdown_cards(_ranking(150))
 
     def test_code_links_math_and_raw_html_require_copyable_delivery(self):
         for fragment in (

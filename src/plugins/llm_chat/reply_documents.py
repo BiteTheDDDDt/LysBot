@@ -1,11 +1,13 @@
 """Prepare a group document before the first network send, keeping its readable text for memory."""
 import asyncio
+import re
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from nonebot import logger
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
 
-from .markdown_card import MarkdownCardUnsupported, render_markdown_card
+from .markdown_card import MarkdownCardUnsupported, render_markdown_cards
 from .qq_addressing import MENTION_SLOT, QQAddressing
 from .reply_policy import SHORT_REPLY, finalize_reply_text
 from .response_safety import INVALID_REPLY, is_tool_call_text
@@ -21,6 +23,57 @@ class GroupForward:
 class PreparedText:
     text: str
     payload: Message | str | GroupForward
+
+
+# Only extract complete HTTP(S) destinations. Leave other Markdown to the
+# renderer's normal copyable fallback. No URL is opened during rendering.
+_SOURCE = re.compile(
+    r"^[ \t]*(?P<standalone>https?://[^\s<>|｜]+)[ \t]*\r?$"
+    r"|(?P<image>!)?\[(?P<label>[^\[\]\n]*)\]\((?P<link>https?://(?:[^\s<>()]|\([^\s<>()]*\))+)\)"
+    r"|<(?P<auto>https?://[^\s<>]+)>"
+    r"|(?P<bare>https?://[^\s<>|`，。；！？、【】《》“”｜]+)",
+    re.I | re.M,
+)
+
+
+def _card_sources(body: str) -> tuple[str, list[str]]:
+    """Replace URLs with numbered references only in the copy used for drawing."""
+    sources: dict[str, str] = {}
+
+    def reference(match: re.Match) -> str:
+        if match["image"]:
+            raise MarkdownCardUnsupported("image")
+        raw = match["standalone"] or match["link"] or match["auto"] or match["bare"]
+        url = raw
+        if match["bare"]:
+            url = raw.rstrip(".,;!")
+            # Preserve parentheses in the address, including nested ones. Only
+            # peel a closing delimiter supplied by the surrounding sentence.
+            for left, right in (("(", ")"), ("（", "）")):
+                if url.endswith(right) and url.count(right) > url.count(left):
+                    url = url[:-1]
+            if match.start() and body[match.start() - 1] == "*":
+                url = url.rstrip("*")
+        try:
+            parsed = urlsplit(url)
+            if not parsed.hostname or parsed.username is not None:
+                raise ValueError
+        except ValueError as error:
+            raise MarkdownCardUnsupported("invalid_link") from error
+        marker = sources.setdefault(url, f"〔{len(sources) + 1}〕")
+        label = match["label"] or ""
+        return (label if label != url else "") + marker + raw[len(url):]
+
+    page = _SOURCE.sub(reference, body)
+    if not sources:
+        return page, []
+    lines = page.rstrip().splitlines()
+    while lines and (not lines[-1].strip() or lines[-1].strip() in sources.values()):
+        lines.pop()
+    # A dedicated references section still needs its numbered entries.
+    if not lines or not lines[-1].lstrip().startswith("#"):
+        page = "\n".join(lines)
+    return page, [f"{marker} {url}" for url, marker in sources.items()]
 
 
 def _split_document(text: str) -> tuple[str, str]:
@@ -60,11 +113,16 @@ async def prepare_document(text: str, reply_format: str, addressing: QQAddressin
 
     if reply_format == "markdown_card":
         try:
-            png = await asyncio.to_thread(render_markdown_card, body)
+            page, sources = _card_sources(body)
+            images = await asyncio.to_thread(render_markdown_cards, page)
         except MarkdownCardUnsupported as exc:
             logger.info(f"[turn] 报告改用可复制的合并转发 reason={exc}")
         except Exception as exc:
             logger.warning(f"[turn] 本地卡片排版失败，保留原文转发 type={type(exc).__name__}")
         else:
-            return [PreparedText(f"{lead}\n\n{body}", outer + MessageSegment.image(png))]
+            for png in images:
+                outer.append(MessageSegment.image(png))
+            if sources:
+                outer.append(MessageSegment.text("\n" + "\n".join(sources)))
+            return [PreparedText(f"{lead}\n\n{body}", outer)]
     return [PreparedText(lead, outer), PreparedText(body, GroupForward(body))]

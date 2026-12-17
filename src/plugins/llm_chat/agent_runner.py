@@ -122,6 +122,7 @@ class AgentRunner:
         self.reply_requirements = []
         self.reply_mode = ""
         self.reply_format = "text"
+        self.reply_format_choice = None
         self.answer_draft = ""
         self.reply_policy = None
         self.revise_output = False  # The staged planner can revise delivery after a tool result.
@@ -264,6 +265,7 @@ class AgentRunner:
             "reply_requirements": self.reply_requirements,
             "reply_mode": self.reply_mode,
             "reply_format": getattr(self.reply_policy, "reply_format", "text"),
+            "reply_format_choice": self.reply_format_choice,
             "answer_draft": self.answer_draft,
             "context_run_ids": self.context_run_ids,
             "injected_memories": self.injected_memories,
@@ -1004,6 +1006,7 @@ class AgentRunner:
                 self.reply_requirements = plan["reply_requirements"]
                 self.reply_mode = plan["reply_mode"]
                 self.reply_format = plan["reply_format"]
+                self.reply_format_choice = plan["reply_format_choice"]
                 self.text_parts = plan["text_parts"]
                 self.answer_draft = plan["answer_draft"]
                 self.identity_question |= plan["verify_group_identity"] and self.response_mode != "social"

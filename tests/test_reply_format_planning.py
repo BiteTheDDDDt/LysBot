@@ -19,9 +19,11 @@ class ReplyFormatPlanningTests(unittest.IsolatedAsyncioTestCase):
     def test_format_is_optional_and_invalid_values_keep_the_answer(self):
         plan = {"response_mode": "factual", "verify_group_identity": False, "content": "事实依据"}
         self.assertEqual(unpack_plan(json.dumps(plan))["reply_format"], "text")
+        self.assertEqual(unpack_plan(json.dumps(plan))["reply_format_choice"], "omitted")
         for value in ("text", None, "image", ["forward"]):
             parsed = unpack_plan(json.dumps({**plan, "reply_format": value}))
             self.assertEqual((parsed["reply_format"], parsed["content"]), ("text", "事实依据"))
+            self.assertEqual(parsed["reply_format_choice"], "text" if value == "text" else "invalid")
         self.assertTrue(looks_like_plan('{"reply_format":"forward",'))
 
     async def test_group_plan_and_chat_produce_one_composite_without_extra_call(self):
@@ -32,7 +34,7 @@ class ReplyFormatPlanningTests(unittest.IsolatedAsyncioTestCase):
                                    addressing=QQAddressing(mention=123))
         policy = select_reply_policy(scene="multiuser", decision=decision)
         for fmt, body, hint in (
-            ("markdown_card", "# 路线对比\n\n- A 线快十分钟", "# 标题"),
+            ("markdown_card", "# 路线对比\n\n- A 线快十分钟\n\n[线路图](https://example.test/a)", "# 标题"),
             ("forward", "A 线快十分钟\n\n线路图 https://example.test/a", "合并转发"),
         ):
             payload = json.dumps({"response_mode": "factual", "verify_group_identity": False,
@@ -59,9 +61,12 @@ class ReplyFormatPlanningTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.reply_policy.addressing.mentions, (123,))
                 self.assertEqual(policy.reply_format, "text")
                 planner, chat = [str(call.args[1]["messages"]) for call in complete.await_args_list]
-                self.assertIn("reply_format", planner)
+                self.assertIn("暂定 reply_mode=sentence", planner)
+                self.assertNotIn("尽量不超过60字", planner)
+                self.assertIn("横向对比", planner)
                 self.assertIn(hint, chat)
                 self.assertIn("空一行", chat)
+                self.assertEqual("每行写一个完整 URL" in chat, fmt == "markdown_card")
                 for conflict in ("⟦at1⟧", "reply_format", "两句短话", "本轮发两条", "通常一句自然短话"):
                     self.assertNotIn(conflict, chat)
 
@@ -70,6 +75,8 @@ class ReplyFormatPlanningTests(unittest.IsolatedAsyncioTestCase):
         meme = PlannerDecision(parts=[ReplyPart("text"), ReplyPart("meme", "开心")])
         for session, policy, required, eligible in (
             ("user_7", ReplyPolicy(), None, False),
+            ("group_7", ReplyPolicy(), None, True),
+            ("group_7", ReplyPolicy(scene="multiuser"), None, True),
             ("group_7", ReplyPolicy(scene="jrrp"), None, False),
             ("group_7", ReplyPolicy(scene="fact_check"), None, False),
             ("group_7", select_reply_policy(decision=meme), None, False),
@@ -80,6 +87,9 @@ class ReplyFormatPlanningTests(unittest.IsolatedAsyncioTestCase):
         ):
             async def call(messages, **kwargs):
                 if kwargs["role"] == "planner":
+                    example = next(json.loads(line) for line in messages[0].content.splitlines()
+                                   if line.startswith('{"response_mode"'))
+                    self.assertEqual(example.get("reply_format"), "text|markdown_card|forward" if eligible else None)
                     self.assertEqual(GROUP_REPLY_FORMAT_GUIDANCE in [m.content for m in messages], eligible)
                     current_run.get().reply_format = "forward"
                     current_run.get().should_reply = True
