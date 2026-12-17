@@ -25,6 +25,8 @@ LysBot 是一个能接话、记得前情、也能自己查资料的 QQ 群友。
 
 部署和升级默认选 [最新正式发行版](https://github.com/BiteTheDDDDt/LysBot/releases/latest)，固定到对应 tag。`main` 用于开发和验证未发布改动。
 
+**QQ 网关需要自备。** 我们的生产环境使用自研的闭源 QQ 网关，未随 LysBot 一同发布。你可以复用现有网关，或自行寻找 NapCat、SnowLuma 这类项目的替代方案。选型时请确认支持 [OneBot v11 反向 WebSocket](docs/ai-operations.md#外接-onebot-网关)。
+
 ### 如果你是人类
 
 准备一个 Bot QQ 账号、你用作管理员的 QQ 号、一台能运行 Docker Compose 的机器，以及可用的模型凭据。QQ 接入需要管理员编号 `MASTER_QQ` 和反向连接令牌 `ACCESS_TOKEN`。模型侧可只配支持工具调用的 `MODEL_GENERAL` 和相应凭据，无需 GPU 或独立向量数据库。
@@ -34,13 +36,14 @@ LysBot 是一个能接话、记得前情、也能自己查资料的 QQ 群友。
 ```text
 帮我部署 LysBot（https://github.com/BiteTheDDDDt/LysBot）。
 固定到最新正式 Release 的 tag，先读这个版本的 AGENTS.md 和 QUICKSTART.md。
-使用仓库的 Docker Compose，保留已有配置和数据。登录验证由我完成。
+用 Docker Compose 启动 bot 服务，接入我自备的 OneBot v11 网关。跳过旧版文档中的 NapCat 安装步骤。
+保留已有配置和数据。登录验证由我完成。
 检查模型、QQ 连接和实际回复，告诉我运行的版本和启用了哪些功能。
 ```
 
 ### 如果你是 AI
 
-先读 [AGENTS.md](AGENTS.md)。公开 Compose 示例提供 NapCat，也可以复用已有的 OneBot v11 网关。首次部署、升级和排错分别见 [快速开始](QUICKSTART.md) 与 [AI 操作说明](docs/ai-operations.md)。
+先读 [AGENTS.md](AGENTS.md)。使用 `docker compose up -d bot` 只启动 Bot，避免拉取 Compose 中保留的旧 NapCat 镜像。首次部署、升级和排错分别见 [快速开始](QUICKSTART.md) 与 [AI 操作说明](docs/ai-operations.md)。
 
 ## 3. 想调整什么，直接告诉 AI
 

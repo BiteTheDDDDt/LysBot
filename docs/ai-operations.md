@@ -1,6 +1,6 @@
 # AI 操作入口
 
-[首次部署](../QUICKSTART.md) · [备份数据](#持久化与备份) · [排查故障](#结构化诊断) · [NapCat 登录](#napcat-自动接入) · [外接 OneBot](#外接-onebot-网关) · [检索进度](#本地检索检查) · [用量](#模型用量与-planner-开销)
+[首次部署](../QUICKSTART.md) · [备份数据](#持久化与备份) · [排查故障](#结构化诊断) · [外接 OneBot](#外接-onebot-网关) · [已有 NapCat 部署](#已有-napcat-部署) · [检索进度](#本地检索检查) · [用量](#模型用量与-planner-开销)
 
 从仓库根目录执行命令，沿用当前项目名、Compose 文件顺序、网络和挂载。使用[可选模型网关](cliproxyapi.md)时，命令前缀为 `docker compose -f compose.yaml -f compose.cliproxyapi.yaml`，有其他覆盖文件时继续追加 `-f`。
 
@@ -16,7 +16,7 @@ docker compose build bot
 docker compose run --rm --no-deps bot python scripts/doctor.py --json
 ```
 
-确认 `ok=true` 后只替换 bot，保留已有 NapCat、模型网关和挂载。等新容器完成初始化与 OneBot 重连后再检查。
+确认 `ok=true` 后只替换 bot，保留已有 QQ 网关、模型网关和挂载。等新容器完成初始化与 OneBot 重连后再检查。
 
 ```bash
 docker compose up -d --no-deps --no-build bot
@@ -31,7 +31,7 @@ docker compose exec bot python scripts/healthcheck.py
 
 | 日常改动 | 如何应用 |
 | --- | --- |
-| 仅改 bot 的 `.env` | 先用上方一次性容器执行 doctor，再运行 `docker compose up -d --no-deps --force-recreate bot`。只重启会继续用旧环境。更换 `ACCESS_TOKEN` 还需更新反向客户端，内置 NapCat 可重跑 `connect` |
+| 仅改 bot 的 `.env` | 先用上方一次性容器执行 doctor，再运行 `docker compose up -d --no-deps --force-recreate bot`。只重启会继续用旧环境。更换 `ACCESS_TOKEN` 还需更新反向客户端，已有 NapCat 部署可重跑 `connect` |
 | 只改挂载的人设、私人插件或补齐 BGE 权重 | `docker compose restart bot`，再核对加载状态。新增依赖需构建镜像 |
 | 只改静态知识文件 | 下次检索读取新文件。更改挂载源、`KNOWLEDGE_DIR` 或概述时重新创建 bot |
 
@@ -43,7 +43,7 @@ docker compose exec bot python scripts/healthcheck.py
 | --- | --- |
 | 聊天、记忆、用量和检索索引 | `data/history.db`。自动识图缓存单独保存在主库旁的 `history.vision.sqlite3` |
 | 图库与运行状态 | `data/memes.db` 和 `data/memes/` 配套保存。`data/onebot-accounts.json` 保存账号归属、暂停和群禁言状态。保留其他业务文件及私人插件数据 |
-| QQ 和模型网关 | 使用内置服务时保留 `data/napcat/{qq,config,plugins}/`、`data/cliproxyapi/config.yaml` 和 `data/cliproxyapi/auth/`。外接服务沿用其自身的数据目录 |
+| QQ 和模型网关 | 自备网关按实际挂载备份。旧 NapCat 部署保留 `data/napcat/{qq,config,plugins}/`，使用 CLIProxyAPI 时保留 `data/cliproxyapi/config.yaml` 和 `data/cliproxyapi/auth/` |
 | 配置和定制内容 | `.env`、Compose 覆盖文件以及只读挂载的 `personas/`、`knowledge/` 和 `extensions/`。静态知识供所有会话使用，不放备份、密钥或私人资料 |
 
 在运行库所在的系统内执行 SQLite 一致性备份。默认部署可在容器里在线备份主库。每次换一个未使用的目标文件名。
@@ -82,23 +82,11 @@ bot 约每 10 秒更新 `data/health.json`，连接变化会唤醒检查。Compo
 
 每分钟的数据库探测只读最新一条消息的主键，空表也能通过。整库 `PRAGMA quick_check(1)` 按进程本地时间每天 04:00 执行，默认时区为 `Asia/Shanghai`，错过后会补检。结果写入 `data/database-integrity.json`。首次巡检前 `ok` 为 `null`。巡检失败会持续使 `database_ok=false`，直到下一次巡检成功。手动 `check` 只提供诊断结果。
 
-## NapCat 自动接入
-
-以下命令适用于 [compose.yaml](../compose.yaml) 自带的 NapCat。先查状态，尚未登录才取二维码，账号所有者确认登录后再写配置。
-
-```bash
-docker compose run --rm --no-deps bot python scripts/napcat.py status
-docker compose run --rm --no-deps bot python scripts/napcat.py qr
-docker compose run --rm --no-deps bot python scripts/napcat.py connect
-```
-
-- 脚本从 `data/napcat/config/webui.json` 读取 WebUI 凭据。默认后端在容器内为 `http://napcat:6099`，在宿主机为 `http://127.0.0.1:16099`。`--url` 只改 WebUI 后端地址，脚本仍需读取该文件。初次启动等文件生成。若返回 `napcat_requires_2fa`，由账号所有者完成二次验证。接口不兼容时参考 [NapCat WebUI 后端](https://github.com/NapNeko/NapCatQQ/tree/main/packages/napcat-webui-backend/src)，由部署助手通过本地 WebUI 核对设置。
-- 退出码 0 表示操作完成，1 表示失败，2 表示等待扫码。`status` 查询成功仍需看 `logged_in`、`offline` 和 `core_ready`。`qr` 默认写入 `/app/data/private/qq-login.png`，对应宿主机 `data/private/qq-login.png`，可用 `--output` 指定私有路径。只向账号所有者展示图片，避免泄露二维码 URL、认证响应或凭据。
-- `connect` 用 `ACCESS_TOKEN` 配置名为 `lysbot` 的反向客户端。`--ws-url` 指定 bot 地址，默认 `ws://bot:8080/onebot/v11/ws`。**同名或同 URL 的客户端都会合并为这一条**，其他连接保留。已符合预期时返回 `changed=false, configured=true`。有改动时脚本写入并回读核对，之后仍要检查运行心跳。
-
 ## 外接 OneBot 网关
 
-沿用已有登录和网关配置，只启动 `bot` 及需要的模型服务。网关作为 OneBot v11 反向 WebSocket 客户端，使用通用连接（Universal）、数组消息格式和与 bot 一致的 `ACCESS_TOKEN`，开启心跳与断线重连。确认支持 `get_status`、消息发送及相应回执。
+QQ 网关由部署者自行准备。使用 `docker compose up -d bot` 启动 Bot，按需另启模型服务。省略服务名会同时启动 `compose.yaml` 中保留的旧 `napcat` 服务。已有登录和网关配置可沿用。
+
+网关作为 OneBot v11 反向 WebSocket 客户端，使用通用连接（Universal）、数组消息格式和与 bot 一致的 `ACCESS_TOKEN`，开启心跳与断线重连。确认支持 `get_status`、消息发送及相应回执。
 
 - 同一 Compose 网络内，网关连接 `ws://bot:8080/onebot/v11/ws`。跨 Compose 项目先接入共同网络并核对服务别名。
 - 网关直接运行在同一宿主机时，默认 Compose 没有发布 bot 端口。可在部署侧的覆盖文件中合并下方配置，随后用 `docker compose -f compose.yaml -f compose.override.yaml up -d bot` 启动，网关连接 `ws://127.0.0.1:8080/onebot/v11/ws`。有其他覆盖文件时一并指定。
@@ -111,7 +99,21 @@ services:
       - "127.0.0.1:8080:8080"
 ```
 
-双账号需两条独立的 OneBot 会话，同时设置两个不同的数字 QQ 号 `ONEBOT_PRIMARY_QQ` 和 `ONEBOT_STANDBY_QQ`。内置 Compose 只启动一个 NapCat。账号归属、接管条件和暂停恢复见 [QQ 账号状态与主备](configuration.md#qq-账号状态与主备)。
+双账号需两条独立的 OneBot 会话，同时设置两个不同的数字 QQ 号 `ONEBOT_PRIMARY_QQ` 和 `ONEBOT_STANDBY_QQ`。账号归属、接管条件和暂停恢复见 [QQ 账号状态与主备](configuration.md#qq-账号状态与主备)。
+
+## 已有 NapCat 部署
+
+仅当已有可运行的 NapCat，且 WebUI 和挂载与[旧服务配置](../compose.yaml)兼容时使用下面的脚本。先查状态，尚未登录才取二维码，账号所有者确认登录后再写配置。
+
+```bash
+docker compose run --rm --no-deps bot python scripts/napcat.py status
+docker compose run --rm --no-deps bot python scripts/napcat.py qr
+docker compose run --rm --no-deps bot python scripts/napcat.py connect
+```
+
+- 脚本从 `data/napcat/config/webui.json` 读取 WebUI 凭据。默认后端在容器内为 `http://napcat:6099`，在宿主机为 `http://127.0.0.1:16099`。`--url` 只改 WebUI 后端地址，脚本仍需读取该文件。初次启动等文件生成。若返回 `napcat_requires_2fa`，由账号所有者完成二次验证。接口不兼容时，按已安装版本通过本地 WebUI 核对设置。
+- 退出码 0 表示操作完成，1 表示失败，2 表示等待扫码。`status` 查询成功仍需看 `logged_in`、`offline` 和 `core_ready`。`qr` 默认写入 `/app/data/private/qq-login.png`，对应宿主机 `data/private/qq-login.png`，可用 `--output` 指定私有路径。只向账号所有者展示图片，避免泄露二维码 URL、认证响应或凭据。
+- `connect` 用 `ACCESS_TOKEN` 配置名为 `lysbot` 的反向客户端。`--ws-url` 指定 bot 地址，默认 `ws://bot:8080/onebot/v11/ws`。**同名或同 URL 的客户端都会合并为这一条**，其他连接保留。已符合预期时返回 `changed=false, configured=true`。有改动时脚本写入并回读核对，之后仍要检查运行心跳。
 
 ## 本地检索检查
 

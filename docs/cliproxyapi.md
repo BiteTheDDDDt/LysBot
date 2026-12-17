@@ -71,11 +71,11 @@ GOOGLE_API_KEY=replace-with-your-google-key
 
 ## 5. 接回常规部署与维护
 
-回到 [快速部署](../QUICKSTART.md) 完成构建、setup、doctor、NapCat 登录和 QQ 回复验证。使用本仓库的网关覆盖文件时，后续 Compose 命令都带上两个文件。例如修改 Bot 的 `.env` 后，使用以下命令重建 Bot 容器。
+回到 [快速部署](../QUICKSTART.md) 完成构建、setup、doctor、自备 QQ 网关的接入和实际回复验证。使用本仓库的模型网关覆盖文件时，后续 Compose 命令都带上两个文件。例如修改 Bot 的 `.env` 后，使用以下命令重建 Bot 容器。
 
 ```bash
 docker compose -f compose.yaml -f compose.cliproxyapi.yaml up -d --force-recreate bot
 ```
 
 - 连接失败先检查网络、服务名和端口。401 核对本地访问密钥和上游授权状态。429 区分限流、模型冷却与额度耗尽，避免盲目增加重试次数。
-- 更新网关前备份私有配置和授权目录。核对目标版本与配置后，仅拉取和重建网关服务。升级后重新验证已启用的接口，分别报告网关、模型能力、NapCat、QQ 回复和本地向量状态。
+- 更新网关前备份私有配置和授权目录。核对目标版本与配置后，仅拉取和重建网关服务。升级后重新验证已启用的接口，分别报告模型网关、模型能力、OneBot 连接、QQ 回复和本地向量状态。

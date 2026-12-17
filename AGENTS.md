@@ -2,7 +2,7 @@
 
 ## 产品方向
 
-LysBot 的部署、运维和开发由 AI 通过仓库文档与稳定命令完成。人的日常交互留在 QQ，最多手改 `.env`。不要另建要求人操作的管理网页、表单或复杂向导。首次 QQ 登录由账号所有者完成验证。公开 Compose 示例使用 NapCat，已有 OneBot v11 网关的部署先核对实际服务和挂载，按对应网关的方式配置。
+LysBot 的部署、运维和开发由 AI 通过仓库文档与稳定命令完成。人的日常交互留在 QQ，最多手改 `.env`。不要另建要求人操作的管理网页、表单或复杂向导。首次 QQ 登录由账号所有者完成验证。项目生产环境使用自研闭源 QQ 网关，公开部署由用户自备 OneBot v11 网关。先核对现有服务、网络和挂载。使用 `docker compose up -d bot` 启动 Bot，跳过旧发行版中的 NapCat 安装步骤。
 
 正式部署统一使用本仓库的 Dockerfile 和 Docker Compose，从选定的源码版本构建镜像后运行；项目自身的生产环境遵循同一流程。部署差异通过 `.env`、挂载的人设/私人插件和必要的 Compose override 表达，不维护另一套核心源码或构建方式。更新步骤见 `docs/ai-operations.md`；本地 Python 直接运行用于调试和测试。
 
@@ -36,9 +36,7 @@ LysBot 的部署、运维和开发由 AI 通过仓库文档与稳定命令完成
 ## AI 操作入口
 
 - `python scripts/doctor.py --json`：配置、模型工件与依赖诊断；加 `--runtime` 检查运行心跳与连接。
-- `python scripts/napcat.py status`：登录状态，不回显凭据或二维码地址。
-- `python scripts/napcat.py qr`：把登录二维码保存到被忽略的私有数据目录；仅向账号所有者展示图片。
-- `python scripts/napcat.py connect` 更新同名 `lysbot` 或目标 URL 相同的反向 WebSocket 连接，保留其他连接。以上 NapCat 操作仅适用于该网关。
+- [外接 OneBot 网关](docs/ai-operations.md#外接-onebot-网关)说明反向连接、端口和消息格式。仅在维护已有 NapCat 部署时使用[配套脚本](docs/ai-operations.md#已有-napcat-部署)。
 - 所有诊断输出使用结构化 JSON、稳定错误码与下一步提示，不依赖 AI 从长段日志猜测是否成功。
 
 不要在输出中粘贴 `.env`、认证 token、二维码 URL、数据库内容或完整群聊。正常的已知错误应给出必要类别与处理办法。遵守现有授权范围，避免把例行安装拆成一连串不必要的确认。

@@ -1,8 +1,10 @@
 # 运行 LysBot
 
-第一次部署时，可以把这段话交给能操作部署机器的 AI 助手。
+**请先自行准备 QQ 网关。** 我们在生产环境使用自研闭源网关，公开仓库不分发该网关。已有支持 OneBot v11 反向 WebSocket 的网关可以直接复用。还没有的话，可自行寻找 NapCat、SnowLuma 等项目的替代方案。
 
-> 在独立目录部署 LysBot 最新正式 Release，固定到对应 tag，阅读该版本的 AGENTS.md 和 QUICKSTART.md。保留已有配置和数据，不回显密钥。已有 OneBot v11 网关就复用，否则配置 NapCat，把二维码私下展示给我扫码。验证实际 QQ 回复，报告版本、模型、连接和本地索引状态。
+准备好网关后，可以把这段话交给能操作部署机器的 AI 助手。
+
+> 在独立目录部署 LysBot 最新正式 Release，固定到对应 tag，阅读该版本的 AGENTS.md 和 QUICKSTART.md。保留已有配置和数据，不回显密钥。用 `docker compose up -d bot` 启动 Bot，接入我自备的 OneBot v11 网关，跳过旧版文档中的 NapCat 安装步骤。验证实际 QQ 回复，报告版本、模型、连接和本地索引状态。
 
 账号所有者负责首次 QQ 登录确认。使用账号授权的模型网关时，还需本人确认 OAuth。部署前请向群友说明，消息会在本地保存，相关内容会发送给所配置的模型服务。
 
@@ -55,34 +57,15 @@ docker compose run --rm --no-deps bot python scripts/doctor.py --json
 
 ## 4. 接入 QQ
 
-默认 Compose 提供一个 NapCat 服务。已有网关可直接跳到[复用已有 OneBot v11 网关](#复用已有-onebot-v11-网关)。
+**启动时显式指定 `bot`。** 仓库的 `compose.yaml` 仍保留旧部署使用的 `napcat` 服务。直接执行 `docker compose up -d` 会尝试一并启动它，新机器可能因此拉取镜像失败。旧版指南中的 NapCat 安装和扫码步骤可以跳过。
 
-### 使用仓库自带的 NapCat 服务
-
-```bash
-docker compose up -d bot napcat
-docker compose run --rm --no-deps bot python scripts/napcat.py status
-```
-
-若首次启动尚未生成 `data/napcat/config/webui.json`，等 NapCat 初始化后重查状态。未登录时执行下方命令，已登录则跳过扫码。
+按[外接 OneBot 网关](docs/ai-operations.md#外接-onebot-网关)配置网络或端口映射，然后启动 Bot。
 
 ```bash
-docker compose run --rm --no-deps bot python scripts/napcat.py qr
+docker compose up -d bot
 ```
 
-`qr` 成功保存图片时返回退出码 2，表示等待扫码。仅向账号所有者私下展示宿主机的 `data/private/qq-login.png`，用手机 QQ 扫码确认。重查 `status`，确认 `logged_in=true`、`offline=false` 和 `core_ready=true`。
-
-`connect` 会合并名为 `lysbot` 或目标为 `ws://bot:8080/onebot/v11/ws` 的客户端。已有自定义连接时先核对[脚本行为](docs/ai-operations.md#napcat-自动接入)。
-
-```bash
-docker compose run --rm --no-deps bot python scripts/napcat.py connect
-```
-
-脚本使用 `ACCESS_TOKEN` 并回读核对配置。确认 `configured=true` 后转到[验证](#5-验证)。此方式无需向宿主机发布 bot 端口。
-
-### 复用已有 OneBot v11 网关
-
-按[外接 OneBot 网关](docs/ai-operations.md#外接-onebot-网关)配置网络或端口映射，再执行 `docker compose up -d bot`。在已有网关配置反向 WebSocket 客户端，使用同一 `ACCESS_TOKEN` 和数组消息格式。跳过内置 NapCat 的启动、扫码和连接脚本。
+在自己的 QQ 网关里配置 OneBot v11 反向 WebSocket 客户端，选择通用连接（Universal）和数组消息格式，填入与 Bot 一致的 `ACCESS_TOKEN`。网关和 Bot 在同一 Compose 网络时，地址为 `ws://bot:8080/onebot/v11/ws`。按所选网关的方式登录 QQ，已有登录可沿用。
 
 ## 5. 验证
 

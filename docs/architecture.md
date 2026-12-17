@@ -1,6 +1,6 @@
 # LysBot 架构与消息流程
 
-LysBot 在一个 NoneBot2 进程里处理会话、模型调用和后台任务。QQ 网关通过 OneBot v11 反向 WebSocket 接入。公开的 [Compose 示例](../compose.yaml) 提供 NapCat，已有兼容网关也可以接入。SQLite 保存会话和检索数据，本地向量检索按需启用。
+LysBot 在一个 NoneBot2 进程里处理会话、模型调用和后台任务。QQ 网关通过 OneBot v11 反向 WebSocket 接入。项目生产环境使用自研闭源 QQ 网关，公开部署需[自行接入兼容网关](ai-operations.md#外接-onebot-网关)。SQLite 保存会话和检索数据，本地向量检索按需启用。
 
 [部署](../QUICKSTART.md) · [配置](configuration.md) · [命令](commands.md) · [运行排查](ai-operations.md) · [模块索引](../CONTRIBUTING.md#核心模块边界)
 

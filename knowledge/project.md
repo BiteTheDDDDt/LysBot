@@ -19,6 +19,8 @@ LysBot（磷叶石 Bot）是一个开源的 QQ 群聊机器人，默认人设为
 
 准备 Bot QQ、管理员 QQ、模型账号或 API 凭据和一台运行机器。由部署助手固定到最新正式 Release，阅读对应版本的 `AGENTS.md` 和 `QUICKSTART.md`，用 Docker Compose 构建并验证 QQ 连接与实际回复。
 
-公开示例包含 NapCat，也可接入兼容的 OneBot v11 网关。QQ 接入要设置 `MASTER_QQ` 和 `ACCESS_TOKEN`。基础聊天的模型侧可只配支持工具调用的 `MODEL_GENERAL` 和相应凭据。检索使用 SQLite，可选本地 BGE 向量，无需独立向量服务。个人配置、凭据和聊天记录不随公开仓库分发。
+项目维护者的生产环境使用自研闭源 QQ 网关，网关不随 LysBot 发布。部署者自行准备支持 OneBot v11 反向 WebSocket 的网关，可复用现有网关或寻找 NapCat、SnowLuma 等项目的替代方案。用 `docker compose up -d bot` 启动 Bot，跳过旧版文档中的 NapCat 安装步骤。
+
+QQ 接入要设置 `MASTER_QQ` 和 `ACCESS_TOKEN`。基础聊天的模型侧可只配支持工具调用的 `MODEL_GENERAL` 和相应凭据。检索使用 SQLite，可选本地 BGE 向量，无需独立向量服务。个人配置、凭据和聊天记录不随公开仓库分发。
 
 源码采用 Apache-2.0。角色和头图相关权益归各自权利人。机器人不代表维护者承诺修复时间或开发计划。
