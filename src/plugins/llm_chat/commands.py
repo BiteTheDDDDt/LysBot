@@ -15,7 +15,7 @@ from datetime import datetime
 
 from .models import model_manager, Message as LLMMessage
 from .memory import memory_manager
-from .config import config, PERSONA
+from .config import config
 from . import usage_db
 from .conversation import serialized_turn, session_key
 from .daily_luck import daily_luck_score
@@ -105,72 +105,35 @@ async def _record_command_interaction(
         await memory_manager.add_message(session_user_id, "assistant", clean_assistant_text, group_id, model_spec=model_spec)
 
 
-def _is_jrrp_target_group_message(msg, sender_name: str, user_id: int = None) -> bool:
-    """群聊 jrrp 只能引用触发者自己的发言，避免把别人的近况归因给 TA。"""
-    if msg.role != "user":
-        return False
-    if user_id is not None and getattr(msg, "sender_id", None) is not None:
-        return str(msg.sender_id) == str(user_id)
-    content = (msg.content or "").strip()
-    return msg.name == sender_name or content.startswith(f"【群员-{sender_name}】")
+_JRRP_REQUEST = "查询今日人品"
 
 
-def _build_jrrp_recent_context(history, group_id: int = None, sender_name: str = "用户", limit: int = 6, user_id: int = None, include_others: bool = False, generation: int = 0) -> str:
-    """提取最近几条可读上下文，供 jrrp 个性化评论使用。群聊中只取触发者自己的发言。"""
-    recent_lines = []
-
-    for msg in reversed(history):
-        if msg.role == "system" or msg.is_thinking or msg.is_summary:
-            continue
-        if group_id and not include_others and not _is_jrrp_target_group_message(msg, sender_name, user_id):
-            continue
-
-        content = (msg.content or "").strip()
-        if not content:
-            continue
-        if len(content) > 400:
-            content = content[:400] + "[预览截取，可按来源ID回读原文]"
-
-        time_prefix = f"<time={memory_manager._format_time(msg.timestamp)}> " if msg.timestamp else ""
-        if getattr(msg, "source_id", None):
-            time_prefix += f"[h:{generation}:messages:{msg.source_id}] "
-
-        if msg.role == "assistant":
-            recent_lines.append(f"- {time_prefix}{PERSONA.name}: {content}")
-        elif group_id and content.startswith("【群员-"):
-            recent_lines.append(f"- {time_prefix}{content}")
-        else:
-            speaker = msg.name or "用户"
-            recent_lines.append(f"- {time_prefix}{speaker}: {content}")
-
-        if len(recent_lines) >= limit:
-            break
-
-    recent_lines.reverse()
-    return "\n".join(recent_lines)
-
-
-async def _build_jrrp_memory_context(user_id: int, group_id: int = None, sender_name: str = "用户") -> str:
-    """构建 jrrp 所需的用户信息和最近上下文"""
-    session_user_id = 0 if group_id else user_id
-    session_id = memory_manager._get_session_id(session_user_id, group_id)
-    history = await memory_manager.get_history(session_user_id, group_id, check_compress=True)
+async def _build_jrrp_memory_context(user_id: int, group_id: int = None) -> str:
+    """Fetch the caller's own messages even when a busy group pushes them out of the chat window."""
+    session_id = memory_manager._get_session_id(user_id, group_id)
     db = await memory_manager._get_db()
     async with db.execute("SELECT value FROM kv_meta WHERE key=?", ("memory_generation:" + session_id,)) as cursor:
         row = await cursor.fetchone()
     generation = int(row[0]) if row else 0
-    recent_context = _build_jrrp_recent_context(history, group_id=group_id, sender_name=sender_name, user_id=user_id, generation=generation)
-
-    sections = []
-    if recent_context:
-        sections.append("【本人最近发言】\n" + recent_context)
-    if group_id:
-        group_context = _build_jrrp_recent_context(history, group_id=group_id, sender_name=sender_name,
-                                                  user_id=user_id, limit=12, include_others=True, generation=generation)
-        if group_context:
-            sections.append("【周围群聊与先前回复，仅供理解互动；别人的经历不能归给当前用户】\n" + group_context)
-
-    return "\n\n".join(sections)
+    recent = await memory_manager.recall_memory(
+        session_id=session_id, sources=["messages"], roles=["user"],
+        sender_ids=[user_id] if group_id else None, sort="newest", limit=12,
+    )
+    lines = []
+    for hit in recent["hits"]:
+        content = hit["content"].strip()
+        if group_id and hit["sender_name"]:
+            content = content.removeprefix(f"【群员-{hit['sender_name']}】 ").strip()
+        # The command itself is saved for follow-up questions, not as material for the next comment.
+        if not content or content == _JRRP_REQUEST:
+            continue
+        if len(content) > 400:
+            content = content[:400] + "[预览截取，可按来源ID回读原文]"
+        when = memory_manager._format_time(hit["timestamp"])
+        lines.append(f"- <time={when}> [h:{generation}:messages:{hit['message_id']}] {content}")
+        if len(lines) == 6:
+            break
+    return "【本人最近发言】\n" + "\n".join(reversed(lines)) if lines else ""
 
 
 # 模型切换命令 - 仅超级用户
@@ -377,7 +340,7 @@ async def handle_jrrp(event: MessageEvent, bot: Bot = None):
 
     jrrp_value = daily_luck_score(user_id)
 
-    memory_context = await _build_jrrp_memory_context(user_id, group_id, sender_name)
+    memory_context = await _build_jrrp_memory_context(user_id, group_id)
 
     from .config import PERSONA_PROMPT
     from .reply_policy import ReplyPolicy, finalize_reply_text
@@ -389,8 +352,8 @@ async def handle_jrrp(event: MessageEvent, bot: Bot = None):
     # Keep scoring deterministic; the ordinary planner owns personalization.
     prompt = f"""
 用户 {sender_name}(QQ:{user_id}) 查询今日人品，算法已给定今日固定分数 {jrrp_value}（0—100）。
-结合今天的分数和贴切的近况写一句群聊短评，可以自然带上分数。
-预取素材不合适时，可按本人用户 ID 检索原话。评语用到的依据留在交接里，方便追问；分数由算法决定。
+给查询者写一句群聊短评，可以自然带上分数。本人近况有意思就接个梗，素材平淡时围绕分数本身发挥。
+需要更多背景时可按本人用户 ID 检索原话。用到的依据留在交接里，方便追问。分数由算法决定。
 """
 
     messages = [
@@ -432,7 +395,7 @@ async def handle_jrrp(event: MessageEvent, bot: Bot = None):
     try:
         await _record_command_interaction(
             event=event,
-            user_text="查询今日人品",
+            user_text=_JRRP_REQUEST,
             assistant_text=final_text,
             sender_name=sender_name,
             model_spec=getattr(response_text, "model_spec", None),

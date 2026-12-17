@@ -193,19 +193,38 @@ class MemoryReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(await self.manager.get_history(0, 71)), 1)
         self.assertFalse(self.db.in_transaction)
 
-    async def test_jrrp_context_sources_use_current_generation_and_preserve_group_context(self):
+    async def test_jrrp_uses_same_sender_and_group_beyond_a_busy_chat_window(self):
         from src.plugins.llm_chat import commands
-        await self.manager.add_message(101, 'user', '甲最近准备买车', 71, name='甲', sender_id=101)
-        await self.manager.add_message(202, 'user', '乙刚加薪', 71, name='乙', sender_id=202)
+
+        own = await self.manager.add_message(101, "user", "【群员-旧昵称】 周末准备露营", 71, name="旧昵称", sender_id=101)
+        await self.manager.add_message(101, "user", "另一个群", 72, name="甲", sender_id=101)
+        await self.db.executemany(
+            "INSERT INTO messages_detail(session_id,role,sender_id,name,content,timestamp) "
+            "VALUES('group_71','user',202,'甲','同名群友发言',?)",
+            [(datetime.now().isoformat(),) for _ in range(60)],
+        )
+        await self.manager.add_message(101, "user", "【群员-甲】 查询今日人品", 71, name="甲", sender_id=101)
+        await self.manager.add_message(0, "assistant", "上次评语", 71)
         await self.db.execute("INSERT OR REPLACE INTO kv_meta(key,value) VALUES('memory_generation:group_71','4')")
-        await self.db.execute("INSERT INTO important_info(session_id,user_id,info_type,content,created_at) VALUES('group_71',101,'user_preference','喜欢车','2026-11-06')")
         await self.db.commit()
-        with patch.object(commands, 'memory_manager', self.manager), patch.object(memory_module.config, 'enable_important_info', True):
-            text = await commands._build_jrrp_memory_context(101, 71, '甲')
-        self.assertIn('h:4:messages:', text)
-        self.assertNotIn('h:4:important_info:', text)
-        self.assertIn('乙刚加薪', text)
-        self.assertIn('别人的经历不能归给当前用户', text)
+        with patch.object(commands, "memory_manager", self.manager):
+            text = await commands._build_jrrp_memory_context(101, 71)
+            self.assertEqual(await commands._build_jrrp_memory_context(999, 71), "")
+        self.assertIn(f"h:4:messages:{own.source_id}", text)
+        self.assertIn("周末准备露营", text)
+        for other in ("同名群友", "另一个群", "查询今日人品", "上次评语"):
+            self.assertNotIn(other, text)
+
+    async def test_private_jrrp_uses_only_personal_messages_in_chronological_order(self):
+        from src.plugins.llm_chat import commands
+
+        for role, content in [("user", "准备露营"), ("assistant", "上次评语"), ("user", "到山顶了"), ("user", "查询今日人品")]:
+            await self.manager.add_message(101, role, content)
+        with patch.object(commands, "memory_manager", self.manager):
+            text = await commands._build_jrrp_memory_context(101)
+        self.assertLess(text.index("准备露营"), text.index("到山顶了"))
+        self.assertNotIn("上次评语", text)
+        self.assertNotIn("查询今日人品", text)
 
     async def test_valid_empty_fact_result_completes_job(self):
         job = await queued_fact_job(self.manager, "group_71", [Message(role="user", content="hello")])

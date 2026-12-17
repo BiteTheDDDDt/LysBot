@@ -10,18 +10,21 @@ from test_tool_rounds import FakeToolMessage, make_response, make_tool_call
 
 
 class JrrpPlanningTests(unittest.IsolatedAsyncioTestCase):
-    def test_recent_group_context_preserves_authors_and_readable_source_ids(self):
-        history = [models.Message('user', '我准备买车', name='甲', sender_id=101, source_id=1),
-                   models.Message('user', '我刚加薪', name='乙', sender_id=202, source_id=2),
-                   models.Message('assistant', '上次评语', source_id=3)]
-        own = commands._build_jrrp_recent_context(history, group_id=7, sender_name='甲', user_id=101, generation=4)
-        surrounding = commands._build_jrrp_recent_context(history, group_id=7, sender_name='甲', user_id=101,
-                                                         include_others=True, generation=4)
-        self.assertIn('h:4:messages:1', own)
-        self.assertNotIn('加薪', own)
-        self.assertIn('乙', surrounding)
-        self.assertIn('加薪', surrounding)
-        self.assertIn('上次评语', surrounding)
+    async def test_jrrp_keeps_live_group_status_for_both_stages(self):
+        from src.plugins.llm_chat import memory
+        from src.plugins.llm_chat.reply_policy import ReplyPolicy
+
+        manager = models.ModelManager()
+        with (
+            patch.object(agent_runner, "_runtime_path", None),
+            patch.object(memory.memory_manager, "self_context", AsyncMock(return_value="刚解除禁言")),
+            patch.object(manager, "_chat_impl", return_value=models.ChatResponse("好")) as call,
+        ):
+            await manager.run_turn([models.Message("user", "今日人品", sender_id=101)],
+                                   session_id="group_7", reply_policy=ReplyPolicy(scene="jrrp"))
+        self.assertEqual(call.await_count, 2)
+        for stage in call.await_args_list:
+            self.assertTrue(any("刚解除禁言" in m.content for m in stage.args[0]))
 
     async def test_luck_tool_shares_command_score_and_uses_current_group_candidates(self):
         from src.plugins.llm_chat.qq_addressing import MessageTarget, QQAddressing

@@ -183,14 +183,17 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         if addressing.candidates:
             planning_messages.append(planning_address_message)
     from .memory import memory_manager
-    own = await memory_manager.self_context(session_id, live_only=not runner.memory_path) if session_id else ""
+    # A fresh personal reading has its own source material. Preserve the live account state,
+    # but don't seed either model with the bot's old remarks or an unrelated conversation.
+    standalone = policy is not None and policy.scene == "jrrp"
+    own = await memory_manager.self_context(session_id, live_only=standalone or not runner.memory_path) if session_id else ""
     if own:
         planning_messages.append(Message(role="user", is_reference=True, content=own, context_section="self"))
     if timeline:
         planning_messages.append(timeline)
     if index and index.candidates:
         planning_messages.append(Message(role="user", is_reference=True, content=index.prompt(), context_section="addressing"))
-    if runner.working_context:
+    if runner.working_context and not standalone:
         planning_messages.append(Message(role="user", content=runner.working_context, is_reference=True, context_section="working"))
     if request is not None:
         label = "【本轮群聊消息】\n" if optional_participation else "【本轮请求】\n"

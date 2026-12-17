@@ -64,10 +64,32 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         finally:
             followups.windows.pop(7, None)
 
-    def test_jrrp_prefers_sender_id_over_changed_or_shared_nickname(self):
-        from src.plugins.llm_chat.commands import _is_jrrp_target_group_message
-        self.assertTrue(_is_jrrp_target_group_message(models.Message('user', '本人发言', name='旧昵称', sender_id=101), '新昵称', 101))
-        self.assertFalse(_is_jrrp_target_group_message(models.Message('user', '别人发言', name='同名', sender_id=202), '同名', 101))
+    async def test_jrrp_omits_old_self_quote_and_unrelated_turn_without_erasing_either(self):
+        from src.plugins.llm_chat import memory
+        from src.plugins.llm_chat.reply_policy import ReplyPolicy
+
+        await self.save()
+        await self.db.execute(
+            "INSERT INTO messages_detail(session_id,role,content,self_quote,self_persona,timestamp) "
+            "VALUES('group_7','assistant',?,?,?,'2026-12-01T10:00:00')",
+            ("我给旧车站起名叫风铃", "我给旧车站起名叫风铃", config.persona_file),
+        )
+        await self.db.commit()
+        manager = models.ModelManager()
+        for scene in ("jrrp", "chat"):
+            with (
+                self.subTest(scene=scene),
+                patch.object(agent_runner, "_runtime_path", self.manager._db_path),
+                patch.object(memory, "memory_manager", self.manager),
+                patch.object(manager, "_chat_impl", return_value=models.ChatResponse("好的")) as call,
+            ):
+                await manager.run_turn([models.Message("user", "今天呢", sender_id=101)],
+                                       session_id="group_7", reply_policy=ReplyPolicy(scene=scene))
+                self.assertEqual([c.kwargs["role"] for c in call.await_args_list], ["planner", "chat"])
+                planner, chat = ["".join(m.content for m in c.args[0]) for c in call.await_args_list]
+                self.assertEqual("R姐是谁" in planner, scene == "chat")
+                for stage in (planner, chat):
+                    self.assertEqual("旧车站" in stage, scene == "chat")
 
     async def test_restore_only_claims_confirmed_delivery(self):
         await self.save()
