@@ -8,7 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import nonebot
-from nonebot.adapters.onebot.v11 import Message, MessageSegment
+from nonebot.adapters.onebot.v11 import GroupMessageEvent, Message, MessageSegment
+from nonebot.adapters.onebot.v11.bot import _check_at_me
 
 nonebot.init()
 
@@ -142,20 +143,55 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
                          ("repeat", "sent", [-77]))
         self.assertEqual(sum(row[1] == "好耶" for row in await self.rows()), 1)
 
-    async def test_native_at_survives_adapter_cleanup_and_silence_without_an_agent_run(self):
-        from nonebot.adapters.onebot.v11.bot import _check_at_me
-        from nonebot.adapters.onebot.v11.event import GroupMessageEvent
+    def adapted_group_event(self, mid, content):
+        event = GroupMessageEvent(
+            time=1792202400 + mid, self_id=int(self.bot.self_id), post_type="message", message_type="group",
+            sub_type="normal", group_id=self.group_id, user_id=123, message_id=-mid,
+            message=content, raw_message=str(content), font=0, sender={"nickname": "成员", "user_id": 123},
+        )
+        _check_at_me(self.bot, event)
+        return event
 
+    async def test_mention_only_reaches_passive_planner_for_either_bot_account(self):
+        from src.onebot_accounts import Accounts
+        from src.plugins.llm_chat import planner
+
+        self.bot.self_id = "999"
+        pair = Accounts("999", "888", Path(self.tmp.name) / "accounts.json")
+        cases = [([999], ""), ([999], "  "), ([888], ""), ([999, 888], "")]
+        with (
+            patch("src.onebot_accounts.accounts", pair),
+            patch.object(chat, "GroupMessageEvent", GroupMessageEvent),
+            patch.object(chat.config, "aggregation_window", 0),
+            patch.object(chat.config, "enable_reply_judge", True),
+            patch.object(planner, "memory_manager", self.manager),
+            patch.object(planner.model_manager, "chat", AsyncMock(return_value='{"action":"silent"}')) as plan,
+        ):
+            for mid, (mentions, suffix) in enumerate(cases, 1):
+                with self.subTest(mentions=mentions, suffix=suffix):
+                    plan.reset_mock()
+                    content = Message([MessageSegment.at(uid) for uid in mentions]) + Message(suffix)
+                    event = self.adapted_group_event(mid, content)
+                    await chat.record_group_message(self.bot, event)
+                    self.assertTrue(await chat.should_respond(event))
+                    await chat.handle_chat(self.bot, event)
+                    self.assertIn(self.group_id, chat.aggregation_buffers)
+                    await chat.aggregation_buffers[self.group_id].task
+                    plan.assert_awaited_once()
+                    self.assertEqual(plan.await_args.kwargs["caller"], "planner:passive")
+                    self.assertIn("未附文字", plan.await_args.args[0][0].content)
+                    meta = await self.interaction_for(event)
+                    self.assertTrue(meta["directed_to_bot"] and meta["mentioned_bot"])
+                    self.assertEqual(meta["mentioned_user_ids"], mentions)
+                    self.assertEqual((meta["decision"]["mode"], meta["decision"]["delivery"]), ("direct", "silent"))
+        self.bot.send.assert_not_awaited()
+
+    async def test_native_at_survives_adapter_cleanup_and_silence_without_an_agent_run(self):
         self.patches.enter_context(patch.object(chat, "GroupMessageEvent", GroupMessageEvent))
         self.bot.self_id = "999"
         events = []
         for mid, content in enumerate((MessageSegment.at(999) + Message("行"), Message("好") + MessageSegment.at(999)), 1):
-            event = GroupMessageEvent(
-                time=1792202400 + mid, self_id=999, post_type="message", message_type="group",
-                sub_type="normal", group_id=self.group_id, user_id=123, message_id=-mid,
-                message=content, raw_message=str(content), font=0, sender={"nickname": "成员", "user_id": 123},
-            )
-            _check_at_me(self.bot, event)
+            event = self.adapted_group_event(mid, content)
             self.assertTrue(event.to_me)
             self.assertFalse(any(seg.type == "at" for seg in event.message))
             await self.spawn_record(event)

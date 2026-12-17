@@ -170,6 +170,20 @@ async def _render_mention(bot: Bot, data: dict, budget: _ExpansionBudget) -> str
     return f"@{format_sender_name(str(name))}(QQ:{qq})" if name else f"@QQ:{qq}"
 
 
+def _only_bot_mentions(event: MessageEvent, bot_ids) -> bool:
+    # OneBot strips leading/trailing mentions of the current account. to_me
+    # also covers replies and nicknames, so check the original segments.
+    mentioned = False
+    for segment in as_segment_list(getattr(event, "original_message", None) or event.message):
+        kind, data = segment_type_and_data(segment)
+        if kind == "text" and not str(data.get("text", "")).strip():
+            continue
+        if kind != "at" or str(data.get("qq", "")) not in bot_ids:
+            return False
+        mentioned = True
+    return mentioned
+
+
 async def _render_current_text(bot: Bot, event: MessageEvent, budget: _ExpansionBudget) -> tuple[str, str]:
     """Render remaining mentions. Native addressing is recorded from original_message."""
     bot_ids = _message_bot_ids(budget)
@@ -185,7 +199,12 @@ async def _render_current_text(bot: Bot, event: MessageEvent, budget: _Expansion
         parts.append(text)
         if seg_type != "at" or str(data.get("qq", "")) not in bot_ids:
             response_parts.append(text)
-    return "".join(parts).strip(), "".join(response_parts).strip()
+    plain_text, response_text = "".join(parts).strip(), "".join(response_parts).strip()
+    if (budget.group_id and not response_text and not getattr(event, "reply", None)
+            and _only_bot_mentions(event, bot_ids)):
+        response_text = "[只 @ 了你，未附文字]"
+        plain_text = plain_text or response_text
+    return plain_text, response_text
 
 
 def _message_bot_ids(context):

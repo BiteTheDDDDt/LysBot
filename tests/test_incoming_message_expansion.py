@@ -46,6 +46,26 @@ class IncomingMessageExpansionTests(unittest.IsolatedAsyncioTestCase):
         incoming._mention_names.clear()
         chat.image_reference_store.clear()
 
+    async def test_only_native_group_mentions_count_as_a_bare_call(self):
+        bot = SimpleNamespace(call_api=AsyncMock())
+        mention = MessageSegment.at(999)
+        for extra in (MessageSegment.face(14), MessageSegment.image("missing-file"),
+                      MessageSegment("record", {"file": "voice.amr"})):
+            with self.subTest(extra=extra.type):
+                event = make_event(Message([extra]), original_message=Message([mention, extra]))
+                resolved = await resolve_incoming_message(bot, event)
+                self.assertEqual(resolved.response_text, "")
+        empty = make_event(Message("  "))
+        private = make_event(Message(""), original_message=Message([mention]))
+        private.group_id = None
+        quoted = make_event(Message(""), original_message=Message([mention]),
+                            reply={"sender": {"user_id": 999}, "message": "上一条"})
+        for event in (empty, private, quoted):
+            self.assertTrue(event.to_me)
+            self.assertEqual((await resolve_incoming_message(bot, event)).response_text, "")
+        self.assertIn("上一条", (await resolve_incoming_message(bot, quoted)).compose())
+        bot.call_api.assert_not_awaited()
+
     async def test_account_pair_shares_group_mentions_and_quoted_identity(self):
         from src.plugins.llm_chat.qq_addressing import select_addressing
 
