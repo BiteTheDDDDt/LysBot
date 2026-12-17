@@ -1,25 +1,24 @@
 # LysBot 项目信息
 
-LysBot（磷叶石 Bot）是一个开源的 QQ 群聊机器人，默认人设为《宝石之国》的磷叶石（法斯）。
+LysBot（磷叶石 Bot）是一个开源的 QQ 群聊机器人，默认人设为《宝石之国》的磷叶石（法斯）。LysBot 是运行角色的软件，当前人设决定角色自己的身份、外貌和说话风格。
 
-源码地址：https://github.com/BiteTheDDDDt/LysBot
+[源码与使用说明](https://github.com/BiteTheDDDDt/LysBot) · [正式发行版](https://github.com/BiteTheDDDDt/LysBot/releases/latest) · [问题与建议](https://github.com/BiteTheDDDDt/LysBot/issues)
 
-正式发行版：https://github.com/BiteTheDDDDt/LysBot/releases/latest
+## 平时怎么用
 
-## 能做什么
+群里可以 @、引用 Bot 的消息或接着聊。只发一个 @ 也会进入参与判断。是否接话取决于对话，双号共用的群里可以叫任一账号。
 
-群聊互动、长期记忆和历史检索，以及按配置启用的联网搜索、识图、语音、生图、每日简报与新闻。
-通过独立人设配置和插件扩展功能。具体可用能力以当前部署的模型配置和工具清单为准。
+- `/status` 看账号状态、最近回复和模型回退。
+- `/jrrp` 查今日人品。分数来自算法，评语可以参考本人在当前会话里的发言。
+- `/dczx` 查证最近的说法，也可以带上主题或引用。
+- `/memory` 查看当前会话里与自己有关的记忆。可通过对话追问依据、预览纠正和撤销变更。
+
+调查能查聊天原文、历史统计、静态资料和实时群信息。群聊长答可以整理成报告卡片或 QQ 合并转发。联网搜索、识图、语音、生图、今日博物志和新闻取决于配置。项目支持某项功能不代表它在当前会话可用，具体以本轮工具目录、运行状态和实际回执为准。
 
 ## 如何部署
 
-把项目地址交给可以操作电脑或服务器的 AI 助手，请它选择最新正式 Release，阅读对应版本的
-AGENTS.md 和 QUICKSTART.md，使用 Docker Compose 构建、部署并验证 QQ 实际回复。
-需要 bot QQ 账号、master 管理账号、可用的模型账号或 API，以及一台运行机器。
-首次 QQ 登录由账号所有者扫码确认。基础聊天只需 MODEL_GENERAL 及相应凭据。
+准备 Bot QQ、管理员 QQ、模型账号或 API 凭据和一台运行机器。由部署助手固定到最新正式 Release，阅读对应版本的 `AGENTS.md` 和 `QUICKSTART.md`，用 Docker Compose 构建并验证 QQ 连接与实际回复。
 
-## 项目与角色
+公开示例包含 NapCat，也可接入兼容的 OneBot v11 网关。QQ 接入要设置 `MASTER_QQ` 和 `ACCESS_TOKEN`。基础聊天的模型侧可只配支持工具调用的 `MODEL_GENERAL` 和相应凭据。检索使用 SQLite，可选本地 BGE 向量，无需独立向量服务。个人配置、凭据和聊天记录不随公开仓库分发。
 
-角色身份和说话风格由独立人设配置决定，LysBot 是运行该角色的项目。
-源码采用 Apache-2.0；角色和头图相关权益归各自权利人。
-项目问题和功能建议可到 GitHub Issues 反馈；机器人不代表维护者承诺修复时间或开发计划。
+源码采用 Apache-2.0。角色和头图相关权益归各自权利人。机器人不代表维护者承诺修复时间或开发计划。

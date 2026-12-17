@@ -46,6 +46,25 @@ class CommandMatchingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(await chat.should_respond(event))
                 self.assertTrue(await self.matches(matcher, message_event("/" + name, user_id=42, private=private)))
 
+    async def test_help_tracks_public_commands_and_optional_group_triggers(self):
+        with (
+            patch.object(commands, "_finish_card", AsyncMock()) as finish,
+            patch.object(commands.config, "trigger_words", []),
+        ):
+            await commands.handle_help(message_event("/help", user_id=42))
+            text = finish.await_args.args[2]
+            public, admin = text.split("【仅管理员可用】")
+            self.assertNotIn("这些词开头", text)
+            for name in ("status", "memory", "jrrp", "dczx"):
+                self.assertIn("/" + name, public)
+            for name in ("help", "model", "summary", "usage", "meme"):
+                self.assertIn("/" + name, admin)
+            commands.config.trigger_words = ["小助手"]
+            await commands.handle_help(message_event("/help", user_id=42))
+            self.assertIn("小助手", finish.await_args.args[2])
+            await commands.handle_help(message_event("/help", user_id=42, private=True))
+            self.assertNotIn("小助手", finish.await_args.args[2])
+
     async def test_command_boundaries_and_aliases(self):
         for matcher, name in (
             (commands.status_cmd, "/status"), (commands.status_cmd, "/状态"),

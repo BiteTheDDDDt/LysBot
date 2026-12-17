@@ -2,105 +2,78 @@
 
 # LysBot · 磷叶石 Bot
 
+LysBot 是一个能接话、记得前情、也能自己查资料的 QQ 群友。默认人设是《宝石之国》的磷叶石（法斯）。它通过 OneBot v11 接入 QQ，在本地保存会话和记忆，可以接入你自己的模型与插件。
+
+[快速开始](QUICKSTART.md) · [QQ 命令](docs/commands.md) · [配置手册](docs/configuration.md) · [架构与消息流程](docs/architecture.md) · [运维](docs/ai-operations.md) · [开发](CONTRIBUTING.md)
+
 ## 1. 项目介绍
 
-LysBot 是一个有长期记忆、能查资料、会接梗的 QQ 群友，默认人设是《宝石之国》的磷叶石（法斯）。它能参与日常闲聊，也能在认真讨论时检索历史、调用工具并回答问题。
+| 想做什么 | 在 QQ 里怎么用 |
+| --- | --- |
+| 叫它或接着聊 | @ 任一服务账号、引用它的消息，或在刚才的对话里接着说。只发一个 @ 也会进入判断。它可以回应、等下文或保持安静。 |
+| 闲聊和玩梗 | 试试 `/jrrp`。Lys 还能只发表情、戳人、跟着群友复读，或在群里安静了一段时间后分享一句话或一张梗图。 |
+| 找回以前的约定 | 问「上次说好几点出发，后来改过吗？」它可以先找相关片段，再回读原话，区分不同群友的说法。 |
+| 追问依据或纠错 | 用 `/memory` 看自己在当前会话的记忆。可以追问依据，预览归属或内容纠正，确认后再修改，也能撤销。 |
+| 查证与比较 | 用 `/dczx` 调查最近的说法，或直接请它做比较。普通群聊中的调查可以发成带结论和图外来源链接的报告卡，也可以用 QQ 合并转发保留可复制的长文。 |
+| 查群资料、处理图片和语音 | 可以问群主是谁、看成员或群头像，按配置启用联网搜索、识图、语音、生图和参考图编辑。 |
+| 看群里的一天 | 「今日博物志」汇集群像、群友画像和近期活跃趋势。每日新闻可按群内兴趣筛选。 |
+| 了解运行状态 | `/status` 对群友开放，展示账号状态、最近回复链路和模型回退。管理命令和权限见 [QQ 命令](docs/commands.md)。 |
 
-- **群聊互动**：主动接话、理解引用和多人对话，支持表情包、戳一戳、复读、冷群梗图和今日人品（jrrp）。
-- **群聊长答**支持普通文字、Markdown 图片卡片和 QQ 合并转发。分项调查、对比和榜单优先用卡片，卡外先说重点，图后附可复制的来源链接。长表按行分页，代码、大量链接和排不下的内容用合并转发保留原文。
-- **记忆与检索**：记住群友的偏好、约定和事件，检索群聊原文、摘要及统计，也能查看、纠正和撤销记忆修改。
-- **静态知识**：按需检索预设的项目介绍、领域资料和 skill 方法，与群聊中积累的动态知识结合使用。
-- **联网与多模态**：按需启用搜索、链接阅读、识图、语音回复、生图和参考图编辑。
-- **简报与新闻**：生成每日群聊简报，并根据群内兴趣筛选新闻。
-- **人设与扩展**：独立配置角色，通过插件添加工具、定时任务和通知。
-- **任务通知**：将构建结果、定时报告或服务告警私聊发到 master QQ，提供可直接使用的 [队列通知插件示例](examples/queued_notifications/README.md)。
-
-日常使用和管理在 QQ 完成，部署、运维和开发交给 AI，最多自己修改 `.env`。QQ 命令见 [使用手册](docs/commands.md)。
+以上是当前 `main` 的行为。已部署的版本请以对应 tag 的文档为准。专用能力取决于模型配置、网关支持和 QQ 权限。
 
 ## 2. 快速开始
 
-日常部署和升级使用 [最新正式发行版](https://github.com/BiteTheDDDDt/LysBot/releases/latest)，`main` 用于持续开发。发行版同样由 AI 使用 Docker Compose 构建并部署。
+部署和升级默认选 [最新正式发行版](https://github.com/BiteTheDDDDt/LysBot/releases/latest)，固定到对应 tag。`main` 用于开发和验证未发布改动。
 
 ### 如果你是人类
 
-把下面这段话发给能操作电脑或服务器的 **Codex / Claude Code** 等 AI 助手：
+准备一个 Bot QQ 账号、你用作管理员的 QQ 号、一台能运行 Docker Compose 的机器，以及可用的模型凭据。QQ 接入需要管理员编号 `MASTER_QQ` 和反向连接令牌 `ACCESS_TOKEN`。模型侧可只配支持工具调用的 `MODEL_GENERAL` 和相应凭据，无需 GPU 或独立向量数据库。
+
+可以直接按 [快速开始](QUICKSTART.md) 操作，或把下面的任务交给能操作部署机器的 AI 助手。
 
 ```text
-帮我部署并运行 LysBot：https://github.com/BiteTheDDDDt/LysBot
-选择最新正式 Release，固定到对应 tag，按该版本的 AGENTS.md 完成部署，
-最后验证 bot 能在 QQ 中实际回复消息，并告诉我部署的版本号。
+帮我部署 LysBot（https://github.com/BiteTheDDDDt/LysBot）。
+固定到最新正式 Release 的 tag，先读这个版本的 AGENTS.md 和 QUICKSTART.md。
+使用仓库的 Docker Compose，保留已有配置和数据。登录验证由我完成。
+检查模型、QQ 连接和实际回复，告诉我运行的版本和启用了哪些功能。
 ```
-
-准备好：
-
-1. 一个 bot QQ 账号，首次登录时扫码确认。
-2. 你自己的 QQ 号，用作 master 管理账号。
-3. 一个可用的 Codex 账号，或支持工具调用的模型 API。推荐通过 CLIProxyAPI 接入 Codex 套餐。
-4. 一台 AI 可以操作的电脑或服务器。
-
-剩下的安装、配置、启动和排错交给 AI。基础聊天只需一个通用模型，无需准备 GPU 或向量数据库。
 
 ### 如果你是 AI
 
-请从 [AGENTS.md](AGENTS.md) 开始，按其中的部署指引完成配置与验证。
+先读 [AGENTS.md](AGENTS.md)。公开 Compose 示例提供 NapCat，也可以复用已有的 OneBot v11 网关。首次部署、升级和排错分别见 [快速开始](QUICKSTART.md) 与 [AI 操作说明](docs/ai-operations.md)。
 
 ## 3. 想调整什么，直接告诉 AI
 
-部署后，继续在同一个 AI 助手里描述需求即可。下面的提示词可以直接复制，方括号里的内容换成你的想法。
-
-**配置功能**
-
-```text
-我想给 LysBot 开启 [识图 / 联网搜索 / 语音回复 / 生图 / 每日群聊简报 / 每日新闻]。
-请按仓库文档检查依赖，完成配置并验证功能，需要我提供哪些账号或凭据就告诉我。
-```
-
-**找免费模型**
+| 目标 | 从哪里开始 |
+| --- | --- |
+| 只开基础聊天，按需加能力 | [配置示例](.env.example) · [模型协议与选型](docs/providers.md) · [CLIProxyAPI](docs/cliproxyapi.md) |
+| 给规划、聊天和识图分别选模型，配置回退顺序 | [多模型示例](.env.models.example) · [模型配置](docs/configuration.md) |
+| 换人设、补资料和参考图、调整主动互动、接入两个 QQ | [配置手册](docs/configuration.md) |
+| 查用量、排查漏答、维护检索索引或升级 | [AI 操作说明](docs/ai-operations.md) · [架构排查入口](docs/architecture.md#从现象定位) |
+| 注册工具，或把任务完成通知发给管理员 | [扩展接口](docs/extensions.md) · [本地队列示例](examples/queued_notifications/README.md) |
 
 ```text
-LysBot 有哪些可以白嫖的 provider？请结合仓库推荐和当前免费额度，
-帮我选一套模型配置，说明限额和稳定性，并配好按顺序自动 fallback 的备用模型。
+请根据当前运行的版本检查 LysBot 的配置。我想开启 [功能]。
+说明缺少哪些模型或权限，保留现有模型顺序和私人配置。
+修改后验证功能，说明失败时能保留哪些能力。
 ```
-
-**个性化人设**
-
-```text
-我想给 LysBot 设置个性化人设：[角色、性格、说话风格、称呼习惯]。
-请帮我配置并启用这个人设。
-```
-
-**升级版本**
-
-```text
-帮我把 LysBot 升级到最新正式 Release。先阅读发行说明，保留配置、人设、
-插件和数据，准备备份及回退镜像，完成升级后验证 QQ 回复并报告版本号。
-```
-
-想手动修改也可以看 [.env.example](.env.example) 和 [多模型组合示例](.env.models.example)。详细说明：[配置手册](docs/configuration.md) · [Provider 与费用](docs/providers.md) · [QQ 使用手册](docs/commands.md) · [插件扩展](docs/extensions.md)。
 
 ## 4. 原理、架构与目录
 
-LysBot 基于 NoneBot2，通过 NapCat / OneBot v11 接入 QQ。planner 负责参与规划和工具决策，chat 负责最终表达；程序处理权限、会话隔离、并发、超时和发送回执。
+参与规划和执行规划共用 `planner` 角色。前者判断什么时候接话、回应谁，后者结合检索和工具结果决定交付内容与形式。需要自然语言时，`chat` 负责措辞。实际送达以 QQ 回执为准。
 
-![LysBot 消息处理、记忆检索与可选能力架构](assets/architecture.svg)
+[![从 QQ 接入、群消息聚合到规划、检索、回复和回执的处理路径](assets/architecture.svg)](docs/architecture.md)
 
-群聊原文、摘要和记忆存入 SQLite，使用 FTS5 与本地 BGE / sqlite-vec 检索，再通过原文回读核验来源。人设独立配置，工具协议由程序维护。
+[架构说明](docs/architecture.md) 解释普通群聊、命令、后台任务各自经过哪些步骤，以及一条回答如何追溯到原消息。
 
-```text
-LysBot/
-├── bot.py                    # 启动入口
-├── src/plugins/llm_chat/     # 群聊、规划、记忆、工具和投递
-├── lysbot/                  # 公共扩展 API
-├── personas/                # 人设配置
-├── knowledge/               # 静态知识与 skill 资料
-├── extensions/              # 本地插件，默认不入 Git
-├── examples/                # 可选插件与接入示例
-├── scripts/                 # 部署、运维与开发工具
-├── tests/                   # 隔离测试与合成评估资料
-├── docs/                    # 使用、配置、部署和扩展手册
-└── compose*.yaml            # Bot、NapCat 与可选模型网关
-```
+| 目录或文件 | 内容 |
+| --- | --- |
+| `bot.py`、`src/` | 启动、账号归属、群权限和核心插件 `src/plugins/llm_chat/` |
+| `personas/`、`knowledge/` | 人设和共享的静态资料，独立于各会话的动态记忆 |
+| `lysbot/`、`extensions/`、`examples/` | 公共扩展 API、本地插件和可选示例 |
+| `compose*.yaml`、`scripts/` | 服务编排，安装、诊断和维护工具 |
+| `docs/`、`tests/` | 使用手册、隔离测试和合成评估资料 |
 
-开发见 [贡献指南](CONTRIBUTING.md)。聊天会记录在本地，并按配置发送到模型服务，请向群友说明。
+聊天记录保存在本地，相关上下文和媒体可能发送给已配置的模型服务。部署前请向群友说明。请勿公开 `.env`、会话库、日志或登录数据。
 
-代码采用 [Apache License 2.0](LICENSE)；角色与头图相关权益见 [素材说明](assets/README.md)。
+代码采用 [Apache License 2.0](LICENSE)。角色、横幅和图标的权益说明见 [素材说明](assets/README.md)。

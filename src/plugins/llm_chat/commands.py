@@ -205,29 +205,30 @@ async def handle_help(event: MessageEvent):
 
     help_text = "【聊天】\n"
     if is_group:
-        help_text += f"• 群聊需要@我或使用触发词: {', '.join(config.trigger_words)}\n"
+        help_text += "可以 @ 我、引用我或接着聊。只 @ 时，我会看上下文决定是否接话。\n"
+        if config.trigger_words:
+            help_text += f"也可以用这些词开头　{'、'.join(config.trigger_words)}\n"
     else:
-        help_text += "• 私聊直接发送消息即可\n"
+        help_text += "私聊直接发消息即可。双账号模式下请找当前值班号。\n"
 
     help_text += """
-【命令】
-/help - 显示此帮助 🔒
-/jrrp - 查询今日人品
-/dczx [主题] - 调查当前对话里的说法
-/memory - 查看本会话里与自己相关的记忆
-/model [模型名] - 切换/查看模型 🔒
-/status - 查看账号状态和模型回退
-/summary - 查看对话统计/摘要 🔒
-/usage [窗口] [global] - 查看模型用量 🔒
-/meme - 查看表情包统计 🔒
+【大家都能用】
+/status　查看账号、最近回复和模型回退
+/jrrp　查询今日人品
+/dczx [主题]　查证近期说法，也可引用消息
+/memory　查看本会话里与自己相关的记忆
 
-🔒 = 仅超级用户可用
+【仅管理员可用】
+/help　查看这份帮助
+/model [provider:model_id]　查看或切换本会话聊天模型
+/summary [detail]　查看统计，详细内容私聊发送
+/usage [24h|7d|30d|all] [global]　查看用量
+/meme　查看表情包统计
 
-【支持的模型】
+管理员由 MASTER_QQ 指定。命令须完整匹配，参数前留空格，[ ] 内可选。
 """
-
-    help_text += f"• 已配置 provider: {', '.join(model_manager.available_providers)}\n"
-    help_text += f"\n当前默认 spec: {model_manager.current_model}"
+    help_text += f"\n已配置的服务商　{'、'.join(model_manager.available_providers)}\n"
+    help_text += f"默认聊天模型　{model_manager.current_model}"
 
     await _finish_card(help_cmd, "使用帮助", help_text)
 

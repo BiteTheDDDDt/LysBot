@@ -6,4 +6,4 @@
 
 角色名称、形象及参考作品相关权益归各自权利人。Apache-2.0 代码许可证不授予第三方角色或参考图的权益；使用头图时需另行确认相应授权。
 
-`architecture.svg` 是项目架构图，与代码一同采用 Apache-2.0。README 直接引用 SVG，无需 Mermaid 渲染支持。
+[`architecture.svg`](architecture.svg) 是可直接编辑的项目架构图，与代码一同采用 Apache-2.0。[首页](../README.md) 和 [架构说明](../docs/architecture.md) 引用同一份 SVG。图内的文字、线条、几何图形和配色均在文件中定义，不依赖外链、脚本或 Mermaid。修改流程时一起检查标题、无障碍描述和图中的箭头，并在 README 实际显示宽度下复核中文是否溢出。

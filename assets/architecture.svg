@@ -1,37 +1,125 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="730" viewBox="0 0 1080 730" role="img" aria-labelledby="title desc">
-  <title id="title">LysBot 消息处理与记忆架构</title>
-  <desc id="desc">QQ 经 NapCat 接入，进行参与规划、工具执行、聊天成文、发送回执。SQLite 保存历史与记忆，FTS5 和本地 BGE 提供检索，可选模型和插件提供工具。</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="952" viewBox="0 0 1120 952" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">LysBot 从群消息到回复</title>
+  <desc id="desc">OneBot v11 事件由当前负责该群的账号接收。群消息保留原始提及、引用和来源，聚合后由 planner 判断是否参与，再按需检索或调用工具。chat 负责措辞，程序投递并记录 QQ 回执。静默或已由工具交付时可以提前结束。</desc>
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10Z" fill="#52877d"/></marker>
+    <linearGradient id="sky" x2="1" y2=".3">
+      <stop stop-color="#102f3b"/><stop offset="1" stop-color="#11575a"/>
+    </linearGradient>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6.2" refY="3.5" orient="auto-start-reverse" viewBox="0 0 7 7">
+      <path d="M0 0 7 3.5 0 7 1.4 3.5Z" fill="#257c72"/>
+    </marker>
     <style>
-      text{font-family:"Microsoft YaHei","Noto Sans CJK SC",sans-serif;fill:#24473f;text-anchor:middle;font-size:19px}
-      .sub{font-size:15px;fill:#527168}.box{fill:#fff;stroke:#acd1c6;stroke-width:1.5}.main{fill:#def2e9;stroke:#7eb9a6;stroke-width:1.5}
-      .line{fill:none;stroke:#52877d;stroke-width:2;marker-end:url(#arrow)}.both{marker-start:url(#arrow)}
+      text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC","Noto Sans CJK JP",sans-serif;fill:#173d46;font-size:20px}
+      .title{fill:#fff;font-size:34px;font-weight:700}
+      .caption{fill:#c3eee4;font-size:18px}
+      .heading{font-size:24px;font-weight:700}
+      .detail{fill:#395760;font-size:19px}
+      .hint{fill:#43636a;font-size:17px}
+      .node{fill:white;stroke:#c2d9d9;stroke-width:1.6}
+      .plan{fill:#e4f6ef;stroke:#88c7b1;stroke-width:1.6}
+      .num{fill:#fff;font-size:18px;font-weight:700;text-anchor:middle}
+      .tag{fill:#136657;font-size:17px;font-weight:700;text-anchor:middle}
+      .arrow{fill:none;stroke:#257c72;stroke-width:2.3;marker-end:url(#arrow)}
+      .wire{fill:none;stroke:#90b9b6;stroke-width:2;stroke-dasharray:5 5}
+      .side{fill:#eef3fa;stroke:#cfdbed;stroke-width:1.6}
+      .sideTitle{fill:#304e78;font-size:22px;font-weight:700}
+      .sub{fill:#314f67;font-size:18px}
     </style>
   </defs>
-  <rect width="1080" height="730" rx="20" fill="#f5faf7"/>
-  <text x="540" y="41" style="font-size:23px;font-weight:600">LysBot · 从群聊到回复</text>
-  <rect class="main" x="390" y="65" width="300" height="48" rx="12"/><text x="540" y="96">QQ</text>
-  <path class="line both" d="M540 120V142"/>
-  <rect class="main" x="390" y="150" width="300" height="60" rx="12"/><text x="540" y="177">NapCat</text><text class="sub" x="540" y="198">OneBot v11 · 消息与事件</text>
-  <path class="line" d="M540 210V240"/>
-  <rect class="main" x="390" y="240" width="300" height="60" rx="12"/><text x="540" y="276">消息接入与聚合</text>
-  <path class="line" d="M540 300V330"/>
-  <rect class="main" x="390" y="330" width="300" height="60" rx="12"/><text x="540" y="357">参与规划</text><text class="sub" x="540" y="378">是否接话、回应谁、是否等待</text>
-  <path class="line" d="M540 390V420"/>
-  <rect class="main" x="390" y="420" width="300" height="60" rx="12"/><text x="540" y="447">执行规划与工具调用</text><text class="sub" x="540" y="468">检索、核验来源、按需调用工具</text>
-  <path class="line" d="M540 480V510"/>
-  <rect class="main" x="390" y="510" width="300" height="60" rx="12"/><text x="540" y="546">聊天成文</text>
-  <path class="line" d="M540 570V600"/>
-  <rect class="main" x="390" y="600" width="300" height="60" rx="12"/><text x="540" y="627">发送与回执</text><text class="sub" x="540" y="648">权限、隔离、超时、并发、防重</text>
-  <path class="line" d="M690 630H1040V180H690"/>
-  <text class="sub" x="1018" y="396" transform="rotate(-90 1018 396)">返回 QQ · 以真实发送结果为准</text>
-  <rect class="box" x="35" y="335" width="280" height="70" rx="12"/><text x="175" y="364">SQLite 历史与记忆</text><text class="sub" x="175" y="389">原文、摘要、来源、记忆纠错</text>
-  <path class="line" d="M390 270H175V335"/>
-  <path class="line both" d="M315 370H350V450H390"/>
-  <path class="line both" d="M175 412V442"/>
-  <rect class="box" x="35" y="450" width="280" height="80" rx="12"/><text x="175" y="480">FTS5 + 本地 BGE</text><text class="sub" x="175" y="506">sqlite-vec · 关键词 / 语义检索</text>
-  <rect class="box" x="740" y="410" width="250" height="80" rx="12"/><text x="865" y="440">可选模型与插件</text><text class="sub" x="865" y="467">搜索 · 识图 · 语音 · 生图</text>
-  <path class="line both" d="M697 450H733"/>
-  <text class="sub" x="540" y="704">MODEL_GENERAL 支撑基础文本任务 · 专用能力按配置启用 · 人设独立配置</text>
+  <rect width="1120" height="952" rx="24" fill="#f5f9f9"/>
+  <path d="M0 24Q0 0 24 0H1096Q1120 0 1120 24V104H0Z" fill="url(#sky)"/>
+  <path d="m862 0 95 104h163V24q0-24-24-24Z" fill="#58a296" opacity=".13"/>
+  <path d="M1030 0 950 104h113l57-65V24q0-24-24-24Z" fill="#62c1ac" opacity=".13"/>
+  <g transform="translate(37 18)">
+    <path fill="#83e4c9" d="M7 18 31 0 58 13 61 37 33 68 0 38Z"/>
+    <path fill="#baf4db" d="M7 18 31 0 20 29Z"/>
+    <path fill="#54b9b3" d="M0 38 20 29 33 68Z"/>
+    <path fill="#358b93" d="M20 29 61 37 33 68Z"/>
+    <path fill="#d3fbe5" d="M31 0 58 13 20 29Z"/>
+    <path fill="#65cec2" d="M20 29 58 13 61 37Z"/>
+  </g>
+  <text class="title" x="125" y="64">从群消息到回复</text>
+  <text class="caption" x="1078" y="61" text-anchor="end">LysBot　/　NoneBot2　·　OneBot v11</text>
+
+  <!-- The left column follows an ordinary group turn. -->
+  <g id="ingress">
+    <rect class="node" x="32" y="126" width="556" height="108" rx="17"/>
+    <circle cx="75" cy="164" r="22" fill="#245768"/><text class="num" x="75" y="171">01</text>
+    <text class="heading" x="114" y="172">接收 QQ 事件</text>
+    <text class="detail" x="114" y="207">网关反向连接，检查账号归属和群内禁言</text>
+    <path class="wire" d="M589 180H668"/>
+    <rect class="side" x="668" y="126" width="420" height="108" rx="17"/>
+    <text class="sideTitle" x="692" y="168">单号或双号接入</text>
+    <text class="sub" x="692" y="205">共同群由值班号处理，独有群归所在账号</text>
+  </g>
+  <g id="incoming">
+    <rect class="node" x="32" y="254" width="556" height="108" rx="17"/>
+    <circle cx="75" cy="292" r="22" fill="#245768"/><text class="num" x="75" y="299">02</text>
+    <text class="heading" x="114" y="300">记录与聚合</text>
+    <text class="detail" x="114" y="335">保留原生 @、引用和图片顺序，收集补充消息</text>
+  </g>
+  <g id="participation">
+    <rect class="plan" x="32" y="382" width="556" height="108" rx="17"/>
+    <circle cx="75" cy="420" r="22" fill="#197d6a"/><text class="num" x="75" y="427">03</text>
+    <text class="heading" x="114" y="428">参与规划</text>
+    <rect fill="#c6ebdb" x="463" y="402" width="99" height="32" rx="10"/>
+    <text class="tag" x="512" y="424">planner</text>
+    <text class="detail" x="114" y="463">回应谁、等下文，还是保持安静</text>
+  </g>
+  <g id="execution">
+    <rect class="plan" x="32" y="510" width="556" height="108" rx="17"/>
+    <circle cx="75" cy="548" r="22" fill="#197d6a"/><text class="num" x="75" y="555">04</text>
+    <text class="heading" x="114" y="556">执行规划</text>
+    <rect fill="#c6ebdb" x="463" y="530" width="99" height="32" rx="10"/>
+    <text class="tag" x="512" y="552">planner</text>
+    <text class="detail" x="114" y="591">按需多轮查证，确定结论、送达对象和版式</text>
+  </g>
+  <g id="response">
+    <rect class="node" x="32" y="638" width="556" height="108" rx="17"/>
+    <circle cx="75" cy="676" r="22" fill="#245768"/><text class="num" x="75" y="683">05</text>
+    <text class="heading" x="114" y="684">生成回复文字</text>
+    <rect fill="#e8eff9" x="473" y="658" width="89" height="32" rx="10"/>
+    <text x="517" y="680" text-anchor="middle" style="font-size:17px;font-weight:700;fill:#304e78">chat</text>
+    <text class="detail" x="114" y="719">按人设表达，工具已交付时可省略这一步</text>
+  </g>
+  <g id="delivery">
+    <rect class="node" x="32" y="766" width="556" height="108" rx="17"/>
+    <circle cx="75" cy="804" r="22" fill="#245768"/><text class="num" x="75" y="811">06</text>
+    <text class="heading" x="114" y="812">发送到 QQ</text>
+    <text class="detail" x="114" y="847">原生引用与 @、文字、报告卡片或合并转发</text>
+    <rect class="side" x="668" y="766" width="420" height="108" rx="17"/>
+    <text class="sideTitle" x="692" y="808">核对回执</text>
+    <text class="sub" x="692" y="845">保存消息编号，区分已发送和结果未确认</text>
+    <path class="arrow" d="M593 820H662"/>
+  </g>
+  <g class="arrow">
+    <path d="M75 235V251"/><path d="M75 363V379"/><path d="M75 491V507"/>
+    <path d="M75 619V635"/><path d="M75 747V763"/>
+  </g>
+
+  <!-- Data and tool connections are separate from the reply path. -->
+  <g id="memory">
+    <rect class="side" x="668" y="254" width="420" height="306" rx="17"/>
+    <text class="sideTitle" x="692" y="300">会话记忆 · SQLite</text>
+    <text class="sub" x="692" y="338">原始消息、摘要、人物事实和纠正记录</text>
+    <path stroke="#c5d5e8" d="M692 365H1064"/>
+    <text class="sideTitle" x="692" y="406">近期上下文</text>
+    <text class="sub" x="692" y="442">最近发言、对话对象和本轮引用</text>
+    <path stroke="#c5d5e8" d="M692 464H1064"/>
+    <text class="sideTitle" x="692" y="501">历史检索</text>
+    <text class="sub" x="692" y="536">FTS5、可选本地向量、只读 SQL 和原文</text>
+    <path class="arrow" d="M593 307H662"/>
+    <path class="arrow" d="M663 433H594"/>
+    <path class="arrow" marker-start="url(#arrow)" d="M594 538H662"/>
+  </g>
+  <g id="tools">
+    <rect class="side" x="668" y="580" width="420" height="166" rx="17"/>
+    <text class="sideTitle" x="692" y="619">工具与扩展</text>
+    <text class="sub" x="692" y="655">共享知识、实时群资料、联网搜索</text>
+    <text class="sub" x="692" y="688">图片、语音、互动和本地插件</text>
+    <text class="hint" x="692" y="720">按配置、权限和本轮预算开放</text>
+    <path class="arrow" marker-start="url(#arrow)" d="M594 598H662"/>
+  </g>
+  <path d="M34 899H1086" stroke="#cadfdf"/>
+  <text class="hint" x="40" y="930">图示为普通群聊主流程。私聊、命令、复读和定时任务有各自入口。</text>
 </svg>
