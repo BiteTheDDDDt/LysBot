@@ -394,7 +394,9 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         other = self.event(MessageSegment.at(777) + Message("按500元算"), message_id=3, direct=False)
         manager = chat.proactive_manager
         with (
-            patch.object(chat.config, "aggregation_window", 0),
+            # A zero window can close on the same Windows clock tick as the
+            # supplement. The end of the collection interval is exclusive.
+            patch.object(chat.config, "aggregation_window", 0.05),
             patch.object(chat, "plan_chat_action", AsyncMock(return_value=chat.PlannerDecision())) as plan,
             patch.object(manager, "_recent_messages", {}),
             patch.object(manager, "add_recent_message", lambda *args, **kwargs: type(manager).add_recent_message(manager, *args, **kwargs)),

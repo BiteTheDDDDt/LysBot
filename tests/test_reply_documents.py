@@ -111,17 +111,21 @@ class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unconfirmed_card_does_not_resend_as_forward_or_record_success(self):
         self.bot.send.return_value = {}
-        with patch.object(reply_documents, "render_markdown_cards", return_value=[b"first", b"second"]):
-            with self.assertRaises(DeliveryUncertain):
-                await self.finish("A 线更快\n\n# 比较\n\n- 约 5 分钟\n\nhttps://example.test", "markdown_card")
+        with (
+            patch.object(reply_documents, "render_markdown_cards", return_value=[b"first", b"second"]),
+            self.assertRaises(DeliveryUncertain),
+        ):
+            await self.finish("A 线更快\n\n# 比较\n\n- 约 5 分钟\n\nhttps://example.test", "markdown_card")
         self.bot.send.assert_awaited_once()
         self.bot.send_group_forward_msg.assert_not_awaited()
         self.history.assert_not_awaited()
 
-    async def test_unsupported_card_preserves_copyable_body(self):
-        body = "来源 https://example.test\n\n" + "完整段落。" * 500
+    async def test_oversized_paragraph_preserves_copyable_body(self):
+        # One indivisible paragraph taller than a page, regardless of glyph widths.
+        body = "来源 https://example.test\n\n" + "\n".join(f"完整段落第 {i} 行" for i in range(1, 73))
         await self.finish("原文里还有限制条件\n\n" + body, "markdown_card")
         self.bot.send.assert_awaited_once()
+        self.bot.send_group_forward_msg.assert_awaited_once()
         self.assertEqual(self.forwarded_text(), body)
 
     async def test_unconfirmed_lead_stops_the_forward(self):

@@ -130,9 +130,15 @@ class MarkdownCardTests(unittest.TestCase):
             with self.subTest(fragment=fragment), self.assertRaises(MarkdownCardUnsupported):
                 render_markdown_card("## 不能省略附件\n\n前面内容正常\n\n" + fragment)
 
+    def test_title_over_two_lines_is_rejected(self):
+        # Setext preserves explicit line breaks even with Pillow's narrow fallback font.
+        for title in ("第一行\n第二行\n第三行\n===", "# " + "长标题" * 200):
+            with self.subTest(title=title[:12]), self.assertRaisesRegex(MarkdownCardUnsupported, "^title_height$"):
+                render_markdown_card(title)
+
     def test_no_partial_output_for_oversize_or_unsupported_structure(self):
         for text in (
-            "", "#", "标题\n\n>", "字" * 9000, "行\n" * 72, "x" * 200, "# " + "长标题" * 24,
+            "", "#", "标题\n\n>", "字" * 9000, "行\n" * 72, "x" * 400,
             "1. 一\n   - 嵌套", "A|B\n---|---\n1|2|不可丢失的列", "|".join("ABCDEF") + "\n" + "|".join(["---"] * 6),
         ):
             with self.subTest(text=text[:40]), self.assertRaises(MarkdownCardUnsupported):
