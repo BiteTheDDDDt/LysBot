@@ -557,7 +557,8 @@ async def _finish_response_turn(bot, event, user_id, group_id, *, direct, respon
             record_followup(anchor, all_text_sent=sent_turn.all_text_sent)
         history_text = _build_assistant_history_text(sent_turn.text_for_memory, sent_turn.sent_meme)
         await memory_manager.add_message(0 if group_id else user_id, "assistant", history_text, group_id,
-                                         model_spec=model_spec if sent_turn.text_for_memory else None)
+                                         model_spec=model_spec if sent_turn.text_for_memory else None,
+                                         interaction={"kind": "reply"} if not sent_turn.sent_meme else None)
     except Exception as error:
         logger.error(f"回复已发送，后续记忆记录失败: {error}")
 

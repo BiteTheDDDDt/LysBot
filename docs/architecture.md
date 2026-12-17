@@ -52,7 +52,8 @@ LysBot 在一个 NoneBot2 进程里处理会话、模型调用和后台任务。
 - **长期记忆**按群或私聊隔离。消息原文、摘要、人物事实和来源关系保存在 SQLite。纠正记忆时保留原文和变更记录。回读和统计会检查来源是否仍有效。
 - **历史检索**先用 FTS5 和 BM25 等方式找关键词候选。配置本地 BGE 并准备好工件后，可以用 ONNX Runtime 在 CPU 上计算向量，通过 sqlite-vec 召回近义内容。混合检索按各路名次融合，向量不可用时仍能查关键词和只读 SQL。见 [索引](../src/plugins/llm_chat/memory_index.py)、[检索](../src/plugins/llm_chat/retrieval.py) 和 [查询视图](../src/plugins/llm_chat/history_sql.py)。
 - **近期依据**来自 [工作上下文](../src/plugins/llm_chat/working_context.py)。追问时可先读最近任务的简短索引，按引用或执行编号展开具体依据。在有效期和上下文预算内可复用已有结果，证据过期或问题改变时再查。
-- **自己的近况**由 [记忆模块](../src/plugins/llm_chat/memory.py) 组装。它可包括当前群的禁言状态、同一人设说过的话，以及最近两天已发布的博物志中能对上原始记录的梦境意象。梦境作为创作素材单独标记。`/jrrp` 会缩小背景范围，优先使用请求者自己的发言。
+- **[角色随笔](../src/plugins/llm_chat/reflections.py)** 默认关闭。开启后，摘要模型按群分别提炼主题，通用模型只根据主题、此前随笔和人设写作。同一人设在各群可参考成品，私聊不参与。随笔单独保存在 SQLite 的 `persona_reflections` 表，聊天历史和 SQL 查询仍按会话隔离。见[配置与开销](configuration.md#角色随笔)。
+- **自己的近况**由 [记忆模块](../src/plugins/llm_chat/memory.py) 组装。普通群聊可参考随笔、本群禁言状态和近两天本群已发布的封面梦境意象。梦境可以独立生成，也可以与随笔互相启发，两者都只作创作素材。`/jrrp` 保留实时群状态，优先参考请求者自己的发言。
 
 ## 版式和回执
 

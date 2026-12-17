@@ -14,6 +14,7 @@ class Config(BaseModel):
         "skill（部署者提供的任务方法、适用条件与步骤）。"
     )
     enable_model_card: bool = False
+    enable_reflections: bool = False  # 同一人设在不同群里延续角色随笔，需部署者明确开启
 
     # API密钥
     deepseek_api_key: str = ""

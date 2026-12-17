@@ -58,7 +58,7 @@ class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.forwarded_text(), body)
         self.window.assert_called_once()
         self.assertEqual(self.window.call_args.kwargs["message_ids"], [61, 62])
-        self.history.assert_awaited_once_with(0, "assistant", lead + "\n" + body, 7, model_spec="openai:test")
+        self.history.assert_awaited_once_with(0, "assistant", lead + "\n" + body, 7, model_spec="openai:test", interaction={"kind": "reply"})
 
     async def test_card_preserves_markdown_and_records_text_instead_of_image(self):
         body = "# 线路对比\n\n- **A 线** 快十分钟"
@@ -72,7 +72,7 @@ class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outer.extract_plain_text().strip(), "赶时间就走 A 线")
         self.bot.send_group_forward_msg.assert_not_awaited()
         self.assertEqual(self.window.call_args.kwargs["message_ids"], [61])
-        self.history.assert_awaited_once_with(0, "assistant", answer, 7, model_spec="openai:test")
+        self.history.assert_awaited_once_with(0, "assistant", answer, 7, model_spec="openai:test", interaction={"kind": "reply"})
 
     async def test_report_pages_share_one_receipt_with_clickable_sources_outside(self):
         first = "https://example.test/a_(b)?a=1&b=2"
@@ -90,7 +90,7 @@ class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outer.extract_plain_text().strip(), lead + outer[-1].data["text"])
         self.bot.send_group_forward_msg.assert_not_awaited()
         self.assertEqual(self.window.call_args.kwargs["message_ids"], [61])
-        self.history.assert_awaited_once_with(0, "assistant", answer, 7, model_spec="openai:test")
+        self.history.assert_awaited_once_with(0, "assistant", answer, 7, model_spec="openai:test", interaction={"kind": "reply"})
 
     async def test_source_section_preserves_link_targets_and_renders(self):
         first = "https://example.test/a（版本）"
@@ -140,7 +140,7 @@ class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
         await self.finish("A 线快一些\n\n完整时刻表")
         self.bot.send.assert_awaited_once()
         self.bot.send_group_forward_msg.assert_awaited_once()
-        self.history.assert_awaited_once_with(0, "assistant", "A 线快一些", 7, model_spec="openai:test")
+        self.history.assert_awaited_once_with(0, "assistant", "A 线快一些", 7, model_spec="openai:test", interaction={"kind": "reply"})
         self.assertEqual(self.window.call_args.kwargs["message_ids"], [61])
         self.assertFalse(self.trace.record_turn.call_args.args[1].all_text_sent)
 

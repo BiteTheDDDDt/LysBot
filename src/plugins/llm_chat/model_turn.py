@@ -210,7 +210,9 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     # A fresh personal reading has its own source material. Preserve the live account state,
     # but don't seed either model with the bot's old remarks or an unrelated conversation.
     standalone = policy is not None and policy.scene == "jrrp"
-    own = await memory_manager.self_context(session_id, live_only=standalone or not runner.memory_path) if session_id else ""
+    own = await memory_manager.self_context(
+        session_id, live_only=standalone or not runner.memory_path, query=request.content if request else "",
+    ) if session_id else ""
     if own:
         planning_messages.append(Message(role="user", is_reference=True, content=own, context_section="self"))
     if timeline:

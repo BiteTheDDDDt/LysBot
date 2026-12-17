@@ -222,7 +222,8 @@ class BriefingDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_daily_run_sends_one_composite_and_cleans_temp_file_even_without_portrait(self):
         raw = BytesIO()
         Image.new("RGB", (1536, 1024), (255, 0, 0)).save(raw, format="PNG")
-        for success in (True, False):
+        motif = "显卡风扇转成了两朵向日葵"
+        for success, note in ((True, ""), (False, "我最近想养些会追着光跑的植物。")):
             bot = SimpleNamespace(
                 self_id="999",
                 get_group_list=AsyncMock(return_value=[{"group_id": 123, "group_name": "测试群"}]),
@@ -232,32 +233,45 @@ class BriefingDeliveryTests(unittest.IsolatedAsyncioTestCase):
                                   source_id=101, content="显卡评测还要亲自跑一遍")
             result = SimpleNamespace(image_bytes=raw.getvalue(), model_spec="openai:image")
             generator = AsyncMock(return_value=result) if success else AsyncMock(side_effect=RuntimeError("quota"))
+            memory = SimpleNamespace(
+                _db_path=Path(self.outbox_temp.name) / f"{success}.db",
+                has_published_briefing_for_date=AsyncMock(return_value=False),
+                get_digest_messages=AsyncMock(return_value=([msg], 1000)),
+                reflection_context=AsyncMock(return_value=note),
+                briefing_activity=AsyncMock(return_value=activity_fixture()),
+                add_message=AsyncMock(return_value=SimpleNamespace(source_id=202)),
+                save_published_briefing=AsyncMock(),
+            )
             with (
                 tempfile.TemporaryDirectory() as directory,
                 patch.object(briefing, "BRIEFING_IMAGE_DIR", Path(directory)),
-                patch.object(briefing.memory_manager, "_db_path", Path(self.outbox_temp.name) / f"{success}.db"),
+                patch.object(briefing, "memory_manager", memory),
                 patch.object(briefing, "get_bots", return_value={"bot": bot}),
                 patch.object(briefing, "ensure_send_allowed"),
                 patch.object(briefing, "hour", 0),
                 patch.object(briefing, "minute", 0),
                 patch.object(briefing.config, "enable_daily_briefing", True),
                 patch.object(briefing.config, "briefing_enable_portrait", True),
-                patch.object(briefing.memory_manager, "has_published_briefing_for_date", AsyncMock(return_value=False)),
-                patch.object(briefing.memory_manager, "get_digest_messages", AsyncMock(return_value=([msg], 1000))),
-                patch.object(briefing.memory_manager, "briefing_activity", AsyncMock(return_value=activity_fixture())) as activity,
                 patch.object(briefing, "fetch_leader_avatars", AsyncMock(return_value={42: b"invalid avatar"})),
                 patch.object(briefing.model_manager, "chat", AsyncMock(return_value=json.dumps({
-                    "topics": ["显卡评测"], "portrait_prompt": "群友围着显卡讨论",
+                    "topics": ["显卡评测"], "portrait_prompt": "群友围着显卡讨论", "dream_motif": motif,
                     "active_members": [{"user_id": 42, "personality_tag": "原文质检员", "comment": "结论不算数，跑过再签字。", "source_ids": [101]}],
                 }, ensure_ascii=False))) as model,
                 patch.object(briefing.usage_db, "query_session", AsyncMock(return_value={})) as usage,
                 patch.object(briefing, "generate_image", generator),
-                patch.object(briefing, "record_briefing_memory", AsyncMock()) as record,
                 patch.object(briefing.asyncio, "sleep", AsyncMock()),
             ):
                 await briefing._send_daily_briefing_impl(now=datetime(2026, 10, 13, 2, 0))
                 model.assert_awaited_once()
                 prompt = model.await_args.args[0][-1].content
+                memory.reflection_context.assert_awaited_once_with("group_123", before="2026-10-13T00:00:00")
+                saved_card = memory.save_published_briefing.await_args.args[1]
+                self.assertIn(motif, generator.await_args_list[0].args[0])
+                if note:
+                    self.assertIn(note, prompt)
+                    self.assertNotIn(note, json.dumps(saved_card, ensure_ascii=False))
+                else:
+                    self.assertNotIn("【角色随笔", prompt)
                 self.assertIn("#101", prompt)
                 self.assertIn("user_id=42", prompt)
                 self.assertIn("今日群友画像", prompt)
@@ -266,8 +280,14 @@ class BriefingDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("DeepSeek·大肥鱼", prompt)
                 self.assertIn("从当天的具体言行提炼人物特质", prompt)
                 self.assertIn("不限类别", prompt)
-                saved_card = record.await_args.args[1]
-                activity.assert_awaited_once_with("group_123", datetime(2026, 10, 13))
+                if success:
+                    self.assertEqual(saved_card["dream_source_id"], 202)
+                    self.assertEqual(saved_card["dream_persona"], briefing.config.persona_file)
+                    self.assertIn(motif, memory.add_message.await_args.args[2])
+                else:
+                    self.assertNotIn("dream_source_id", saved_card)
+                    self.assertNotIn(motif, memory.add_message.await_args.args[2])
+                memory.briefing_activity.assert_awaited_once_with("group_123", datetime(2026, 10, 13))
                 self.assertEqual(saved_card["activity_days"], activity_fixture())
                 self.assertNotIn("热门话题", briefing.build_briefing_text(saved_card))
                 self.assertEqual(saved_card["active_members"][0]["name"], "群友甲")
@@ -282,7 +302,7 @@ class BriefingDeliveryTests(unittest.IsolatedAsyncioTestCase):
                     colors = image.convert("RGB").getcolors(image.width * image.height)
                     has_portrait = any(color == (255, 0, 0) for _, color in colors)
                 self.assertEqual(has_portrait, success)
-                self.assertEqual(record.await_args.args[1]["portrait_status"], "generated" if success else "failed")
+                self.assertEqual(saved_card["portrait_status"], "generated" if success else "failed")
                 self.assertEqual(list(Path(directory).iterdir()), [])
 
     async def test_recovery_defers_generation_and_never_regenerates_a_delivered_briefing(self):

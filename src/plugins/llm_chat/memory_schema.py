@@ -105,7 +105,16 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
     for field in ("self_persona", "self_quote", "interaction_json"):
         if field not in message_detail_columns:
             await db.execute(f"ALTER TABLE messages_detail ADD COLUMN {field} TEXT")
-    await db.execute("CREATE INDEX IF NOT EXISTS idx_self_quotes ON messages_detail(session_id,self_persona,id DESC) WHERE self_quote IS NOT NULL")
+    # Legacy self_quote stays on existing databases for rollback. Never import it as a journal.
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS persona_reflections (
+            persona TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            note TEXT NOT NULL,
+            sources_json TEXT NOT NULL,
+            PRIMARY KEY (persona, created_at)
+        )
+    """)
     # 元数据 kv 表（迁移标记等）
     await db.execute("""
         CREATE TABLE IF NOT EXISTS kv_meta (

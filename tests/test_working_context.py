@@ -64,21 +64,22 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         finally:
             followups.windows.pop(7, None)
 
-    async def test_jrrp_omits_old_self_quote_and_unrelated_turn_without_erasing_either(self):
+    async def test_jrrp_omits_journal_and_unrelated_turn_without_erasing_either(self):
         from src.plugins.llm_chat import memory
         from src.plugins.llm_chat.reply_policy import ReplyPolicy
 
         await self.save()
+        from datetime import datetime
         await self.db.execute(
-            "INSERT INTO messages_detail(session_id,role,content,self_quote,self_persona,timestamp) "
-            "VALUES('group_7','assistant',?,?,?,'2026-12-01T10:00:00')",
-            ("我给旧车站起名叫风铃", "我给旧车站起名叫风铃", config.persona_file),
+            "INSERT INTO persona_reflections VALUES(?,?,?,?)",
+            (config.persona_file, datetime.now().isoformat(), "我想给旧车站起个名字", "{}"),
         )
         await self.db.commit()
         manager = models.ModelManager()
         for scene in ("jrrp", "chat"):
             with (
                 self.subTest(scene=scene),
+                patch.object(config, "enable_reflections", True),
                 patch.object(agent_runner, "_runtime_path", self.manager._db_path),
                 patch.object(memory, "memory_manager", self.manager),
                 patch.object(manager, "_chat_impl", return_value=models.ChatResponse("好的")) as call,
@@ -118,28 +119,21 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         found = await HistorySearch(self.manager._db_path).read("group_7", ids=["h:0:messages:1"])
         self.item = found["items"][0]
 
-    async def test_self_quotes_survive_change_of_listener_and_opinion(self):
+    async def test_legacy_quote_candidates_never_become_journal_entries(self):
         from unittest.mock import AsyncMock
-
         from src.plugins.llm_chat import memory
-        sid = "group_7"
+
         with patch.object(config, "summary_threshold", 2), patch.object(config, "max_history_messages", 1), patch.object(
             memory.model_manager, "chat", AsyncMock(return_value='{"summary":"起站名","memory_candidates":[],"self_candidates":[1,2]}')
-        ):
-            await self.manager.add_message(101, "assistant", "我选空站", 7, model_spec="test:a", timestamp="2026-12-01T12:00:00")
+        ) as call, patch.object(config, "enable_reflections", True):
+            await self.manager.add_message(101, "assistant", "我选空站", 7, model_spec="test:a")
             await self.manager.add_message(202, "user", "我更喜欢末铃", 7, sender_id=202)
-            await self.manager.add_message(202, "assistant", "听了你的故事，我改投末铃", 7, model_spec="test:b", timestamp="2026-12-02T12:00:00")
-            await self.manager._compress_history(sid)
-            await self.manager.add_message(303, "user", "最后投哪个", 7, sender_id=303)
-            await self.manager.add_message(303, "user", "昨天呢", 7, sender_id=303)
-            await self.manager._compress_history(sid)
-        notes = await self.manager.self_perspective(sid)
-        self.assertLess(notes.index("我选空站"), notes.index("我改投末铃"))
-        self.assertNotIn("我更喜欢", notes)
-        self.assertNotIn("改投", await self.manager.self_perspective(sid, before="2026-12-02"))
-        self.assertFalse(await self.manager.self_perspective("group_8"))
-        with patch.object(config, "persona_file", "another.toml"):
-            self.assertFalse(await self.manager.self_perspective(sid))
+            await self.manager.add_message(202, "assistant", "我改投末铃", 7, model_spec="test:b")
+            await self.manager._compress_history("group_7")
+            self.assertNotIn("self_candidates", call.await_args.args[0][0].content)
+            self.assertFalse(await self.manager.self_context("group_7"))
+            async with self.db.execute("SELECT count(*) FROM messages_detail WHERE self_quote IS NOT NULL") as cur:
+                self.assertEqual((await cur.fetchone())[0], 0)
 
     async def test_mute_experience_is_group_local_and_reaches_both_planners_and_chat_once(self):
         from unittest.mock import AsyncMock

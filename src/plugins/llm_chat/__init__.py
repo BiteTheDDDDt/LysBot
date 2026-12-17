@@ -33,6 +33,7 @@ from .events import *
 from .briefing import *
 from .news_broadcast import *
 from .idle_memes import *
+from . import reflections as _reflections
 
 
 # ---- 资源清理：关闭 db / OpenAI 客户端，缓解 Ctrl+C 关停卡死 ----

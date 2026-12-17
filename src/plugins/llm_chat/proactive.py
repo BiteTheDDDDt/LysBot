@@ -591,7 +591,11 @@ class ProactiveManager:
                         history_text = "\n".join(
                             part for part in [meme_memory, sent_turn.text_for_memory] if part
                         )
-                        await memory_manager.add_message(0, "assistant", history_text, group_id, model_spec=getattr(response, "model_spec", None) if sent_turn.text_for_memory else None)
+                        await memory_manager.add_message(
+                            0, "assistant", history_text, group_id,
+                            model_spec=getattr(response, "model_spec", None) if sent_turn.text_for_memory else None,
+                            interaction={"kind": "reply"} if not sent_turn.sent_meme else None,
+                        )
                         return True
                     trace.finish("failed", run_id=run_id)
                     return poke_sent
