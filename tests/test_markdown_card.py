@@ -3,7 +3,7 @@ from io import BytesIO
 from unittest.mock import patch
 
 import nonebot
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 nonebot.init()
 
@@ -77,7 +77,14 @@ class MarkdownCardTests(unittest.TestCase):
 
     def test_report_without_heading_keeps_lines_and_does_not_crop_after_sixteen(self):
         source = "\r\n".join(f"记录 {item}" for item in range(1, 21))
-        _, drawn = self._render_with_text(source)
+        measure = ImageFont.FreeTypeFont.getlength
+
+        def measure_glyphs(font, text, *args, **kwargs):
+            self.assertNotIn("\n", text)
+            return measure(font, text, *args, **kwargs)
+
+        with patch.object(ImageFont.FreeTypeFont, "getlength", measure_glyphs):
+            _, drawn = self._render_with_text(source)
         self.assertEqual(drawn, source.splitlines())
 
     def test_rankings_fit_one_sheet_with_a_wide_name_column(self):

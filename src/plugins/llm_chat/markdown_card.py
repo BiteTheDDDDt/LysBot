@@ -81,7 +81,8 @@ def _lines(node, size, width, bold=False):
     for text, strong in _runs(node, bold):
         font = _get_font(size, strong)
         for word in _WORD.findall(text):
-            length = font.getlength(word)
+            # A line break has no advance. Some RAQM builds reject it as a glyph.
+            length = 0 if word == "\n" else font.getlength(word)
             if length > width:
                 raise MarkdownCardUnsupported("unbreakable_word")
             if word == "\n" or used + length > width:
@@ -128,7 +129,7 @@ def _column_widths(rows):
     for index, row in enumerate(rows):
         for col, cell in enumerate(row.children):
             lengths = [_get_font(29, strong).getlength(word)
-                       for text, strong in _runs(cell, bold=not index) for word in _WORD.findall(text)]
+                       for text, strong in _runs(cell, bold=not index) for word in _WORD.findall(text) if word != "\n"]
             minimum[col] = max(minimum[col], ceil(max(lengths, default=0)) + 32)
             preferred[col] = max(preferred[col], ceil(sum(lengths)) + 32)
     if sum(minimum) > _WIDTH:

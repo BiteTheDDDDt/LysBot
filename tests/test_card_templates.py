@@ -13,7 +13,9 @@ nonebot.init()
 
 from src.plugins.llm_chat.card_templates import build_card, render_card, usage_models
 from src.plugins.llm_chat.briefing_activity import render_activity_chart
-from src.plugins.llm_chat.card_renderer import CARD_BODY_WIDTH, render_command_pages, rounded_mask, save_card_image
+from src.plugins.llm_chat.card_renderer import (
+    CARD_BODY_WIDTH, _clamp_wrapped_lines, render_command_pages, rounded_mask, save_card_image,
+)
 from src.plugins.llm_chat import commands
 
 
@@ -120,6 +122,11 @@ class CardTemplateTests(unittest.TestCase):
         self.assertEqual(document.blocks[0].heading, "已撤回")
         self.assertEqual(document.blocks[1].heading, "转述")
         self.assertIn("人工纠正：记错人", document.blocks[1].metadata)
+
+    def test_ellipsis_can_replace_several_narrow_glyphs(self):
+        font = SimpleNamespace(getbbox=lambda text: (0, 0, len(text.replace("…", "...")), 1))
+        self.assertEqual(_clamp_wrapped_lines(["iiiiii", "more"], 1, font, 6), ["iii…"])
+        self.assertEqual(_clamp_wrapped_lines(["ii", "more"], 1, font, 6), ["ii…"])
 
     def test_long_model_name_and_mixed_news_headings_stay_inside_canvas(self):
         original = ImageDraw.ImageDraw.text

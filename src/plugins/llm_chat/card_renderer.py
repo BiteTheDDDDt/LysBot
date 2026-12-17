@@ -44,7 +44,9 @@ def render_document(document: CardDocument) -> Image.Image:
     text_left, text_width = left + PANEL_INSET, CARD_BODY_WIDTH
 
     def lines(text, size, width, maximum, bold=False):
-        return _clamp_wrapped_lines(wrap_card_text(str(text)[:6000], _get_font(size, bold), width, measure), maximum)
+        font = _get_font(size, bold)
+        wrapped = wrap_card_text(str(text)[:6000], font, width, measure)
+        return _clamp_wrapped_lines(wrapped, maximum, font, width)
 
     labels = lines(document.label, 20, content_width, 2)
     titles = lines(document.title, 48, content_width, 3, True)
@@ -381,13 +383,16 @@ def _draw_accent_rule(image: Image.Image, y: int) -> None:
     ImageDraw.Draw(image).line((x + 240, y + 2, SVG_WIDTH - x, y + 2), fill=(211, 227, 218))
 
 
-def _clamp_wrapped_lines(lines: list[str], max_lines: int) -> list[str]:
+def _clamp_wrapped_lines(lines: list[str], max_lines: int, font, width: int) -> list[str]:
     """限制卡片中的文字行数，并在截断时添加省略号。"""
     if len(lines) <= max_lines:
         return lines
     clamped = lines[:max_lines]
     last = clamped[-1].rstrip()
-    clamped[-1] = (last[:-1] if len(last) > 1 else last) + "…"
+    # The ellipsis can be wider than several narrow Latin characters.
+    while last and font.getbbox(last + "…")[2] > width:
+        last = last[:-1].rstrip()
+    clamped[-1] = last + "…"
     return clamped
 
 
