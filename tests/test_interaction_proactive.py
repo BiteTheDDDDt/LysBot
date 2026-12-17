@@ -38,6 +38,63 @@ class ProactiveDecisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("冷却", skipped["reason"])
         self.plan.assert_awaited_once()
 
+    async def test_unconfirmed_repeat_never_records_a_reply_or_retries(self):
+        self.manager.set_planner_cooldown(517)
+        before = self.manager.planner_cooldowns.copy()
+        for result in ({}, TimeoutError("lost acknowledgement")):
+            self.bot.send_group_msg.reset_mock()
+            self.bot.send_group_msg.side_effect = [result]
+            with (
+                patch.object(proactive, "plan_repeat", AsyncMock(return_value=PlannerDecision(action="repeat"))),
+                patch.object(proactive.repeat_manager, "mark_attempted") as mark,
+            ):
+                sent = await self.manager.try_proactive(self.bot, 517, "好耶", 42, source_id=81, repeat_candidate="好耶")
+            self.assertFalse(sent)
+            mark.assert_called_once_with(517)
+            self.bot.send_group_msg.assert_awaited_once()
+            decision = self.record.await_args.args[-1]
+            self.assertEqual((decision["trigger"], decision["action"], decision["delivery"]),
+                             ("repeat", "repeat", "unconfirmed"))
+            self.assertNotIn("message_ids", decision)
+            self.assertNotIn("sent_parts", decision)
+            self.assertFalse(self.manager.is_on_cooldown(517))
+            self.assertEqual(self.manager.planner_cooldowns, before)
+            proactive.memory_manager.add_message.assert_not_awaited()
+            self.plan.assert_not_awaited()
+
+    async def test_repeat_silent_and_failure_do_not_fall_through_to_chat(self):
+        choices = [PlannerDecision(action="silent"), ValueError("invalid action")]
+        with patch.object(proactive, "plan_repeat", AsyncMock(side_effect=choices)):
+            for delivery in ("silent", "failed"):
+                sent = await self.manager.try_proactive(self.bot, 517, "好耶", 42, source_id=81, repeat_candidate="好耶")
+                self.assertFalse(sent)
+                self.assertEqual(self.record.await_args.args[-1]["delivery"], delivery)
+        self.bot.send_group_msg.assert_not_awaited()
+        self.plan.assert_not_awaited()
+        self.assertFalse(self.manager.planner_cooldowns)
+
+    async def test_repeat_respects_delivery_cooldown_and_wait(self):
+        self.manager.set_cooldown(517)
+        with patch.object(proactive, "plan_repeat", AsyncMock()) as plan:
+            self.assertFalse(await self.manager.try_proactive(self.bot, 517, "好耶", 42, repeat_candidate="好耶"))
+            self.manager.cooldowns.clear()
+            self.manager._wait_tasks[517] = object()
+            self.assertFalse(await self.manager.try_proactive(self.bot, 517, "好耶", 42, repeat_candidate="好耶"))
+        plan.assert_not_awaited()
+        self.plan.assert_not_awaited()
+
+    async def test_expired_repeat_is_not_sent_after_a_slow_plan(self):
+        clock = SimpleNamespace(time=lambda: 1000, monotonic=lambda: 1000)
+
+        async def late(**kwargs):
+            clock.monotonic = lambda: 1061
+            return PlannerDecision(action="repeat")
+
+        with patch.object(proactive, "time", clock), patch.object(proactive, "plan_repeat", late):
+            self.assertFalse(await self.manager.try_proactive(self.bot, 517, "好耶", 42, source_id=81, repeat_candidate="好耶"))
+        self.bot.send_group_msg.assert_not_awaited()
+        self.assertEqual(self.record.await_args.args[-1]["delivery"], "skipped")
+
     async def test_wait_is_only_pending_when_a_replan_was_scheduled(self):
         self.plan.return_value = PlannerDecision(action="wait", wait_seconds=10)
         with patch.object(self.manager, "_schedule_wait_replan", return_value=True) as schedule:

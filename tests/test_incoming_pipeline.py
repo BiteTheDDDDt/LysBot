@@ -95,6 +95,53 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         ) as cursor:
             return json.loads((await cursor.fetchone())[0])
 
+    async def test_repeat_counter_only_sees_ordinary_plain_text(self):
+        with patch.object(chat.repeat_manager, "is_candidate", return_value=False) as candidate:
+            for i, (content, direct) in enumerate((
+                ("好耶", True),
+                (MessageSegment.at(321) + "好耶", False),
+                (MessageSegment.face(14) + "好耶", False),
+                ("好耶", False),
+            ), start=1):
+                await chat.record_group_message(self.bot, self.event(content, message_id=i, direct=direct))
+            candidate.assert_called_once_with(self.group_id, "好耶", 123)
+
+    async def test_three_speakers_form_one_wave_despite_a_silent_ordinary_check(self):
+        from src.plugins.llm_chat import planner, proactive, repeat
+
+        manager, detector = proactive.ProactiveManager(), repeat.RepeatManager()
+        self.bot.self_id = "999"
+        self.bot.send_group_msg = AsyncMock(return_value={"message_id": -77})
+        events = []
+        with (
+            patch.object(chat.config, "enable_group_repeat", True),
+            patch.object(chat.config, "enable_proactive", True),
+            patch.object(chat, "proactive_manager", manager),
+            patch.object(chat, "repeat_manager", detector),
+            patch.object(proactive, "repeat_manager", detector),
+            patch.object(proactive, "memory_manager", self.manager),
+            patch.object(proactive, "plan_chat_action", AsyncMock(return_value=planner.PlannerDecision(action="silent"))) as normal,
+            patch.object(planner.model_manager, "chat", AsyncMock(return_value='{"action":"repeat"}')) as plan,
+        ):
+            for i, uid in enumerate((101, 101, 102, 103, 104, 105, 106), start=1):
+                event = self.event("好耶", message_id=i, direct=False)
+                event.user_id = event.sender.user_id = uid
+                events.append(event)
+                await chat.record_group_message(self.bot, event)
+                if i == 1:
+                    cooldown = manager.planner_cooldowns.copy()
+                if i < 4:
+                    plan.assert_not_awaited()
+        normal.assert_awaited_once()
+        plan.assert_awaited_once()
+        self.assertEqual(plan.await_args.kwargs["caller"], "planner:repeat")
+        self.assertEqual(manager.planner_cooldowns, cooldown)
+        self.bot.send_group_msg.assert_awaited_once_with(group_id=self.group_id, message=MessageSegment.text("好耶"))
+        decision = (await self.interaction_for(events[3]))["decision"]
+        self.assertEqual((decision["trigger"], decision["delivery"], decision["message_ids"]),
+                         ("repeat", "sent", [-77]))
+        self.assertEqual(sum(row[1] == "好耶" for row in await self.rows()), 1)
+
     async def test_native_at_survives_adapter_cleanup_and_silence_without_an_agent_run(self):
         from nonebot.adapters.onebot.v11.bot import _check_at_me
         from nonebot.adapters.onebot.v11.event import GroupMessageEvent

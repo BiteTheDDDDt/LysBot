@@ -1,79 +1,59 @@
-"""群复读检测管理器"""
+"""Detect one repeat opportunity per group and uninterrupted run of equal text."""
 from __future__ import annotations
 
-import random
-from collections import defaultdict, deque
-from time import time
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from time import monotonic
 
 from .config import config
 
-# Internal repeat tuning; not operator-facing settings.
 WINDOW_SECONDS = 60
-MIN_COUNT = 3
-BASE_PROBABILITY = 0.3
-PROBABILITY_INCREMENT = 0.2
+MIN_SPEAKERS = 3
 COOLDOWN_SECONDS = 600
 
 
-class RepeatManager:
-    """群复读检测管理器"""
+@dataclass
+class _Wave:
+    last_seen: float
+    speakers: dict[int, float] = field(default_factory=dict)
+    checked: bool = False
 
+
+class RepeatManager:
     def __init__(self) -> None:
-        self._group_windows: dict[int, deque[tuple[float, str]]] = {}
-        self._group_counts: dict[int, dict[str, int]] = {}
+        self._waves: OrderedDict[tuple[int, str], _Wave] = OrderedDict()
         self._group_cooldown_until: dict[int, float] = {}
 
-    def _ensure_group(self, group_id: int) -> None:
-        if group_id not in self._group_windows:
-            self._group_windows[group_id] = deque()
-            self._group_counts[group_id] = defaultdict(int)
-
-    def _cleanup(self, group_id: int, now: float, window: int) -> None:
-        window_queue = self._group_windows[group_id]
-        counts = self._group_counts[group_id]
-        while window_queue and now - window_queue[0][0] > window:
-            _, text = window_queue.popleft()
-            counts[text] -= 1
-            if counts[text] <= 0:
-                counts.pop(text, None)
-
-    def _calc_probability(self, count: int) -> float:
-        """根据重复次数计算复读概率
-
-        达到 MIN_COUNT 时使用 BASE_PROBABILITY，之后每多重复一次增加
-        PROBABILITY_INCREMENT，上限为 1.0。
-        """
-        extra = count - MIN_COUNT
-        prob = BASE_PROBABILITY + extra * PROBABILITY_INCREMENT
-        return min(prob, 1.0)
-
-    def is_candidate(self, group_id: int, text: str) -> bool:
-        """Record a message and sample a repeat opportunity for the planner."""
-        if not config.enable_group_repeat:
-            return False
-
+    def is_candidate(self, group_id: int, text: str, user_id: int) -> bool:
+        """Qualify on distinct recent speakers, then wait for a full gap before rearming."""
         cleaned = text.strip()
-        if not cleaned:
+        if not config.enable_group_repeat or not cleaned or not user_id:
             return False
 
-        now = time()
-        cooldown_until = self._group_cooldown_until.get(group_id, 0)
-        if now < cooldown_until:
+        now = monotonic()
+        cutoff = now - WINDOW_SECONDS
+        # Keep last-seen order, including for a group that has since gone quiet.
+        while self._waves and next(iter(self._waves.values())).last_seen < cutoff:
+            self._waves.popitem(last=False)
+
+        key = group_id, cleaned
+        wave = self._waves.pop(key, None) or _Wave(now)
+        wave.last_seen = now
+        self._waves[key] = wave
+        if wave.checked:
             return False
 
-        self._ensure_group(group_id)
-        self._cleanup(group_id, now, WINDOW_SECONDS)
+        wave.speakers = {uid: at for uid, at in wave.speakers.items() if at >= cutoff}
+        wave.speakers[user_id] = now
+        if len(wave.speakers) < MIN_SPEAKERS:
+            return False
 
-        window_queue = self._group_windows[group_id]
-        counts = self._group_counts[group_id]
-        window_queue.append((now, cleaned))
-        counts[cleaned] += 1
-
-        count = counts[cleaned]
-        return count >= MIN_COUNT and random.random() < self._calc_probability(count)
+        # Consume the wave even during cooldown or if the planner stays silent.
+        wave.checked = True
+        return now >= self._group_cooldown_until.get(group_id, 0)
 
     def mark_attempted(self, group_id: int) -> None:
-        self._group_cooldown_until[group_id] = time() + COOLDOWN_SECONDS
+        self._group_cooldown_until[group_id] = monotonic() + COOLDOWN_SECONDS
 
 
 repeat_manager = RepeatManager()

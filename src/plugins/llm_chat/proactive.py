@@ -12,10 +12,11 @@ from .memory import memory_manager
 from .interaction import DecisionTrace, end_wait, track_decision
 from .config import config
 from .utils import clean_response
-from .repeat import repeat_manager
+from .delivery import deliver_once
+from .repeat import WINDOW_SECONDS as REPEAT_WINDOW_SECONDS, repeat_manager
 from .context_builder import build_context_messages
 from .reply_policy import PROACTIVE_REPLY, constrain_plan, finalize_reply_text, select_reply_policy
-from .planner import PlannerDecision, execute_planned_side_effect, plan_chat_action
+from .planner import PlannerDecision, execute_planned_side_effect, plan_chat_action, plan_repeat
 from .qq_addressing import MessageTarget
 from .turns import is_meme_only, make_turn_sender, prepare_planned_meme, send_response_turn
 from .conversation import ensure_send_allowed, serialized_turn
@@ -281,6 +282,8 @@ class ProactiveManager:
         source_ids = (source_id,) if source_id is not None else ()
         # The serialized background turn can also be skipped before its body runs.
         async with track_decision(f"group_{group_id}", source_ids, mode="proactive") as trace:
+            if repeat_candidate:
+                trace.data["trigger"] = "repeat"
             trace.skip("会话正忙或暂不可用")
             return await self._try_proactive(
                 bot, group_id, message, user_id, trace=trace,
@@ -289,6 +292,40 @@ class ProactiveManager:
                 _deferred=_deferred, _wait_started_at=_wait_started_at, _wait_replans=_wait_replans,
                 repeat_candidate=repeat_candidate,
             )
+
+    async def _try_repeat(self, bot: Bot, group_id: int, text: str, trace: DecisionTrace) -> bool:
+        started = time.monotonic()
+        nearby = self.get_recent_messages_text(group_id, REPEAT_WINDOW_SECONDS, exclude_ids=trace.source_ids)
+        try:
+            decision = await plan_repeat(group_id=group_id, text=text, recent_context=nearby[-400:])
+        except Exception:
+            trace.plan(None)
+            return False
+        trace.plan(decision)
+        if decision.action != "repeat":
+            return False
+        if time.monotonic() - started > REPEAT_WINDOW_SECONDS:
+            trace.skip("复读窗口已结束")
+            return False
+
+        async def send():
+            ensure_send_allowed(group_id)
+            repeat_manager.mark_attempted(group_id)
+            return await bot.send_group_msg(group_id=group_id, message=MessageSegment.text(text))
+
+        try:
+            status, receipt = await deliver_once(send, session_id=trace.session_id)
+        except Exception as error:
+            logger.warning(f"[复读] 发送失败 group={group_id} type={type(error).__name__}")
+            trace.finish("failed")
+            return False
+        if status != "sent":
+            trace.finish(status)
+            return False
+        trace.sent(message_ids=(receipt["message_id"],), text=True)
+        self.set_cooldown(group_id)
+        await memory_manager.add_message(0, "assistant", text, group_id)
+        return True
 
     @serialized_turn(lambda self, bot, group_id, *args, **kwargs: f"group_{group_id}", background=True)
     async def _try_proactive(
@@ -325,6 +362,10 @@ class ProactiveManager:
         if not _deferred and group_id in self._wait_tasks:
             trace.skip("已有主动发言在等待重规划")
             return False
+        # A wave lasts a minute. Never spend or reset the ordinary 30-minute
+        # planning interval or advance the unread cursor for a repeat decision.
+        if repeat_candidate:
+            return await self._try_repeat(bot, group_id, repeat_candidate, trace)
         if not _deferred and self.is_on_planner_cooldown(group_id):
             trace.skip("主动判断冷却中")
             return False
@@ -336,7 +377,7 @@ class ProactiveManager:
             return False
 
         self.set_planner_cooldown(group_id)
-        trigger_reason = "Planner wait 延迟重规划" if _deferred else ("复读候选" if repeat_candidate else "近期群聊")
+        trigger_reason = "Planner wait 延迟重规划" if _deferred else "近期群聊"
         run_id = None
         planner_decision = None
         try:
@@ -353,7 +394,6 @@ class ProactiveManager:
                 bot_self_id=str(bot.self_id),
                 is_direct=False,
                 default_action="silent",
-                repeat_candidate=repeat_candidate,
                 current_targets=current_targets,
                 current_source_ids=current_source_ids,
             )
@@ -376,20 +416,6 @@ class ProactiveManager:
                 return False
 
             is_worth = planner_decision.should_continue
-
-            if planner_decision.action == "repeat" and repeat_candidate:
-                from .delivery import has_message_receipt
-
-                ensure_send_allowed(group_id)
-                repeat_manager.mark_attempted(group_id)
-                receipt = await bot.send_group_msg(group_id=group_id, message=MessageSegment.text(repeat_candidate))
-                if has_message_receipt(receipt):
-                    trace.sent(message_ids=(receipt["message_id"],), text=True)
-                else:
-                    trace.finish("unconfirmed")
-                self.set_cooldown(group_id)
-                await memory_manager.add_message(0, "assistant", repeat_candidate, group_id)
-                return True
 
             if is_worth:
                 # 有意义，触发发言

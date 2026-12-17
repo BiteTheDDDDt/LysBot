@@ -1076,10 +1076,10 @@ async def _enrich_group_record(bot, event, resolved, stored_message, sender_name
     if plain_message.strip() and not directed_at_other and buffer and any(pm.directed_to_bot for pm in buffer.messages):
         await _skip_group_events(group_id, [event], "已有直接请求在聚合，本条仅作旁文候选")
         return
-    repeat_candidate = ""
-    if not (directed_at_other or image_urls or faces) and repeat_manager.is_candidate(group_id, plain_message):
-        repeat_candidate = plain_message
-    kwargs = {"repeat_candidate": repeat_candidate} if repeat_candidate else {}
+    plain_only = not directed_at_other and all(
+        segment_type_and_data(segment)[0] == "text" for segment in as_segment_list(event.message)
+    )
+    repeat = plain_only and repeat_manager.is_candidate(group_id, plain_message, user_id)
     # A caption and its image arrive together. The planner needs the same
     # bounded visual background it already sees for a caption sent just after a picture.
     trigger_content = proactive_content
@@ -1088,7 +1088,7 @@ async def _enrich_group_record(bot, event, resolved, stored_message, sender_name
     await proactive_manager.try_proactive(
         bot, group_id, trigger_content, user_id, request_text=plain_message, _recorded=True,
         current_targets=_event_message_targets(event, plain_message),
-        source_id=getattr(event, "_llm_memory_source_id", None), **kwargs,
+        source_id=getattr(event, "_llm_memory_source_id", None), repeat_candidate=plain_message if repeat else "",
     )
 
 

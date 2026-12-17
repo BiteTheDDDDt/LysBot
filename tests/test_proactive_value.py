@@ -63,18 +63,23 @@ class ProactiveValueTests(unittest.IsolatedAsyncioTestCase):
         payload = {"action": "repeat", "parts": [{"type": "text"}]}
         with self.assertRaisesRegex(ValueError, "无效动作"):
             await self.plan(payload)
-        decision = await self.plan(payload, repeat_candidate="我也一样")
-        self.assertEqual((decision.action, decision.parts), ("repeat", []))
 
+    async def test_repeat_decision_never_runs_ordinary_planning_or_rendering(self):
         manager = proactive.ProactiveManager()
-        bot = SimpleNamespace(self_id=999, send_group_msg=AsyncMock())
+        bot = SimpleNamespace(self_id=999, send_group_msg=AsyncMock(return_value={"message_id": -71}))
         with (
-            patch.object(proactive, "plan_chat_action", AsyncMock(return_value=decision)),
-            patch.object(proactive.repeat_manager, "mark_attempted"),
+            patch.object(proactive, "plan_chat_action", AsyncMock()) as ordinary,
+            patch.object(proactive, "plan_repeat", AsyncMock(return_value=planner.PlannerDecision(action="repeat"))) as plan,
+            patch.object(proactive.repeat_manager, "mark_attempted") as mark,
             patch.object(proactive.memory_manager, "add_message", AsyncMock()) as save,
             patch.object(manager, "generate_proactive_response", AsyncMock()) as generate,
         ):
             self.assertTrue(await manager.try_proactive(bot, 7, "我也一样", 42, repeat_candidate="我也一样"))
+        plan.assert_awaited_once()
+        ordinary.assert_not_awaited()
+        self.assertFalse(manager.planner_cooldowns)
+        self.assertTrue(manager.is_on_cooldown(7))
+        mark.assert_called_once_with(7)
         bot.send_group_msg.assert_awaited_once()
         self.assertEqual(str(bot.send_group_msg.await_args.kwargs["message"]), "我也一样")
         generate.assert_not_awaited()

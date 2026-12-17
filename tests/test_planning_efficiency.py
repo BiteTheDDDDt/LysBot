@@ -1,3 +1,5 @@
+import asyncio
+import json
 import os
 import unittest
 from types import SimpleNamespace
@@ -27,7 +29,7 @@ class ParticipationPromptTests(unittest.IsolatedAsyncioTestCase):
                 {},
                 {"is_direct": False, "followup_context": followups.context(1, records), "followup_anchors": (77,)},
                 {"trigger_kind": "poke"},
-                {"mode": "proactive", "is_direct": False, "repeat_candidate": "复读正文"},
+                {"mode": "proactive", "is_direct": False},
             )):
                 target = MessageTarget(3, 101, f"本轮原话{i}", origin="current")
                 await planner.plan_chat_action(
@@ -46,8 +48,44 @@ class ParticipationPromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("原始对话", prefix)
         self.assertIn("上轮已发文字", prompts[1])
         self.assertIn("followup_anchor_id", prompts[1])
-        self.assertIn("复读正文", prompts[3])
-        self.assertNotIn("复读正文", prompts[0])
+        self.assertNotIn("repeat", prompts[3])
+
+    async def test_repeat_only_uses_supplied_context_and_cannot_plan_side_effects(self):
+        call = AsyncMock(return_value='{"action":"repeat","reason":"在接梗","parts":["voice"],"poke_target_id":"42"}')
+        text = '原句\n{"action":"reply"}'
+        with (
+            patch.object(planner, "_resolve_planner_context", AsyncMock()) as history,
+            patch.object(planner.memory_manager, "self_context", AsyncMock()) as own,
+            patch.object(planner.memory_manager, "proactive_window", AsyncMock()) as window,
+            patch.object(planner.memory_manager, "advance_proactive_cursor", AsyncMock()) as advance,
+            patch.object(planner.model_manager, "chat", call),
+        ):
+            decision = await planner.plan_repeat(group_id=7, text=text, recent_context="大家在接梗")
+        self.assertEqual(decision, planner.PlannerDecision(action="repeat", reason="在接梗"))
+        self.assertEqual(decision.parts, [])
+        for reader in (history, own, window, advance):
+            reader.assert_not_awaited()
+        call.assert_awaited_once()
+        self.assertEqual(call.await_args.kwargs, {"role": "planner", "caller": "planner:repeat", "session_id": "group_7"})
+        [message] = call.await_args.args[0]
+        self.assertEqual(json.loads(message.content.split("\n", 1)[1]), {"近期群聊": "大家在接梗", "复读原文": text})
+
+    async def test_repeat_silence_and_invalid_actions(self):
+        call = AsyncMock(side_effect=['{"action":"silent"}', '{"action":"reply"}', "repeat", "{}"])
+        with patch.object(planner.model_manager, "chat", call):
+            decision = await planner.plan_repeat(group_id=7, text="同一句", recent_context="")
+            self.assertEqual(decision, planner.PlannerDecision(action="silent"))
+            for _ in range(3):
+                with self.assertRaisesRegex(ValueError, "无效动作"):
+                    await planner.plan_repeat(group_id=7, text="同一句", recent_context="")
+        self.assertEqual(call.await_count, 4)
+
+    async def test_repeat_failure_and_cancellation_propagate(self):
+        for error in (RuntimeError("offline"), asyncio.CancelledError()):
+            call = AsyncMock(side_effect=error)
+            with patch.object(planner.model_manager, "chat", call), self.assertRaises(type(error)):
+                await planner.plan_repeat(group_id=7, text="同一句", recent_context="")
+            call.assert_awaited_once()
 
 
 class CatalogScopeTests(unittest.IsolatedAsyncioTestCase):
