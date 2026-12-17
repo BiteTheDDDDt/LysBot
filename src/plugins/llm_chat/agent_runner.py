@@ -423,7 +423,7 @@ class AgentRunner:
             messages.append({
                 "role": "user",
                 "content": "检索进度："
-                f"本轮已执行 {self.tool_calls} 次工具，剩余约 {int(self.remaining())} 秒；下一跳应解决明确缺口，可批量查独立候选。",
+                f"已调用 {self.tool_calls} 次，剩约 {int(self.remaining())} 秒。沿已有证据补缺口，独立查询放同一轮。",
             })
         if search_active and self.no_new_evidence_calls >= 3:
             messages.append(
@@ -433,28 +433,10 @@ class AgentRunner:
                     "有具体新线索就继续；否则用已找到的材料完成本轮。",
                 }
             )
-        # Remove complete old tool groups, never partial JSON or unpaired calls.
-        while True:
-            starts = [i for i, m in enumerate(messages) if m.get("role") == "assistant" and m.get("tool_calls")]
-            if len(starts) < 2 or len(json.dumps(messages, ensure_ascii=False)) <= CONTEXT_MAX_CHARS:
-                break
-            start = starts[0]
-            end = start + 1
-            while end < len(messages) and messages[end].get("role") == "tool":
-                end += 1
-            del messages[start:end]
-        if len(messages) < len(kwargs["messages"]):
-            notes = [
-                {"id": key, "excerpt": v.get("excerpt", "")[:350], "source_ids": v.get("source_ids", [])}
-                for key, v in list(self.evidence.items())[-16:]
-            ]
-            messages.insert(
-                1,
-                {
-                    "role": "user",
-                    "content": "已读来源摘记，仅作证据线索，可按 ID 回读：" + json.dumps(notes, ensure_ascii=False),
-                },
-            )
+        if self.transcript:
+            from .research_context import bound_research
+            bound_research(messages, self.evidence, measure=lambda batch: sum(_context_chars(batch, {}, None).values()),
+                           budget=CONTEXT_MAX_CHARS)
         kwargs["messages"] = messages
         await self.checkpoint()
         # Snapshot protects observations/tests from subsequent list mutation.
@@ -487,11 +469,14 @@ class AgentRunner:
                 self.api_errors = (self.api_errors + [api_failure(error, operation=backend.model_name)])[-8:]
             raise
         finally:
-            caller, call_id = current_model_call.get()
+            caller, call = current_model_call.get()
+            call_id = getattr(call, "call_id", None)
             metric = {"model": backend.model_name, "round": self.tool_round, "caller": caller, "call_id": call_id,
                       "elapsed_ms": round((time.monotonic() - started) * 1000), "status": status,
                       **_step_tokens(response),
                       "context_chars": _context_chars(messages, self._context_sections, kwargs.get("tools"))}
+            if getattr(call, "steps", None) is not None:
+                call.steps.append(metric)
             self.step_metrics = (self.step_metrics + [metric])[-32:]
             general_logger.info(f"[agent_step] run={self.id} " + json.dumps(metric, ensure_ascii=False))
 
@@ -609,24 +594,8 @@ class AgentRunner:
                 if detail.get("observed_at") and detail.get("operation"):
                     self.api_errors = (self.api_errors + [detail])[-8:]
             if isinstance(data.get("items"), list):
-                # Compatibility aliases stay at the public tool boundary; the
-                # model only needs one copy of each excerpt.
-                data.pop("hits", None)
-                items = []
-                for item in data["items"]:
-                    if isinstance(item, dict):
-                        item = item.copy()
-                        if item.get("content") == item.get("excerpt"):
-                            item.pop("content", None)
-                        if name == "search_web":
-                            if item.get("title") == item.get("excerpt"):
-                                item.pop("excerpt", None)
-                            if item.get("source_ids") == [item.get("id")]:
-                                item.pop("source_ids")
-                            if not item.get("published_at"):
-                                item.pop("published_at", None)
-                    items.append(item)
-                result = json.dumps({**data, "items": items}, ensure_ascii=False, separators=(",", ":"))
+                from .research_context import model_result
+                result = model_result(data)
             if data.get("status") not in {"unavailable", "invalid_arguments"}:
                 self.cache[key] = str(result)
             added = bool(name == "inspect_memory" and (
@@ -814,6 +783,9 @@ class AgentRunner:
 
                 tool_round += 1
                 self.tool_round = tool_round
+                _, candidate = current_model_call.get()
+                if getattr(candidate, "tool_rounds", None) is not None:
+                    candidate.tool_rounds += 1
                 tool_names = [str(call.function.name) for call in tool_calls]
                 current_tool_names = {item["function"]["name"] for item in kwargs["tools"]}
                 unexpected_tool_names = [name for name in tool_names if name not in current_tool_names

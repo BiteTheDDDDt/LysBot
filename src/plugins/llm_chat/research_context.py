@@ -1,0 +1,137 @@
+"""Projections for the model only. Keep verified evidence and tool receipts intact."""
+import json
+
+_REPLAYABLE = {"query_history", "recall_history", "read_history", "search_web", "search_knowledge", "read_knowledge"}
+
+
+def _encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _item(item):
+    if not isinstance(item, dict):
+        return item
+    row = {k: v for k, v in item.items() if v is not None and v != [] and k != "content_hash"}
+    if row.get("content") == row.get("excerpt"):
+        row.pop("content", None)
+    if str(row.get("id", "")).startswith("w:") and row.get("title") == row.get("excerpt"):
+        row.pop("excerpt", None)
+    if row.get("source_ids") == [row.get("id")]:
+        row.pop("source_ids")
+    if row.get("source") == row.get("kind"):
+        row.pop("source", None)
+    if row.get("recorded_at") == row.get("event_time"):
+        row.pop("recorded_at", None)
+    if "sender_id" in row and row.get("authors") == [str(row["sender_id"])]:
+        row.pop("authors")
+    return row
+
+
+def model_result(data):
+    """One copy per field, with provenance, identity, filters and cursors preserved."""
+    result = {k: v for k, v in data.items() if k not in ("hits", "metrics", "elapsed_ms") and v is not None}
+    items = result["items"] = [_item(item) for item in data["items"]]
+    if len(items) > 1 and all(isinstance(i, dict) for i in items):
+        for key in ("kind", "provenance", "read_state", "evidence_kind"):
+            value = items[0].get(key)
+            if value and all(i.get(key) == value for i in items):
+                result.setdefault("item_defaults", {})[key] = value
+                for item in items:
+                    del item[key]
+    if isinstance(result.get("coverage"), dict):
+        result["coverage"] = {k: v for k, v in result["coverage"].items()
+                              if k in ("projection_jobs_pending", "earliest_pending_source", "by_source") and v}
+    if result.get("requested_filters") == result.get("effective_filters"):
+        result.pop("requested_filters", None)
+    for key in ("effective_filters", "requested_filters"):
+        if isinstance(result.get(key), dict):
+            result[key] = {k: v for k, v in result[key].items() if v not in (None, [], "") and k != "chunk_version"}
+            if not result[key]:
+                del result[key]
+    if result.get("warnings") == []:
+        result.pop("warnings")
+    return _encode(result)
+
+
+def _earlier_result(message):
+    # All entries here are replayable read tools. Never shorten a delivery,
+    # error, aggregate, SQL row or the newest batch the model has yet to see.
+    content = message.get("content")
+    if not isinstance(content, str) or len(content) < 1000:
+        return message
+    try:
+        result = json.loads(content)
+    except ValueError:
+        return message
+    if not isinstance(result, dict) or result.get("status") not in ("ok", "partial"):
+        return message
+    for item in result.get("items") or []:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        excerpt = item.get("excerpt")
+        if isinstance(excerpt, str) and len(excerpt) > 240:
+            item.update(excerpt=excerpt[:180] + "…" + excerpt[-60:], truncated=True)
+    summary = result.get("search_summary")
+    if isinstance(summary, dict) and isinstance(summary.get("content"), str) and len(summary["content"]) > 1000:
+        text = summary["content"]
+        summary.update(content=text[:750] + "…" + text[-250:], truncated=True)
+    result["preview"] = "旧轮摘录，按来源 ID 回读，或复用原查询参数取完整结果"
+    brief = _encode(result)
+    return {**message, "content": brief} if len(brief) < len(content) else message
+
+
+def bound_research(messages, evidence, *, measure, budget):
+    """Retain tool call/result pairs. Repack older large reads before evicting a batch."""
+    starts = [i for i, m in enumerate(messages) if m.get("role") == "assistant" and m.get("tool_calls")]
+    if len(starts) < 2:
+        return
+    size = measure(messages)
+    # Repack only under pressure so normal small turns can reuse the original cached prefix.
+    if size > budget or sum(len(m.get("content") or "") for m in messages if m["role"] == "tool") > budget // 4:
+        for i in range(starts[0], starts[-1]):
+            m = messages[i]
+            if m.get("role") == "tool" and m.get("name") in _REPLAYABLE:
+                messages[i] = _earlier_result(m)
+                size -= len(m["content"]) - len(messages[i]["content"])
+    if size <= budget:
+        return
+    # Drop whole old exchanges only as a last resort. Keep the stable prefix
+    # in place and do not count encoded image bytes as conversational text.
+    removed = set()
+    dropped_ids = {}
+    for start in starts[:-1]:
+        if size <= budget:
+            break
+        end = start + 1
+        while end < len(messages) and messages[end].get("role") == "tool":
+            end += 1
+        group = messages[start + 1:end]
+        if not group or any(m.get("name") not in _REPLAYABLE for m in group):
+            continue
+        for message in group:
+            try:
+                result = json.loads(message["content"])
+            except (ValueError, TypeError):
+                result = {}
+            if isinstance(result, dict):
+                for item in result.get("items") or []:
+                    if isinstance(item, dict) and item.get("id") in evidence:
+                        dropped_ids[item["id"]] = evidence[item["id"]]
+        removed.update(range(start, end))
+        size -= measure(messages[start:end])
+    messages[:] = [m for i, m in enumerate(messages) if i not in removed]
+    label = "已读来源摘记，仅作证据线索，可按 ID 回读："
+    remaining = budget - size - len(label) - 2
+    notes = []
+    for key in reversed(dropped_ids):
+        item = dropped_ids[key]
+        excerpt = item.get("excerpt")
+        if not excerpt or remaining <= 0:
+            continue
+        brief = {"id": key, "excerpt": excerpt[:350], "source_ids": item.get("source_ids", [])}
+        cost = len(_encode(brief)) + 1
+        if cost <= remaining:
+            notes.append(brief)
+            remaining -= cost
+    if notes:
+        messages.append({"role": "user", "content": label + _encode(notes)})

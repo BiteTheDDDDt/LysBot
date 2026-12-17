@@ -143,6 +143,8 @@ class KnowledgeOverviewTests(unittest.TestCase):
         self.assertIn("长期记忆及其来源", prompt)
         self.assertIn("数据库术语；游戏机制；故障排查方法", prompt)
         self.assertIn("不表示具体资料一定存在", prompt)
+        self.assertIn("可复用本轮已读或已核验的有效正文", prompt)
+        self.assertIn("search_knowledge、read_knowledge", prompt)
 
     def test_disabling_static_knowledge_keeps_db_metadata_without_static_categories(self):
         with patch.object(config, "knowledge_dir", ""), patch.object(config, "knowledge_overview", "custom-category"):

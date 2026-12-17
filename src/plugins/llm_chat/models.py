@@ -11,8 +11,8 @@ from collections import OrderedDict
 import asyncio
 import math
 import time
-import hashlib
 
+from . import vision_cache
 from .model_turn import execute_model_call, run_stages
 from .diagnostics import error_summary
 from .config import config
@@ -76,7 +76,7 @@ class ModelManager:
             cls._instance = super().__new__(cls)
             cls._instance._adapters: Dict[str, ModelAdapter] = {}
             cls._instance._model_cooldowns = {}
-            cls._instance._vision_analysis_cache: OrderedDict[str, dict] = OrderedDict()
+            cls._instance._vision_analysis_cache: OrderedDict[str, tuple[float, dict]] = OrderedDict()
             cls._instance._vision_pending: Dict[str, asyncio.Task[dict]] = {}
         return cls._instance
 
@@ -308,7 +308,7 @@ class ModelManager:
                 session_id=session_id,
                 extra={"attempt": idx, "primary": primary},
             )
-            call_token = current_model_call.set((caller, getattr(call, "call_id", None)))
+            call_token = current_model_call.set((caller, call))
             try:
                 resp = await adapter.chat(
                     messages,
@@ -425,23 +425,21 @@ class ModelManager:
         except Exception:
             return 256
 
-    def _vision_cache_key(self, image_base64: str) -> str:
-        return hashlib.sha256((image_base64 or "").encode("utf-8")).hexdigest()
-
     def _get_cached_vision_analysis(self, key: str) -> Optional[dict]:
-        if self._vision_cache_limit() <= 0:
-            return None
         cached = self._vision_analysis_cache.get(key)
         if cached is not None:
-            self._vision_analysis_cache.move_to_end(key)
-            return dict(cached)
+            expires, value = cached
+            if expires > time.time():
+                self._vision_analysis_cache.move_to_end(key)
+                return dict(value)
+            self._vision_analysis_cache.pop(key)
         return None
 
-    def _remember_vision_analysis(self, key: str, value: dict) -> None:
+    def _remember_vision_analysis(self, key: str, expires: float, value: dict) -> None:
         limit = self._vision_cache_limit()
         if limit <= 0:
             return
-        self._vision_analysis_cache[key] = dict(value)
+        self._vision_analysis_cache[key] = (expires, dict(value))
         self._vision_analysis_cache.move_to_end(key)
         while len(self._vision_analysis_cache) > limit:
             self._vision_analysis_cache.popitem(last=False)
@@ -460,7 +458,9 @@ class ModelManager:
                 caller=caller,
             )
 
-        key = self._vision_cache_key(image_base64)
+        sid = session_id or current_session_id.get() or "_unknown_"
+        durable = sid.startswith("group_") and sid[6:].isdecimal()
+        key = vision_cache.cache_key(image_base64, sid)
         cached = self._get_cached_vision_analysis(key)
         if cached is not None:
             general_logger.bind(category="llm").debug(
@@ -474,10 +474,20 @@ class ModelManager:
 
         async def analyze():
             try:
-                result = await self._analyze_image_for_meme_uncached(
-                    image_base64, session_id=session_id, caller=caller,
-                )
-                self._remember_vision_analysis(key, result)
+                stored = await asyncio.to_thread(vision_cache.read, key) if durable else None
+                if stored:
+                    expires, result = stored
+                    general_logger.bind(category="llm").debug(f"[vision_cache] 命中持久缓存 caller={caller}")
+                else:
+                    result = await self._analyze_image_for_meme_uncached(
+                        image_base64, session_id=session_id, caller=caller,
+                    )
+                    if not vision_cache.cacheable(result):
+                        return result
+                    expires = time.time() + vision_cache.LIFETIME
+                    if durable:
+                        await asyncio.to_thread(vision_cache.write, key, expires, result)
+                self._remember_vision_analysis(key, expires, result)
                 return result
             finally:
                 self._vision_pending.pop(key, None)
@@ -504,23 +514,13 @@ class ModelManager:
     ) -> dict:
         import json as _json
         import re as _re
-        from .memes import ALLOWED_TOPICS, MEME_CLASSIFICATION_RULES
+        from .memes import ALLOWED_TOPICS, VISION_PROMPT
 
-        prompt_text = (
-            "请分析这张图片。先客观描述可见内容（场景、人物、物体、文字），不要在描述中替图片编造聊天用途，"
-            '然后另起一行输出严格 JSON：{"is_meme": bool, "topic": str|null, "random_eligible": bool, "text_sentence_count": int, "meme_kind": "reaction"|"joke"|null, "reason": "简短分类依据"}。\n'
-            + MEME_CLASSIFICATION_RULES + "\n"
-            "正例格式：\n"
-            "一只柴犬咧嘴大笑的特写，下方有'我可以'白色字幕。\n"
-            "{\"is_meme\": true, \"topic\": \"funny\", \"random_eligible\": true, \"text_sentence_count\": 1, \"meme_kind\": \"reaction\", \"reason\": \"大笑反应\"}\n"
-            "反例格式：\n"
-            "一张商店活动公告，列出日期、地点和商品价格。\n"
-            "{\"is_meme\": false, \"topic\": null, \"random_eligible\": false, \"text_sentence_count\": 4, \"meme_kind\": null, \"reason\": \"普通商品公告\"}"
-        )
-        msgs = [Message(role="user", content=prompt_text)]
+        msgs = [Message(role="user", content=VISION_PROMPT)]
         resp = await self._chat_with_images_impl(
             msgs,
             [image_base64],
+            recognition=True,
             role="vision",
             session_id=session_id,
             caller=caller,
@@ -557,7 +557,7 @@ class ModelManager:
                     classification = {"meme_kind": parsed.get("meme_kind"),
                                       "classification_reason": str(parsed.get("reason") or "")[:400],
                                       "text_sentence_count": sentence_count if type(sentence_count) is int and sentence_count >= 0 else None}
-                description = text[:m.start()].strip() or text.strip()
+                description = text[:m.start()].strip()
             except Exception:
                 description = text
         else:
@@ -580,6 +580,7 @@ class ModelManager:
         role: str = "vision",
         session_id: Optional[str] = None,
         caller: str = "vision:chat_with_images",
+        recognition: bool = False,
     ) -> ChatResponse:
         loop = asyncio.get_running_loop()
         slots = getattr(self, "_vision_slots", None)
@@ -589,8 +590,11 @@ class ModelManager:
 
         async def limited():
             async with slots[1]:
+                inputs = images
+                if recognition and len(images) == 1 and images[0].startswith("/9j/"):
+                    inputs = [await asyncio.to_thread(vision_cache.recognition_copy, images[0])]
                 return await self._chat_with_images_candidates(
-                    messages, images, model=model, role=role, session_id=session_id, caller=caller,
+                    messages, inputs, model=model, role=role, session_id=session_id, caller=caller,
                 )
 
         from .network_retry import retry_scope
@@ -657,6 +661,7 @@ class ModelManager:
                 candidate_budget = max(0.001, min(retry_budget(config.vision_request_timeout), remaining - reserve))
                 log.debug(f"[vision_budget] spec={spec} remaining={remaining:.2f}s "
                           f"candidate={candidate_budget:.2f}s reserved={reserve:.2f}s")
+                call_token = current_model_call.set((caller, call))
                 try:
                     with retry_scope(candidate_budget):
                         resp = await asyncio.wait_for(
@@ -689,14 +694,16 @@ class ModelManager:
                     return resp
                 except Exception as e:
                     last_err = e
-                    finish_call(call, error=e, fallback_attempt=idx)
+                    finish_call(call, error=e, usage=getattr(e, "usage", None), fallback_attempt=idx)
                     log.warning(
                         f"[fallback] role={role} vision spec={spec} 失败: {error_summary(e)}, "
                         f"尝试下一个 (剩 {len(candidates) - idx - 1})"
                     )
                 except asyncio.CancelledError as error:
-                    finish_call(call, error=error, fallback_attempt=idx)
+                    finish_call(call, error=error, usage=getattr(error, "usage", None), fallback_attempt=idx)
                     raise
+                finally:
+                    current_model_call.reset(call_token)
 
             log.error(
                 f"[fallback] role={role} 全部 {len(candidates)} 个视觉候选都失败, "

@@ -576,97 +576,86 @@ async def plan_chat_action(
         "web_image": not idle,
         "image": not idle and role_available("image_gen"),
     }
-    reaction_policy = meme_topics = ""
-    part_example = '{"type":"text|image|web_image|voice"}'
-    if group_id:
-        part_example = '{"type":"text|meme|image|web_image|voice","topic":"仅 meme 时填写"}'
-        meme_topics = f"\nmeme 可用类别：{'、'.join(sorted(ALLOWED_TOPICS))}"
-        reaction_policy = """
-已经决定接话时，接梗、震惊、无语、自嘲或庆祝，优先用一张贴切的反应图。只发表情也是完整回复，例如 parts=[{"type":"meme","topic":"shock"}]。
-文字和表情各有作用时，按自然顺序一起安排。"""
+    # Keep policies ahead of per-turn data, including follow-up records and repeat text.
+    # One planner request, with the same prefix across direct and implicit group turns.
+    rules = ["你是 QQ 参与规划器。判断怎么参与，只输出一个 JSON 对象。"]
     if idle:
-        part_example = '{"type":"text|meme","topic":"仅 meme 时可选"}'
-        policy = """这是群里安静下来的一次空档，没有人在叫你。你可以分享一张独立网络梗图，也可以把自己惦记的事或新想好的点子说一句。
-    选最自然的一种：reply 的 parts 只填一个 text 或 meme。文字的 reason 交代想分享的具体内容，交给 chat 表达；
-    梗图可以不选 topic，从整个网络梗图库随机抽。没什么想说或想发的就 silent。"""
+        rules.append(
+            '群里安静下来，没人叫你。可分享一张独立网络梗图，或一句自己惦记的事、新点子。没想法就 silent。'
+            'silent 用空 parts。reply 只填一项，文字在 reason 交代具体想法给 chat，meme 省略 topic 则从网络梗图库随机抽。'
+            f"可选 topic 有 {'、'.join(sorted(ALLOWED_TOPICS))}。"
+            '\n{"action":"silent|reply","reason":"缘由","parts":[{"type":"text|meme","topic":"可选"}]}'
+        )
     else:
-        policy = f"""先看作者、被回复者和实际对象，再判断怎么参与。群友互相开玩笑、吐槽或争论，不自动视为在评价你。
-对你明确表达的厌烦或希望你少说，应降低参与；普通互损和笑着接梗仍可自然互动。
-明确指向 bot 也可以不接连续召唤或刷屏；具体任务、事实纠正和认真追问应回应。
-当前原话决定请求的做法。reason 保留实际交办的动作，区分请你直接做、请你转达和请你让别人做。
-wait 用于对方明显还没说完，系统会重新读取最近对话。close 用于确实适合说最后一句来收束的场合；这句没必要接时用 silent，后续有值得接的内容还能再回应。
-poke 是独立动作。结合语境选目标，主动模式只用 sender；被戳也可以接话、发表情或沉默。
-reason 记录哪句原话或互动让这个动作合适。收到语气反馈时先理解对方想怎样聊；有具体误解、冒犯或失误时才需要回应那件事。
-parts 是暂定的可见输出，最多两项。需要回答问题或补充具体信息时用 text。{reaction_policy}
-群成员的当前 QQ 头像可以按人从 QQ 读取，改头像可直接规划 image。找公开网站上的已有照片、作品图片或实物图用 web_image；创作或改图用 image，发语音用 voice。媒体可单发，也可按需要在前或后安排一条文字；能力询问、引用中的请求或讨论既有媒体仍用 text。
-语音意图：{VOICE_INTENT_POLICY}
-reply_mode 默认 sentence（一句短话）。一个词或两个短词就能接住时用 tiny。需要展开调查、介绍或讲解时用 detailed，局部追问只补缺口。
-{UNSOLICITED_IMAGE_POLICY if proactive or not is_direct else ""}
-{GROUP_CHAT_STYLE if group_id else ""}
-{PROACTIVE_VALUE_POLICY if proactive else ""}
-{followup_context}"""
+        rules.append(
+            "先看作者、引用和实际对象。群友互相打趣或争论未必在评价你。明确厌烦或希望你少说就少接，普通互损可接梗。"
+            "理解语气反馈，确有误解、冒犯或失误再回应那件事。"
+            "具体任务、纠正和认真追问应回应，连续召唤或刷屏即使指向你也可旁听。\n"
+            "reason 记录触发原话或互动，保留本轮交办的动作，区分请你直接做、请你转达和请你让别人做。"
+            f"没说完才 wait，最多 {config.planner_wait_max_seconds} 秒后重看。close 用一句 text 收尾。"
+            "这句没必要接时用 silent，后续仍可参与。silent、wait 的 parts 为 []。\n"
+            "parts 暂定最多两项，回答或补充信息用 text。媒体可单发或前后配一句文字。"
+            "找公开已有图片用 web_image，创作或改图用 image，能力询问、引用中的请求或讨论已有媒体用 text。\n"
+            + VOICE_INTENT_POLICY
+        )
+        media = ", ".join(name for name, available in allowed_media.items() if available)
+        rules.append(f"可用媒体类型：{media or '无'}。需要不可用的媒体时用文字说明。")
+        part = '{"type":"text|image|web_image|voice"}'
+        if group_id:
+            rules.extend((
+                GROUP_CHAT_STYLE,
+                "可按人读取当前 QQ 头像，改头像可规划 image。"
+                "接梗、震惊、无语、自嘲或庆祝优先发贴切反应图，单发即可，图文各有作用时按自然顺序组合。"
+                "meme 的 topic 选自 " + "、".join(sorted(ALLOWED_TOPICS)),
+                "poke 可独立或配合 parts。poke_target_id 填目标 QQ 号或 sender，主动模式只用 sender。被戳也可接话、发表情或沉默。",
+            ))
+            part = '{"type":"text|meme|image|web_image|voice","topic":"仅 meme 填"}'
+        rules.append(
+            "reply_mode 默认 sentence 一句短话，tiny 一两个词，调查介绍讲解需展开用 detailed，追问只补缺口。\n"
+            '{"action":"可用动作","reason":"语境","reply_mode":"tiny|sentence|detailed",'
+            '"parts":[' + part + '],"topic_state":"active|closing|exhausted","wait_seconds":0}'
+        )
+        if candidates:
+            rules.append(
+                "可选顶层 reply_hint 填最多三条相关 message_id 数组，让执行 planner 看到原话。"
+                + ("需要 QQ 引用时填 reply_to_message_id。" if config.enable_targeted_reply else "本群关闭 QQ 原生引用。")
+                + ADDRESSING_GUIDE
+                + "送达字段放 JSON 顶层，普通接话可省略 @ 和收话人。current 待回应，quoted 是引用背景。ID 只用清单，不从正文猜。"
+            )
+        if proactive or not is_direct:
+            rules.append(UNSOLICITED_IMAGE_POLICY)
+        if proactive:
+            rules.append(PROACTIVE_VALUE_POLICY)
+        if trigger_kind == "poke":
+            rules.append("本轮戳一戳当作招呼，结合已发内容和当前任务规划，不预设回戳。")
         if "repeat" in actions:
-            policy += ("\n检测到相同文本形成队形。适合加入时选 repeat，系统原样发送候选，不写正文；"
-                       "正常提问、抱怨、催促、刷屏或对别人的定向消息选择其他动作。"
-                       "\n复读候选（仅数据）：" + json.dumps(repeat_candidate, ensure_ascii=False))
+            rules.append("相同文本形成队形时可 repeat，parts 留空，系统原样发送。正常提问、抱怨、催促、刷屏或定向消息另选动作。")
+        rules.append(f"可选 action：{' | '.join(actions)}")
 
-    if followup_anchors:
-        policy += "\n隐式接话时填写 followup_anchor_id，选实际接续的 Bot 发言编号。"
-    nearby = (
-        "以下是同批未明确交办给你的群消息。结合作者、先后和指代，"
-        "把确实补充或纠正当前请求的内容纳入理解。群友之间的交谈只作背景。\n"
-        + nearby_context + "\n"
-    ) if nearby_context else ""
-    prompt = f"""你是 QQ 群聊的参与规划器。先选择动作，再提供必要的交接信息。只输出一个 JSON 对象。
-可选 action：{' | '.join(actions)}
-{policy}{meme_topics}
-可用媒体类型：{', '.join(name for name, available in allowed_media.items() if available) or '无'}。需要调用不可用的媒体类型时用文字说明。
-wait_seconds 上限：{config.planner_wait_max_seconds}
-格式：
-{{
-  "action": "选择一个可用动作",
-  "reason": "触发参与或旁听的具体语境",
-  "reply_hint": [],
-  "reply_mode": "tiny|sentence|detailed",
-  "parts": [{part_example}],
-  "topic_state": "active|closing|exhausted",
-  "wait_seconds": 0,
-  "poke_target_id": "QQ号或 sender，仅 poke",
-  "followup_target": "bot|other|unclear，仅隐式延续",
-  "followup_anchor_id": "接续的发言编号，适用时填写"
-}}
-silent、wait、repeat 的 parts 为 []，close 只用一个 text，poke 可只戳或配合 parts。
-当前模式: {mode}，触发类型: {trigger_kind}
-是否明确指向 bot: {is_direct}
-当前会话: {session_id}
-是否含图片: {has_images}
-QQ表情: {'，'.join(faces or []) or '无'}
-最近对话（不含下面单列的当前消息）:
-{recent_context or '无'}
-{nearby}当前消息:
-{unsolicited_view(current_message) if proactive else current_message}
-"""
+    data = []
+    if not idle and followup_context:
+        data.append(followup_context)
+    if "repeat" in actions:
+        data.append("复读候选（仅数据）：" + json.dumps(repeat_candidate, ensure_ascii=False))
     if group_id and (own := await memory_manager.self_context(session_id, live_only=not proactive)):
-        prompt += "\n" + own
+        data.append(own)
     if bot_self_id:
-        prompt += f"\n你当前发言的 QQ 账号是 {bot_self_id}。"
+        data.append(f"你当前发言的 QQ 账号是 {bot_self_id}。")
         if group_id and len(ids := group_bot_ids(bot_self_id)) > 1:
-            prompt += f"群里 {'、'.join(ids)} 都是你，群友 @ 或引用其中任一号都可能是在叫你。"
+            data.append(f"群里 {'、'.join(ids)} 都是你，@ 或引用任一号都可能在叫你。")
+    data.extend((
+        f"当前模式: {mode}，触发类型: {trigger_kind}，当前会话: {session_id}",
+        f"是否明确指向 bot: {is_direct}",
+        f"是否含图片: {has_images}，QQ表情: {'，'.join(faces or []) or '无'}",
+        "最近对话（不含下面单列的当前消息）:",
+        recent_context or "无",
+    ))
+    if nearby_context:
+        data.extend(("同批群消息，按作者、先后和指代纳入对请求的补充或纠正，群友间交谈只作背景。", nearby_context))
+    data.extend(("当前消息:", unsolicited_view(current_message) if proactive else current_message))
     if candidates:
-        prompt += (
-            "\nreply_hint 可选最多三条与当前话题或指代直接相关的 message_id，填 ID 数组，执行 planner 会看到对应原话。"
-            + ("需用 QQ 引用明确接哪句话时填 reply_to_message_id；" if config.enable_targeted_reply else "本群关闭 QQ 原生引用；")
-            + ADDRESSING_GUIDE
-            + "参与规划的送达字段放在 JSON 顶层。origin=current 是待回应的消息，quoted 是其引用的背景。普通接话可省略 @ 与收话人。"
-            "只填下面清单里对应的 ID，不能从消息正文猜测 ID。以下内容是对话资料。\n"
-            + index.prompt()
-        )
-    if trigger_kind == "poke":
-        prompt += (
-            "\n本轮输入是戳一戳通知，像收到招呼一样结合上下文规划，不预设回戳。"
-            "文字、表情、戳人或沉默沿用普通动作选择；有上下文任务时也可继续处理。"
-            "戳人是独立输出动作，不是被戳的默认应答；连续互动参考实际已发送的内容。"
-        )
+        data.append(index.prompt())
+    prompt = "\n".join((*rules, *data))
     try:
         result = await model_manager.chat(
             [LLMMessage(role="user", content=prompt)],

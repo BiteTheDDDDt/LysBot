@@ -11,7 +11,7 @@ import httpx
 
 from .config import config
 from .execution import ExecutionPolicy, execution_scope
-from .llm_logger import finish_call, start_call
+from .llm_logger import finish_call, native_usage, start_call
 from .news_sources import publication_date
 from .providers import PROVIDERS, get_provider_proxy, parse_spec, web_search_backend
 
@@ -103,17 +103,10 @@ def parse_search_response(response: dict) -> dict:
                     add(annotation)
     if not by_url:
         raise RuntimeError("Responses search returned no verifiable sources")
-    usage = response.get("usage") or {}
-    prompt = int(usage.get("input_tokens") or 0)
-    completion = int(usage.get("output_tokens") or 0)
     return {
         "content": "\n".join(texts),
         "sources": list(by_url.values()),
-        "usage": {
-            "prompt_tokens": prompt,
-            "completion_tokens": completion,
-            "total_tokens": int(usage.get("total_tokens") or prompt + completion),
-        },
+        "usage": native_usage(response.get("usage")),
         # Responses has domain filtering, but no hard publication-date filter.
         "effective_freshness_days": None,
     }
@@ -269,6 +262,7 @@ async def _native_search_request(
         session_id=session_id or "_unknown_",
         extra={"native_search": True, "protocol": "responses"},
     )
+    payload = {}
     try:
         async def request():
             async with (
@@ -283,14 +277,13 @@ async def _native_search_request(
                     },
                 ) as response,
             ):
-                return parse_search_response(await _collect_response(response))
+                return await _collect_response(response)
 
-        result = await asyncio.wait_for(request(), timeout=request_timeout)
+        payload = await asyncio.wait_for(request(), timeout=request_timeout)
+        result = parse_search_response(payload)
         finish_call(call, response=result["content"], usage=result["usage"], fallback_attempt=fallback_attempt)
         return {**result, "spec": spec}
-    except asyncio.CancelledError as error:
-        finish_call(call, error=error, fallback_attempt=fallback_attempt)
-        raise
-    except Exception as error:
-        finish_call(call, error=error, fallback_attempt=fallback_attempt)
+    except (asyncio.CancelledError, Exception) as error:
+        usage = native_usage(payload.get("usage")) if isinstance(payload, dict) else None
+        finish_call(call, error=error, usage=usage, fallback_attempt=fallback_attempt)
         raise

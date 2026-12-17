@@ -1,17 +1,42 @@
 import asyncio
+import json
 import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import nonebot
 
 nonebot.init()
 
-from src.plugins.llm_chat import usage_db
+from src.plugins.llm_chat import llm_logger, models, usage_db
+from src.plugins.llm_chat.agent_runner import AgentRunner
+from src.plugins.llm_chat.model_types import current_model_call
+
+
+class UsageLifecycleTests(unittest.TestCase):
+    def test_concurrent_recording_survives_restart_on_another_loop(self):
+        async def write():
+            try:
+                await asyncio.gather(*(usage_db.record_usage(
+                    session_id="group_1", role="planner", spec="test:model", caller="planner",
+                    usage={"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+                    latency_ms=1, success=True,
+                ) for _ in range(3)))
+            finally:
+                await usage_db.close_db()
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "history.db"
+            with patch.object(usage_db, "DB_PATH", path):
+                asyncio.run(write())
+                asyncio.run(write())
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM llm_usage").fetchone()[0], 6)
 
 
 class UsageDatabaseTests(unittest.IsolatedAsyncioTestCase):
@@ -23,9 +48,66 @@ class UsageDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.patcher.start()
 
     async def asyncTearDown(self):
+        await llm_logger.drain_usage_tasks()
         await usage_db.close_db()
         self.patcher.stop()
         self.directory.cleanup()
+
+    async def test_step_totals_belong_to_their_candidate_even_for_nested_vision_and_failure(self):
+        outer = llm_logger.start_call(role="planner", model="openai:plan", caller="planner", messages=[])
+        run = AgentRunner()
+        backend = SimpleNamespace(model_name="openai:test", _create_completion=AsyncMock(side_effect=[
+            {"usage": {"prompt_tokens": 10, "completion_tokens": 1, "prompt_tokens_details": {"cached_tokens": 4}}},
+            ValueError("failed step"),
+            {"usage": {"prompt_tokens": 20, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 8}}},
+            {"usage": {"prompt_tokens": 30, "completion_tokens": 3, "prompt_tokens_details": {"cached_tokens": 0}}},
+        ]))
+
+        async def vision(*args, **kwargs):
+            wire = {"messages": [{"role": "user", "content": "secret"}]}
+            await run.step(backend, None, wire)
+            await run.step(backend, None, wire)
+            # Even if the adapter returns a running total it must not be added again.
+            return models.ChatResponse("ok", usage={"prompt_tokens": 60, "completion_tokens": 6, "total_tokens": 66})
+
+        manager = models.model_manager
+        token = current_model_call.set(("planner", outer))
+        try:
+            candidates = ["openai:first", "openai:second"]
+            with (
+                patch.object(manager, "_resolve_candidates", return_value=(candidates[0], candidates)),
+                patch.object(manager, "get_or_build_adapter", return_value=SimpleNamespace(chat_with_images=vision)),
+            ):
+                await manager._chat_with_images_candidates([], [], caller="vision")
+            self.assertIs(current_model_call.get()[1], outer)
+            self.assertFalse(outer.steps)
+        finally:
+            current_model_call.reset(token)
+        await llm_logger.drain_usage_tasks()
+        db = await usage_db._get_db()
+        async with db.execute(
+            "SELECT call_id, success, total_tokens, usage_known, cached_tokens, api_steps, tool_rounds, context_chars "
+            "FROM llm_usage ORDER BY fallback_attempt"
+        ) as cursor:
+            first, second = await cursor.fetchall()
+        self.assertNotEqual(first[0], second[0])
+        self.assertEqual([step["call_id"] for step in run.step_metrics], [first[0]] * 2 + [second[0]] * 2)
+        self.assertEqual(first[1:-1], (0, 11, 0, None, 2, 0))
+        self.assertEqual(second[1:-1], (1, 55, 1, 8, 2, 0))
+        self.assertEqual(json.loads(first[-1]), {"user": 12})
+        self.assertNotIn("secret", second[-1])
+
+    async def test_missing_adapter_usage_is_unknown_and_duplicate_finish_is_ignored(self):
+        call = llm_logger.start_call(role="chat", model="test:chat", messages=[])
+        response = models.ChatResponse("ok")
+        llm_logger.finish_call(call, response=response, usage=response.usage)
+        llm_logger.finish_call(call, error=RuntimeError("late failure"))
+        await llm_logger.drain_usage_tasks()
+        db = await usage_db._get_db()
+        async with db.execute(
+            "SELECT call_id, success, usage_known, cached_tokens, context_chars FROM llm_usage"
+        ) as cursor:
+            self.assertEqual(await cursor.fetchall(), [(call.call_id, 1, 0, None, None)])
 
     async def test_fixed_window_is_half_open_and_session_scoped(self):
         db = await usage_db._get_db()
@@ -115,6 +197,11 @@ class UsageDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["totals"]["calls"], 2)
         self.assertEqual(result["totals"]["total_tokens"], 4)
         self.assertEqual(result["totals"]["unknown_usage_calls"], 1)
+        db = await usage_db._get_db()
+        async with db.execute(
+            "SELECT call_id, cached_tokens, api_steps, tool_rounds, context_chars FROM llm_usage"
+        ) as cursor:
+            self.assertEqual(await cursor.fetchall(), [(None,) * 5] * 2)
         await usage_db.close_db()
         result = await usage_db.query_session("group_123", "all")
         self.assertEqual(result["totals"]["unknown_usage_calls"], 1)

@@ -37,19 +37,16 @@ SEARCH_WEB_TOOL = {
     "type": "function",
     "function": {
         "name": "search_web",
-        "description": "原生联网查公开资料，返回结论、来源和未确认项。可用公开活动线索消歧，勿外传私聊、群内原话或个人资料。",
+        "description": "联网查公开资料，返回结论、来源和未确认项。query 可加时间、地点或领域。",
         "parameters": {
             "type": "object",
             "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "公开搜索短语，按需加时间、地点或领域",
-                },
+                "query": {"type": "string"},
                 "domains": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
                 "freshness_days": {"type": "integer", "minimum": 1, "maximum": 365},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 15},
                 "image_refs": {"type": "array", "items": {"type": "string"}, "maxItems": 3,
-                               "description": "看原图联网辨认角色、物品或出处，传会话图片 ID（img_…）"},
+                               "description": "用原图辨认对象或出处，填会话图片 ID（img_…）"},
             },
             "required": ["query"],
         },
@@ -60,7 +57,7 @@ POKE_TOOL = {
     "type": "function",
     "function": {
         "name": "send_poke",
-        "description": "QQ 戳一戳。可按请求或主动提醒、调侃。",
+        "description": "QQ 戳一戳，可按请求或主动提醒、调侃。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -68,10 +65,7 @@ POKE_TOOL = {
                     "type": "string",
                     "description": "QQ 号或 sender（发送者）",
                 },
-                "reason": {
-                    "type": "string",
-                    "description": "本次互动缘由",
-                },
+                "reason": {"type": "string"},
             },
             "required": ["target_id"],
         },
@@ -79,8 +73,8 @@ POKE_TOOL = {
 }
 
 VOICE_INTENT_POLICY = (
-    "根据语境判断用户是否想收到合成语音，包括用声音演绎当前的梗。需要语音时使用 voice/send_voice。"
-    "用适合当下语境的台词交付。用户明确要求已有录音、原曲或视频时，说明实际支持的能力。"
+    "按语境判断用户是否想收到合成语音，包括用声音演绎当前的梗。用 voice/send_voice 读贴切台词。"
+    "若明确要已有录音、原曲或视频，说明实际能力。"
 )
 
 
@@ -88,15 +82,15 @@ VOICE_TOOL = {
     "type": "function",
     "function": {
         "name": "send_voice",
-        "description": VOICE_INTENT_POLICY + "工具直接生成并发送一条 QQ 语音，返回实际发送结果。是否补充文字由本轮回复规划决定。",
+        "description": VOICE_INTENT_POLICY + "直接发送 QQ 语音并返回回执。",
         "parameters": {
             "type": "object",
             "properties": {
-                "text": {"type": "string", "description": "真正要朗读的文本，不要加入发送说明或引号。"},
+                "text": {"type": "string", "description": "只填台词，免引号。"},
                 "emotion": {
                     "type": "string",
                     "enum": ["neutral", "cheerful", "sad", "angry", "whisper", "excited", "sarcastic"],
-                    "description": "朗读语气，默认 neutral。",
+                    "description": "默认 neutral。",
                 },
             },
             "required": ["text"],
@@ -108,27 +102,24 @@ IMAGE_GENERATION_TOOL = {
     "type": "function",
     "function": {
         "name": "generate_image",
-        "description": "用户希望收到新画面时使用，包括要看当前角色以指定外观出现在某个场景。讨论已有图片或询问能力时用文字回复。工具直接生成并发送一张 QQ 图片，返回实际发送结果与可用的画面描述。是否补充文字由本轮回复规划决定。",
+        "description": "用户希望收到新画面时使用，包括要看当前角色的装扮或场景。讨论已有图片或询问能力时用文字回复。直接生成并发 QQ 图片，返回回执和描述。",
         "parameters": {
             "type": "object",
             "properties": {
                 "prompt": {
                     "type": "string",
-                    "description": "完整、具体的画面描述，忠实保留用户指定的主体、风格、构图和文字，不要添加用户未要求的角色或元素。用户索要你的自拍、照片、画像或某种装扮时，主体就是当前人设，外貌使用角色配置，结合用户指定的服装、动作、场景和构图。",
+                    "description": "具体画面，保留指定主体、风格、构图和文字，不擅加角色或元素。要看你的自拍、画像或装扮时用当前人设外貌，按要求安排服装、动作和场景。",
                 },
                 "orientation": {
                     "type": "string",
                     "enum": ["auto", "square", "landscape", "portrait"],
-                    "description": "图片方向：自动、方图、横图或竖图，默认 auto。",
+                    "description": "默认 auto。",
                 },
                 "reference_image_ids": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "参考或修改已有图片时，选择上下文中的图片引用 "
-                    "ID，按参考顺序填写。prompt "
-                    "写修改要求和需保留的内容，系统会传入原图，无需凭描述重建。省略默认使用本轮附图/引用图；仅当用户要求全新绘图时传 "
-                    "[]。使用历史图片必须明确填写 "
-                    "ID。也可填入 read_knowledge 返回的 image_refs 中的 ki: 引用，系统会传入对应知识库原图。原图不可用时请重新读取资料或请用户引用重发。",
+                    "description": "按顺序传图片 ID 或 read_knowledge 的 ki: 引用。省略用本轮附图或引用图，历史图须填 ID，仅要求全新绘图时传 []。"
+                    "系统传原图，prompt 写修改和保留项。原图不可用则重读或请对方重发。",
                 },
             },
             "required": ["prompt"],
@@ -140,58 +131,34 @@ RECALL_HISTORY_TOOL = {
     "type": "function",
     "function": {
         "name": "recall_history",
-        "description": "查当前会话。hybrid 混合关键词与向量，keyword 找原话，semantic 找近义，timeline 浏览，aggregate 统计 messages。"
-        "author_ids 指发言人，subject_ids 指重要信息描述的人。摘要和提取只作线索。",
+        "description": "默认 hybrid 混合关键词和向量，keyword 找原话，semantic 找近义，timeline 浏览和 aggregate 统计 messages 可省 query。"
+        "author_ids 查作者，subject_ids 查重要信息所属人，sender_names 模糊查历史昵称。摘要和提取只作线索。"
+        "时间填 24h、7d 或 ISO 日期。默认 any、relevance、8 条，不含 generated_media。cursor 用同查询的 next_cursor。",
         "parameters": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "语义问题或关键词，timeline/aggregate 可省"},
+                "query": {"type": "string"},
                 "sources": {
                     "type": "array",
                     "items": {"type": "string", "enum": ["messages", "summaries", "important_info", "generated_media"]},
-                    "description": "默认不含 generated_media",
                 },
-                "sender_names": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "模糊历史昵称，同名用 author_ids 消歧",
-                },
-                "since": {
-                    "type": "string",
-                    "description": "起始时间，24h、7d 或 ISO 日期",
-                },
-                "until": {
-                    "type": "string",
-                    "description": "截止时间，格式同 since",
-                },
+                "sender_names": {"type": "array", "items": {"type": "string"}},
+                "since": {"type": "string"},
+                "until": {"type": "string"},
                 "roles": {
                     "type": "array",
                     "items": {"type": "string", "enum": ["user", "assistant", "system"]},
                 },
-                "match_mode": {
-                    "type": "string",
-                    "enum": ["all", "any"],
-                    "description": "关键词默认 any，all 要求全部命中",
-                },
-                "sort": {
-                    "type": "string",
-                    "enum": ["relevance", "newest", "oldest"],
-                    "description": "默认 relevance",
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "默认 8",
-                    "minimum": 1,
-                    "maximum": 30,
-                },
+                "match_mode": {"type": "string", "enum": ["all", "any"]},
+                "sort": {"type": "string", "enum": ["relevance", "newest", "oldest"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 30},
                 "mode": {"type": "string", "enum": ["hybrid", "keyword", "semantic", "timeline", "aggregate"]},
                 "author_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 10},
                 "subject_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 10},
                 "exact_phrase": {"type": "string", "description": "连续原话或型号"},
-                "cursor": {"type": "string", "description": "同一查询的 next_cursor"},
+                "cursor": {"type": "string"},
                 "group_by": {"type": "string", "enum": ["author", "day", "role"]},
             },
-            "required": [],
         },
     },
 }
@@ -200,7 +167,7 @@ READ_HISTORY_TOOL = {
     "type": "function",
     "function": {
         "name": "read_history",
-        "description": "按 ID 读原文和来源链，interaction 含原生 @、引用、参与决策与投递记录。用 anchor_id 展开前后对话。",
+        "description": "读原文及来源链，用完整 source_id（如 h:0:messages:123）。interaction 含 @、引用、参与决策和投递。anchor_id 展开前后文。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -208,7 +175,6 @@ READ_HISTORY_TOOL = {
                     "type": "array",
                     "items": {"type": "string"},
                     "maxItems": 30,
-                    "description": "完整引用 ID，如 SQL 的 source_id（h:0:messages:123），不用数字 id",
                 },
                 "anchor_id": {"type": "string"},
                 "before": {"type": "integer", "minimum": 0, "maximum": 20},
@@ -216,7 +182,6 @@ READ_HISTORY_TOOL = {
                 "cursor": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 30},
             },
-            "required": [],
         },
     },
 }
@@ -238,15 +203,15 @@ QUERY_HISTORY_TOOL = {
     "type": "function",
     "function": {
         "name": "query_history",
-        "description": "自主写只读 SQLite，支持 JOIN、CTE、窗口函数和 JSON，限当前会话。"
+        "description": "自写本会话 SQLite SELECT，可用 JOIN、CTE、窗口函数和 JSON。"
         "messages(id,source_id,sender_id,name,role,content,timestamp,qq_message_id,mentioned_user_ids,"
-        "quoted_message_id,quoted_user_id,mentioned_bot,quoted_bot,directed_to_bot,decision_json)，summaries 和 facts 详见空查询。"
-        "查我为何回应或沉默，看当时消息的 decision_json 和实际投递，缺记录表示未知。"
-        "返回 columns+rows，选 source_id 可附最多 8 条原文片段，更多用 read_history。错误可修正重查。",
+        "quoted_message_id,quoted_user_id,mentioned_bot,quoted_bot,directed_to_bot,decision_json)。"
+        "空 sql 看完整表结构（含 summaries、facts）和示例。查为何回应或沉默核对当时提及、引用、decision_json 和投递，缺记录为未知。"
+        "选 source_id 附最多 8 条原文片段，更多用 read_history。默认 30 行，不影响聚合。报错可改查。",
         "parameters": {
             "type": "object",
             "properties": {
-                "sql": {"type": "string", "description": "一条 SELECT，留空返回表结构和示例"},
+                "sql": {"type": "string"},
                 "parameters": {
                     "type": "string",
                     "description": "JSON 字符串，:name 用对象，? 用数组",
@@ -255,10 +220,8 @@ QUERY_HISTORY_TOOL = {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 100,
-                    "description": "默认 30 行，不影响聚合范围",
                 },
             },
-            "required": [],
         },
     },
 }
@@ -347,17 +310,17 @@ GROUP_FACTS_TOOL = {
     "type": "function",
     "function": {
         "name": "get_group_facts",
-        "description": "QQ 实时群资料。group 群信息和全员禁言，leadership 群主及管理，members 查成员，notices 公告，后两项可用 next_offset 翻页。"
-        "bot 值班号，member 查指定成员，均含群名片和禁言。avatar 取成员头像。账号可用于送达。",
+        "description": "实时 QQ 群资料，账号可用于送达。group 含全员禁言，leadership 查群主和管理。members 可按名片、昵称、QQ 或 role 查，与 notices 公告均用 next_offset 翻页，默认 15 条。"
+        "bot 值班号或 member 成员含名片和禁言。member/avatar 填 user_id。group、member、bot 可用 include_avatar 取头像引用，describe 取图并识别。",
         "parameters": {"type": "object", "properties": {
             "scope": {"type": "string", "enum": ["group", "members", "notices", "bot", "leadership", "member", "avatar"]},
-            "query": {"type": "string", "maxLength": 120, "description": "members 按名片、昵称或 QQ 查"},
-            "role": {"type": "string", "enum": ["owner", "admin", "member"], "description": "members 群身份"},
+            "query": {"type": "string", "maxLength": 120},
+            "role": {"type": "string", "enum": ["owner", "admin", "member"]},
             "offset": {"type": "integer", "minimum": 0},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 30, "description": "每页默认 15"},
-            "user_id": {"type": "string", "description": "member/avatar 的 QQ 号"},
-            "include_avatar": {"type": "boolean", "description": "取 group 群头像或 member/bot 个人头像引用"},
-            "describe": {"type": "boolean", "description": "取图并识别头像"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 30},
+            "user_id": {"type": "string"},
+            "include_avatar": {"type": "boolean"},
+            "describe": {"type": "boolean"},
         }, "required": ["scope"], "additionalProperties": False},
     },
 }
@@ -393,21 +356,22 @@ CAPABILITIES = {
         Capability(SEARCH_WEB_TOOL, read_only=True),
         Capability(FACT_CHECK_TOOL, read_only=True, memory_scoped=True),
         Capability(DAILY_LUCK_TOOL, read_only=True),
-        Capability(POKE_TOOL),
-        Capability(VOICE_TOOL, media=True),
-        Capability(IMAGE_GENERATION_TOOL, media=True),
-        Capability(_image_lookup_tool("search_web_images", "用配置的联网搜索模型查找公开网站上的现有图片，返回候选标题和 ID。只填写公开对象和画面特征。", "query"), read_only=True),
-        Capability(_image_lookup_tool("send_web_image", "发送本轮搜图候选中选定的一张原有图片；没有匹配时 image_id 留空。", "image_id"), media=True),
         Capability(RECALL_HISTORY_TOOL, read_only=True, memory_scoped=True),
-        Capability(GROUP_FACTS_TOOL, read_only=True),
         Capability(READ_HISTORY_TOOL, read_only=True, memory_scoped=True, agentic_only=True),
         Capability(SEARCH_KNOWLEDGE_TOOL, read_only=True),
         Capability(READ_KNOWLEDGE_TOOL, read_only=True),
-        Capability(READ_WEB_TOOL, read_only=True, agentic_only=True),
         Capability(QUERY_HISTORY_TOOL, read_only=True, memory_scoped=True, agentic_only=True),
         Capability(MEMORY_TOOLS[0], read_only=True, memory_scoped=True, agentic_only=True),
+        # Keep context-dependent schemas and per-request data after the stable catalog.
+        Capability(GROUP_FACTS_TOOL, read_only=True),
+        Capability(POKE_TOOL),
         Capability(MEMORY_TOOLS[1], agentic_only=True),
         Capability(PROGRESS_TOOL, runner_managed=True),
+        Capability(READ_WEB_TOOL, read_only=True, agentic_only=True),
+        Capability(_image_lookup_tool("search_web_images", "搜公开图片，返回标题和 ID。只填公开对象和画面特征。", "query"), read_only=True),
+        Capability(_image_lookup_tool("send_web_image", "发送本轮搜图候选原图，未匹配则 image_id 留空。", "image_id"), media=True),
+        Capability(VOICE_TOOL, media=True),
+        Capability(IMAGE_GENERATION_TOOL, media=True),
     )
 }
 READ_TOOLS = {name for name, cap in CAPABILITIES.items() if cap.read_only}

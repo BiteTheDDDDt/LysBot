@@ -25,7 +25,7 @@ from .delivery_outbox import DeliveryOutbox
 from .card_renderer import save_card_image
 from .card_templates import render_card
 from .config import config
-from .llm_logger import finish_call, start_call
+from .llm_logger import finish_call, native_usage, start_call
 from .memory import memory_manager
 from .model_identity import format_model_spec_label
 from .models import Message as LLMMessage, model_manager
@@ -331,17 +331,6 @@ def _native_sources(data: dict) -> list[dict]:
     return sources
 
 
-def _native_usage(data: dict) -> dict:
-    usage = data.get("usage") or {}
-    prompt_tokens = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
-    completion_tokens = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
-    return {
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": int(usage.get("total_tokens") or prompt_tokens + completion_tokens),
-    }
-
-
 async def _dashscope_native_search(
     spec: str,
     prompt: str,
@@ -387,6 +376,7 @@ async def _dashscope_native_search(
         request_parameters["search_options"]["freshness"] = _freshness_days(freshness_days)
     proxy = get_provider_proxy("dashscope")
     timeout = httpx.Timeout(request_timeout)
+    usage = None
     try:
         async with httpx.AsyncClient(proxy=proxy, timeout=timeout) as client:
             last_error: Optional[Exception] = None
@@ -410,6 +400,7 @@ async def _dashscope_native_search(
                 response = await client.post(endpoint, headers=headers, json=body)
                 if response.is_success:
                     data = response.json()
+                    usage = native_usage(data.get("usage"))
                     if data.get("code"):
                         raise RuntimeError(
                             f"DashScope {data.get('code')}: {data.get('message') or data}"
@@ -421,7 +412,7 @@ async def _dashscope_native_search(
                     finish_call(
                         call,
                         response=content,
-                        usage=_native_usage(data),
+                        usage=usage,
                         fallback_attempt=fallback_attempt,
                     )
                     return {"content": content, "sources": sources, "spec": spec}
@@ -436,11 +427,8 @@ async def _dashscope_native_search(
                     continue
                 raise last_error
             raise last_error or RuntimeError("DashScope 原生搜索端点不可用")
-    except asyncio.CancelledError as error:
-        finish_call(call, error=error, fallback_attempt=fallback_attempt)
-        raise
-    except Exception as error:
-        finish_call(call, error=error, fallback_attempt=fallback_attempt)
+    except (asyncio.CancelledError, Exception) as error:
+        finish_call(call, error=error, usage=usage, fallback_attempt=fallback_attempt)
         raise
 
 

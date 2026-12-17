@@ -226,6 +226,18 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         r.requester_id = 101
         return r
 
+    async def test_long_background_can_be_reopened_only_in_its_session(self):
+        from src.plugins.llm_chat.model_turn import _planning_background
+        text = "介绍" * 400 + "中间的重要补充" + "附录" * 450
+        msg = await self.manager.add_message(0, "assistant", text, 7)
+        timeline = _planning_background([msg], generation=0)
+        source = f"h:0:messages:{msg.source_id}"
+        self.assertIn(source, timeline.content)
+        self.assertNotIn("中间的重要补充", timeline.content)
+        history = HistorySearch(self.manager._db_path)
+        self.assertEqual((await history.read("group_7", ids=[source]))["items"][0]["excerpt"], text)
+        self.assertFalse((await history.read("group_8", ids=[source]))["items"])
+
     async def test_static_evidence_is_revalidated_and_removed_after_file_changes(self):
         from src.plugins.llm_chat.knowledge import KnowledgeStore
         root = Path(self.tmp.name) / "knowledge"
@@ -244,7 +256,10 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
             run = self.runner()
             await restore_context(run)
             self.assertFalse(run.evidence)
-            await expand_context(run, "static-previous")
+            self.assertIn("项目信息", run.working_context)
+            self.assertNotIn("静态来源", run.working_context)
+            note = await expand_context(run, "static-previous")
+            self.assertEqual(note["sources"][0]["document_id"], doc)
             self.assertIn(item["id"], run.evidence)
             self.assertEqual(run.evidence[item["id"]]["provenance"], "static_knowledge")
             path.write_text("# 已更新\n新版本资料", encoding="utf-8")
@@ -509,6 +524,7 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         await restore_context(fresh)
         self.assertFalse(fresh.sources)
         self.assertNotIn(answer, fresh.working_context)
+        self.assertIn('"searched":["定价"]', fresh.working_context)
         note = await expand_context(fresh, run.id)
         self.assertEqual(len(note["sources"]), 1)
         summary = next(source for source in note["sources"] if source["id"] == first)
@@ -522,6 +538,7 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         await run.checkpoint()
         expired = self.runner()
         await restore_context(expired)
+        self.assertNotIn('"searched"', expired.working_context)
         await expand_context(expired, run.id)
         self.assertNotIn(first, expired.evidence)
 

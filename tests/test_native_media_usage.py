@@ -132,6 +132,20 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(finish.call_count, 1)
                 self.assertIsNotNone(finish.call_args.kwargs["error"])
 
+    def test_cache_tokens_are_part_of_prompt_exactly_once(self):
+        expected = {"prompt_tokens": 30, "completion_tokens": 2, "total_tokens": 32, "cached_tokens": 16}
+        self.assertEqual(llm_logger.native_usage({
+            "input_tokens": 30, "input_tokens_details": {"cached_tokens": 16}, "output_tokens": 2,
+        }), expected)
+        self.assertEqual(llm_logger.native_usage({
+            "input_tokens": 11, "cache_read_input_tokens": 16, "cache_creation_input_tokens": 3,
+            "output_tokens": 2,
+        }, anthropic=True), expected)
+        self.assertEqual(llm_logger.native_usage({
+            "promptTokenCount": 30, "cachedContentTokenCount": 16, "candidatesTokenCount": 2,
+        }), expected)
+        self.assertEqual(llm_logger.native_usage({"input_tokens": 0}), {"prompt_tokens": 0})
+
     def test_unknown_usage_is_visible_in_model_rows(self):
         row = {"spec": "openai:image", "calls": 2, "failures": 1, "unknown_usage_calls": 2}
         lines = format_usage_lines({"totals": row, "by_spec": [row]})

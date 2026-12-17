@@ -36,13 +36,34 @@ docker compose exec bot python scripts/doctor.py --json --runtime
 
 日常健康检查每分钟只读一次消息表的最新主键，空库也能通过。整库 `PRAGMA quick_check(1)` 由独立任务按进程本地时间每天 04:00 执行。首次启动登记下次检查时间，错过时在服务恢复后补检。状态保存在数据目录的 `database-integrity.json`，也可从 `health.json` 的 `database_integrity` 读取。首次巡检前 `ok` 为 null，检查失败会使 `database_ok` 为 false，后续普通探针成功也会保留故障信息，直到下次巡检成功。排障时可用 `scripts/database_maintenance.py` 手动检查数据库。
 
-### Planner 用量
+### 模型用量与 Planner 开销
+
+```bash
+docker exec "$(docker compose ps -q bot)" python scripts/token_usage.py --days 7
+python scripts/token_usage.py --db /path/to/history.db --since 2026-10-20T12:00:00
+```
+
+脚本以只读方式打开 SQLite，按总量、自然日、角色和角色下的调用点输出 JSON。默认查看最近 7 天，`--since` 包含起始时刻，未指定时区时按运行环境本地时间解释。数据库依次取 `--db`、`LLM_CHAT_DATABASE_PATH`、`LLM_CHAT_DATA_DIR` 下的 `history.db`，最后使用当前目录的 `data/history.db`。旧库也能直接查询，缺失的分步、缓存和字符统计保留为 `null`。
+
+每个候选模型尝试占一条 `llm_usage` 记录，含失败和回退。用 `calls`、`failures` 和 `unknown_usage_calls` 区分调用次数、失败次数和用量未完整返回的次数。某一步缺失用量时仍保留其他步骤的已知小计。成功次数与 Token 覆盖率需分开解读。
+
+- `cache_ratio` 按命中缓存的输入 Token 除以同期有完整用量和缓存计数的输入 Token（`cache_prompt_tokens`）计算。显式返回零命中也计入分母，覆盖的尝试数见 `cache_calls`。缓存量已包含在输入中。
+- `api_steps` 累加模型请求步骤，同一步内部的网络重试不单列。`tool_rounds` 按工具批次累计，同轮并行调用多个工具算一轮。覆盖的尝试数见 `step_calls`。
+- `context_chars` 按分区累加各次请求实际携带的文本字符，重复发送的历史会重复计入，不含图片字节。覆盖的尝试数见 `context_calls`。字符数便于定位增长来源，不能直接换算费用。
 
 按 `llm_usage.caller` 区分参与判断（`planner:passive`、`planner:proactive`）和执行规划（如 `chat:reply:plan`）。一次执行可能经历多次模型请求。该行已经累计本次模型尝试的多步用量，不要再叠加分步数据。
 
-兼容 OpenAI 的调用可用日志 `[agent_step]` 中的 `call_id` 关联 `[CALL>]`。执行规划也将分步指标保存在 `agent_runs.state_json.step_metrics`。每步记录输入、输出、总 Token 和命中缓存的输入 Token。上游未提供的值为 `null`。缓存量是输入的子集。另有 `context_chars` 按字符统计历史、研究索引、送达候选、工具定义与结果等，不含图片字节，不能直接换算成费用。
+兼容 OpenAI 的调用可用 `llm_usage.call_id` 关联日志 `[agent_step]` 和 `[CALL>]`。执行规划也将分步指标保存在 `agent_runs.state_json.step_metrics`。每步记录输入、输出、总 Token 和命中缓存的输入 Token。上游未提供的值为 `null`。
 
 跨轮追问优先使用原生引用或已定位的接话对应的资料。其他近期记录提供索引，执行规划可用 `inspect_memory(run_id)` 展开，仍受会话、时效和纠正版本约束。诊断时仅导出汇总数值，不复制上下文或研究正文。
+
+执行规划只预览已入库、可以按 ID 回读的长背景消息。当前请求和直接引用保留原文。检索返回中相同的来源属性合并到 `item_defaults`，超出上下文预算时先缩短较早轮次的摘录。原始记录、校验字段和实际发送内容不受预览影响。
+
+### 自动识图缓存
+
+群聊的自动识图结果先查内存，再查聊天库旁的 `history.vision.sqlite3`。仅保存成功的描述和分类，描述可能含图中文字，应按私人数据保管。缓存键区分群、原图、视觉模型配置和提示词。命中不会续期，7 天后失效，下次写入清除过期项。磁盘最多保留 4,096 条，每条最多 8 KiB。私聊仅用内存。缓存不可用时继续正常识图。
+
+自动识图会缩小超大、非长条 JPEG 的输入副本，原图仍可用于生图和查证。模型返回的 `cached_tokens` 衡量服务端输入缓存，本地复用识图结果不会发起新请求。
 
 ## NapCat 自动接入
 

@@ -535,23 +535,23 @@ class ModelReliabilityTests(unittest.IsolatedAsyncioTestCase):
     async def test_one_vision_caller_cancelling_does_not_cancel_shared_recognition(self):
         manager = ModelManager()
         entered, release = asyncio.Event(), asyncio.Event()
-        expected = {"description":"a cat", "is_meme":False, "topic":None}
+        expected = {"description":"a cat", "is_meme":False, "topic":None, "random_eligible":False}
         async def recognize(*args, **kwargs):
             entered.set()
             await release.wait()
             return expected
         manager._vision_analysis_cache.clear()
         with patch.object(manager,"_vision_cache_limit",return_value=5), patch.object(manager,"_analyze_image_for_meme_uncached",AsyncMock(side_effect=recognize)) as generate:
-            first = asyncio.create_task(manager._get_image_analysis("test-image",session_id="group_71",caller="test"))
+            first = asyncio.create_task(manager._get_image_analysis("test-image",session_id="private_71",caller="test"))
             await entered.wait()
-            second = asyncio.create_task(manager._get_image_analysis("test-image",session_id="group_71",caller="test"))
+            second = asyncio.create_task(manager._get_image_analysis("test-image",session_id="private_71",caller="test"))
             await asyncio.sleep(0)
             first.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await first
             release.set()
             self.assertEqual(await second, expected)
-            self.assertEqual(await manager._get_image_analysis("test-image",session_id="group_71",caller="test"), expected)
+            self.assertEqual(await manager._get_image_analysis("test-image",session_id="private_71",caller="test"), expected)
             generate.assert_awaited_once()
             self.assertEqual(manager._vision_pending, {})
         manager._vision_analysis_cache.clear()

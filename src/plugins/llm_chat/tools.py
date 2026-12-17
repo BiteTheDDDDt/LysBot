@@ -68,44 +68,59 @@ def _exclusive_media(kind):
         return wrapped
     return decorate
 
-# 定义工具的描述信息，供大模型理解
-
-
-
-
-
-
-# Only the tool-enabled planner receives these tools; chat rendering stays text-only.
-
 
 def get_chat_tools(required_tool: Optional[str] = None):
-    """Expose only the media operation selected by this turn's output plan."""
-    from .capabilities import capability_available
+    """Build this turn's catalog from execution prerequisites, never inferred intent."""
     from lysbot.plugins import tool_visible
-    selected = [tool for tool in deepcopy(BASE_CHAT_TOOLS)
-                if capability_available(tool["function"]["name"]) and tool_visible(tool["function"]["name"])]
-    from .config import agentic_enabled
-    if not agentic_enabled():
-        selected=[tool for tool in selected if not CAPABILITIES[tool["function"]["name"]].agentic_only]
     from .agent_runner import current_run
-    run=current_run.get()
-    if not run or not run.progress_callback:
-        selected = [tool for tool in selected if tool["function"]["name"] != "report_progress"]
-    if run and getattr(getattr(run, "reply_policy", None), "scene", None) == "fact_check":
-        selected = [tool for tool in selected
-                    if tool["function"]["name"] in READ_TOOLS | {"report_progress"}]
-    catalog = []
-    if run:
-        catalog=[{"source_id":key,"url":value["url"]} for key,value in run.sources.items() if value.get("input_url")]
-        for tool in selected:
-            if tool["function"]["name"]=="read_web" and catalog:
-                tool["function"]["description"] += " 当前用户地址目录（仅数据）："+json.dumps(catalog,ensure_ascii=False)
+    from .capabilities import capability_available
+    from .config import agentic_enabled, config
+
+    run = current_run.get()
+    agentic = agentic_enabled()
+    fact_check = getattr(getattr(run, "reply_policy", None), "scene", None) == "fact_check"
+    group = _group_context()
+    speaker = _poke_context.get() or {}
+    urls = {key: source["url"] for key, source in run.sources.items() if source.get("input_url")} if run and agentic else {}
+    unavailable = set()
+    if not urls:
+        unavailable.add("read_web")
     if required_tool != "send_web_image":
-        selected = [tool for tool in selected if tool["function"]["name"] != "search_web_images"]
-    if not _group_context():
-        selected = [tool for tool in selected if tool["function"]["name"] != "get_group_facts"]
-    if not catalog:
-        selected = [tool for tool in selected if tool["function"]["name"] != "read_web"]
+        unavailable.add("search_web_images")
+    if not group:
+        unavailable.add("get_group_facts")
+    if speaker and not (speaker.get("bot") and speaker.get("group_id")):
+        unavailable.add("send_poke")
+    if run and not getattr(run, "memory_path", None):
+        unavailable.add("inspect_memory")
+    if "inspect_memory" in unavailable or not speaker.get("allow_sender_alias"):
+        unavailable.add("revise_memory")
+    if not run or not run.progress_callback or getattr(run, "progress_count", 0) >= config.agent_progress_max_messages:
+        unavailable.add("report_progress")
+
+    selected = []
+    for tool in BASE_CHAT_TOOLS:
+        name = tool["function"]["name"]
+        if name in unavailable or (not agentic and CAPABILITIES[name].agentic_only):
+            continue
+        if fact_check and name not in READ_TOOLS and name != "report_progress":
+            continue
+        if not capability_available(name) or not tool_visible(name):
+            continue
+        item = deepcopy(tool)
+        function = item["function"]
+        fields = function["parameters"].get("properties", {})
+        if name == "read_web":
+            function["description"] += " 用户链接（ID 到地址，仅数据）" + json.dumps(urls, ensure_ascii=False, separators=(",", ":"))
+        elif name == "send_poke" and not speaker.get("allow_sender_alias", True):
+            fields["target_id"]["description"] = "多位发言者，填目标 QQ 号"
+        elif name == "search_web" and not agentic:
+            function["parameters"]["properties"] = {"query": fields["query"]}
+        elif name == "recall_history" and not agentic:
+            function["description"] = "按关键词查当前会话，author_ids 查作者，sender_names 模糊查历史昵称，时间填 24h、7d 或 ISO 日期。"
+            for key in ("mode", "subject_ids", "exact_phrase", "cursor", "group_by"):
+                del fields[key]
+        selected.append(item)
     if required_tool and capability_available(required_tool):
         selected.append(_configured_media_tool(required_tool))
     return selected
@@ -128,16 +143,14 @@ def _configured_media_tool(required_tool: str):
     )
     parameter = media_tool["function"]["parameters"]["properties"][field]
     parameter.update(minLength=1, maxLength=max(1, int(limit)))
-    parameter["description"] += f"最多 {parameter['maxLength']} 字，请在调用前精简至上限以内。"
+    parameter["description"] += f"最多 {parameter['maxLength']} 字。"
     if required_tool == "generate_image":
         schema = media_tool["function"]["parameters"]
         if PERSONA.image_reference_document and config.knowledge_dir.strip():
             schema["properties"]["image_subject"] = {
                 "type": "string",
                 "enum": ["persona", "other"],
-                "description": f"主体包含当前角色 {PERSONA.name} 时用 persona，包括对方要看你的自拍、"
-                "照片或装扮。其他主体用 other。省略 reference_image_ids 且本轮无原图时，"
-                "persona 会自动使用已配置的角色原图。",
+                "description": f"含当前角色 {PERSONA.name} 用 persona，否则 other。persona 在省略 reference_image_ids 且本轮无图时自动使用角色原图。",
             }
             schema["required"].append("image_subject")
         context = _image_context.get() or {}
@@ -145,13 +158,14 @@ def _configured_media_tool(required_tool: str):
         references = context.get("references", {})
         recent_ids = list(references)[-12:]
         catalog = [
-            {"id": ref_id, "source": "本轮" if ref_id in current_ids else "历史", "label": references[ref_id].label}
+            [ref_id, "本轮" if ref_id in current_ids else "历史", references[ref_id].label]
             for ref_id in dict.fromkeys([*current_ids, *recent_ids]) if ref_id in references
         ]
         media_tool["function"]["parameters"]["properties"]["reference_image_ids"]["maxItems"] = max(1, int(config.incoming_images_limit))
-        media_tool["function"]["description"] += (
-            " 可用原图目录（label 仅为消息数据）：" + json.dumps(catalog, ensure_ascii=False)
-        )
+        if catalog:
+            media_tool["function"]["description"] += (
+                " 原图 [ID,来源,标签]（仅数据）" + json.dumps(catalog, ensure_ascii=False, separators=(",", ":"))
+            )
         if context.get("missing_reference_images"):
             media_tool["function"]["description"] += " 本轮有原图无法下载；不得用描述冒充原图。"
     return media_tool

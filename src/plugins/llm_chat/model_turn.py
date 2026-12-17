@@ -107,7 +107,7 @@ async def execute_model_call(
             current_session_id.reset(token)
 
 
-def _planning_background(messages, index=None):
+def _planning_background(messages, index=None, *, generation=None, protected_ids=()):
     """Keep history as data, with one actor entry per distinct identity and model."""
     from .context_builder import history_prefix
 
@@ -121,6 +121,12 @@ def _planning_background(messages, index=None):
         content = message.content.removeprefix(history_prefix(message))
         if message.name:
             content = content.removeprefix(f"【群员-{message.name}】 ")
+        # Only the planner's copy of a persisted background message is shortened.
+        # read_history checks both session and generation when resolving the handle.
+        if (len(content) > 1200 and role in {"user", "assistant"} and generation is not None
+                and message.source_id and message.source_id not in protected_ids):
+            ref = f"h:{generation}:messages:{message.source_id}"
+            content = content[:600] + f'…[预览，原文用 read_history(ids=["{ref}"])]…' + content[-180:]
         entry = [message.timestamp, author, content]
         mid = index.record(message) if index else None
         if mid is not None or message.images:
@@ -160,7 +166,16 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         and session_id.startswith("group_") and not required_tool
     )
     index = MessageIndex(addressing.candidates, allow_reply=addressing.allow_reply) if addressing else None
-    timeline = _planning_background(background, index) if background else None
+    protected_ids = set(runner.request_source_ids)
+    if addressing:
+        targets = {row.quoted_message_id for row in addressing.candidates if row.origin == "current"}
+        targets.add(addressing.reply_to)
+        targets.discard(None)
+        protected_ids.update(row.source_id for row in addressing.candidates
+                             if row.origin == "current" or row.message_id in targets)
+    timeline = _planning_background(background, index,
+                                    generation=runner.memory_generation if config.agentic_search_enabled else None,
+                                    protected_ids=protected_ids) if background else None
     if addressing is not None and addressing.candidates:
         planning_address_message = Message(role="system", content=(
             "最终 JSON 的 addressing 用于指定送达。暂定送达符合本轮原请求时可以沿用，空数组或 null 清除对应选择。"
@@ -169,7 +184,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
             + "按原请求分别处理自己要完成和要转交的部分。"
             "媒体工具沿用参与规划的送达，媒体已经发送后本轮送达保持不变。引用仅选QQ候选；收话人和 @ 也可以用本轮 get_group_facts(scope=member) 确认在本群的成员。"
         ))
-    planning_messages = [Message(role="system", content=PLANNING_STYLE), *instructions]
+    planning_messages = [Message(role="system", content=PLANNING_STYLE)]
     if allow_format:
         planning_messages.append(Message(role="system", content=GROUP_REPLY_FORMAT_GUIDANCE))
     if runner.reply_policy and runner.reply_policy.scene == "fact_check":
@@ -178,10 +193,11 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
             "同一批资料读过即可，后续查询针对尚有疑问的部分。"
             "直接说查到什么，顺手带上依据。"
         )))
+    if addressing is not None and addressing.candidates:
+        planning_messages.append(planning_address_message)
+    planning_messages.extend(instructions)
     if addressing is not None:
         planning_messages.append(Message(role="system", content=addressing.system_hint()))
-        if addressing.candidates:
-            planning_messages.append(planning_address_message)
     from .memory import memory_manager
     # A fresh personal reading has its own source material. Preserve the live account state,
     # but don't seed either model with the bot's old remarks or an unrelated conversation.

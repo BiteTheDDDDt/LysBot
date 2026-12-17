@@ -16,7 +16,10 @@
         total_tokens INTEGER DEFAULT 0,
         latency_ms INTEGER,
         success INTEGER DEFAULT 1,
-        fallback_attempt INTEGER DEFAULT 0
+        fallback_attempt INTEGER DEFAULT 0,
+        usage_known INTEGER NOT NULL DEFAULT 0,
+        call_id TEXT, cached_tokens INTEGER, api_steps INTEGER, tool_rounds INTEGER,
+        context_chars TEXT
     )
 
 提供 record_usage / query_session / query_global 三个异步函数。
@@ -24,6 +27,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 
@@ -85,6 +89,14 @@ async def _get_db() -> aiosqlite.Connection:
                 "UPDATE llm_usage SET usage_known=1 "
                 "WHERE prompt_tokens>0 OR completion_tokens>0 OR total_tokens>0"
             )
+        # Nullable metadata-only additions. Keep historical rows unknown and avoid
+        # rewriting them or introducing a second per-step writer.
+        for name, kind in (
+            ("call_id", "TEXT"), ("cached_tokens", "INTEGER"), ("api_steps", "INTEGER"),
+            ("tool_rounds", "INTEGER"), ("context_chars", "TEXT"),
+        ):
+            if name not in columns:
+                await _db.execute(f"ALTER TABLE llm_usage ADD COLUMN {name} {kind}")
         await _db.execute("CREATE INDEX IF NOT EXISTS idx_usage_ts ON llm_usage(ts)")
         await _db.execute("CREATE INDEX IF NOT EXISTS idx_usage_session_ts ON llm_usage(session_id, ts)")
         await _db.execute("CREATE INDEX IF NOT EXISTS idx_usage_spec_ts ON llm_usage(spec, ts)")
@@ -95,8 +107,8 @@ async def _get_db() -> aiosqlite.Connection:
 
 
 async def close_db() -> None:
-    """供 on_shutdown 钩子使用。"""
-    global _db, _initialized
+    """Close after draining writers. A fresh event loop needs fresh locks."""
+    global _db, _initialized, _db_lock, _write_lock
     if _db is not None:
         try:
             await _db.close()
@@ -104,6 +116,8 @@ async def close_db() -> None:
             pass
         _db = None
         _initialized = False
+    _db_lock = asyncio.Lock()
+    _write_lock = asyncio.Lock()
 
 
 async def record_usage(
@@ -116,6 +130,11 @@ async def record_usage(
     latency_ms: int,
     success: bool,
     fallback_attempt: int = 0,
+    call_id: str | None = None,
+    api_steps: int | None = None,
+    tool_rounds: int | None = None,
+    context_chars: dict[str, int] | None = None,
+    usage_complete: bool = True,
 ) -> None:
     """写入一条调用记录。失败只 log，不抛。"""
     try:
@@ -132,8 +151,9 @@ async def record_usage(
                     "INSERT INTO llm_usage "
                     "(ts, session_id, role, spec, provider, model_id, caller, "
                     " prompt_tokens, completion_tokens, total_tokens, "
-                    " latency_ms, success, fallback_attempt, usage_known) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " latency_ms, success, fallback_attempt, usage_known, "
+                    " call_id, cached_tokens, api_steps, tool_rounds, context_chars) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         datetime.now().isoformat(),
                         session_id or "_unknown_",
@@ -148,9 +168,11 @@ async def record_usage(
                         int(latency_ms),
                         1 if success else 0,
                         int(fallback_attempt),
-                        int(all(u.get(key) is not None for key in (
+                        int(usage_complete and all(u.get(key) is not None for key in (
                             "prompt_tokens", "completion_tokens", "total_tokens",
                         ))),
+                        call_id, u.get("cached_tokens"), api_steps, tool_rounds,
+                        json.dumps(context_chars, separators=(",", ":")) if context_chars else None,
                     ),
                 )
                 await db.commit()

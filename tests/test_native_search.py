@@ -202,6 +202,15 @@ class NativeTransportTests(unittest.IsolatedAsyncioTestCase):
         result = await self.request(lambda request: httpx.Response(200, json=completed()))
         self.assertEqual(result["usage"]["total_tokens"], 14)
 
+    async def test_search_validation_failure_preserves_supplied_usage(self):
+        payload = completed()
+        payload["output"].pop(0)
+        payload["usage"]["input_tokens_details"] = {"cached_tokens": 8}
+        with self.assertRaisesRegex(RuntimeError, "no completed web_search_call"):
+            await self.request(lambda request: httpx.Response(200, json=payload))
+        usage = native.finish_call.call_args.kwargs["usage"]
+        self.assertEqual((usage["total_tokens"], usage["cached_tokens"]), (14, 8))
+
     async def test_disconnect_and_done_without_terminal_response_fail(self):
         for ending in ("", "data: [DONE]\n\n"):
             with self.assertRaisesRegex(RuntimeError, "before response.completed"):

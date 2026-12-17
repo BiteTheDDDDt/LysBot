@@ -8,6 +8,7 @@ import httpx
 from openai import AsyncOpenAI
 
 from .config import config, get_tool_usage_prompt, NO_TOOL_PROMPT
+from .llm_logger import native_usage
 from .providers import parse_spec, model_supports_tools
 from .streaming import collect_completion
 from .model_types import (
@@ -359,11 +360,7 @@ class ClaudeAdapter(ModelAdapter):
             response = await request_with_retry(request, operation=self.model_name)
             data = response.json()
             text = data.get("content", [{}])[0].get("text", "")
-            u = data.get("usage") or {}
-            pt = int(u.get("input_tokens", 0) or 0)
-            ct = int(u.get("output_tokens", 0) or 0)
-            usage = {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
-            return ChatResponse(text, usage=usage)
+            return ChatResponse(text, usage=native_usage(data.get("usage"), anthropic=True))
 
     async def chat_with_images(
         self,

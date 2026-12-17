@@ -10,6 +10,8 @@ nonebot.init()
 
 from src.plugins.llm_chat import model_adapters, models, tools
 from src.plugins.llm_chat.config import config
+from src.plugins.llm_chat.llm_logger import LLMCall
+from src.plugins.llm_chat.model_types import current_model_call
 
 
 class FakeToolMessage:
@@ -115,6 +117,8 @@ class MultiRoundToolTests(unittest.IsolatedAsyncioTestCase):
                 return "图片已生成并发送"
             return "unexpected"
 
+        candidate = LLMCall("test", "planner", adapter.model_name, "planner")
+        self.addCleanup(current_model_call.reset, current_model_call.set(("planner", candidate)))
         with (
             patch.object(config, "llm_max_tool_rounds", 3),
             patch.object(model_adapters, "model_supports_tools", return_value=True),
@@ -130,6 +134,7 @@ class MultiRoundToolTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(str(response), "喏，按你喜欢的样子画出来了。")
+        self.assertEqual((len(candidate.steps), candidate.tool_rounds), (3, 2))
         self.assertEqual(
             [name for name, _ in executed],
             ["recall_history", "generate_image"],

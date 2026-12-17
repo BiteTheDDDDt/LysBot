@@ -19,6 +19,7 @@ import asyncio
 import hashlib
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
@@ -138,13 +139,15 @@ class LLMCall:
     model: str
     caller: str
     session_id: str = "_unknown_"
-    messages: list = field(default_factory=list)
     start_ts: float = field(default_factory=time.perf_counter)
     extra: dict = field(default_factory=dict)
+    steps: list[dict] = field(default_factory=list)
+    tool_rounds: int = 0
+    finished: bool = False
 
 
 def _new_call_id() -> str:
-    return uuid.uuid4().hex[:8]
+    return uuid.uuid4().hex[:16]
 
 
 def start_call(
@@ -156,25 +159,40 @@ def start_call(
     session_id: str = "_unknown_",
     extra: dict | None = None,
 ) -> LLMCall:
+    messages = list(messages)
     call = LLMCall(
         call_id=_new_call_id(),
         role=role,
         model=model,
         caller=caller,
         session_id=session_id,
-        messages=list(messages),
         extra=dict(extra or {}),
     )
     formatted = "\n".join(
         _format_message(m, i, call.role)
-        for i, m in enumerate(call.messages)
+        for i, m in enumerate(messages)
     )
     llm_logger.info(
         "[CALL>] id={cid} role={role} model={model} caller={caller} session={sid} msgs={n}\n{body}",
         cid=call.call_id, role=role, model=model, caller=caller, sid=session_id,
-        n=len(call.messages), body=formatted or "  <no messages>",
+        n=len(messages), body=formatted or "  <no messages>",
     )
     return call
+
+
+def _step_usage(steps: list[dict]) -> tuple[dict, bool, dict]:
+    """Count each step once, including paid work before a later failure."""
+    usage = Counter()
+    chars = Counter()
+    complete = True
+    for step in steps:
+        counts = native_usage(step) or {}
+        complete &= all(key in counts for key in ("prompt_tokens", "completion_tokens", "total_tokens"))
+        usage.update(counts)
+        chars.update(step["context_chars"])
+    if any(step.get("cached_tokens") is None for step in steps):
+        usage.pop("cached_tokens", None)
+    return dict(usage), complete, dict(chars)
 
 
 def finish_call(
@@ -190,7 +208,17 @@ def finish_call(
     import asyncio as _asyncio
     from .usage_db import record_usage
 
+    if call.finished:
+        return
+    call.finished = True
     latency_ms = int((time.perf_counter() - call.start_ts) * 1000)
+    context_chars = None
+    usage_complete = True
+    if call.steps:
+        # The adapter's turn total covers the same requests and may span fallbacks.
+        usage, usage_complete, context_chars = _step_usage(call.steps)
+    elif getattr(response, "usage_reported", True) is False:
+        usage = None
 
     # 持久化（fire-and-forget），失败/成功都记
     try:
@@ -204,6 +232,11 @@ def finish_call(
             latency_ms=latency_ms,
             success=(error is None),
             fallback_attempt=fallback_attempt,
+            call_id=call.call_id,
+            api_steps=len(call.steps) or 1,
+            tool_rounds=call.tool_rounds,
+            context_chars=context_chars,
+            usage_complete=usage_complete,
         ))
         _usage_tasks.add(task)
         task.add_done_callback(_usage_tasks.discard)
@@ -292,7 +325,7 @@ class NativeCall:
                     error=error or self.error, usage=self.usage, fallback_attempt=self.fallback_attempt)
 
 
-def native_usage(payload):
+def native_usage(payload, *, anthropic=False):
     """Normalize supplied counters; missing values remain unknown."""
     if not isinstance(payload, dict):
         return None
@@ -300,6 +333,7 @@ def native_usage(payload):
         "prompt_tokens": ("prompt_tokens", "input_tokens", "promptTokenCount"),
         "completion_tokens": ("completion_tokens", "output_tokens", "candidatesTokenCount"),
         "total_tokens": ("total_tokens", "totalTokenCount"),
+        "cached_tokens": ("cached_tokens", "cachedContentTokenCount"),
     }
     result = {}
     for target, names in aliases.items():
@@ -308,6 +342,21 @@ def native_usage(payload):
             if type(value) is int and value >= 0:
                 result[target] = value
                 break
+    if anthropic:
+        # Messages API input_tokens excludes cache reads and writes. Match the
+        # inclusive prompt totals of the other APIs, without adding to total twice.
+        for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+            value = payload.get(key)
+            if type(value) is int and value >= 0:
+                if "input_tokens" in payload and "prompt_tokens" in result:
+                    result["prompt_tokens"] += value
+                if key == "cache_read_input_tokens":
+                    result["cached_tokens"] = value
     if "total_tokens" not in result and all(k in result for k in ("prompt_tokens", "completion_tokens")):
         result["total_tokens"] = result["prompt_tokens"] + result["completion_tokens"]
+    details = payload.get("input_tokens_details") or payload.get("prompt_tokens_details")
+    if isinstance(details, dict):
+        cached = details.get("cached_tokens")
+        if type(cached) is int and cached >= 0:
+            result["cached_tokens"] = cached
     return result or None

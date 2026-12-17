@@ -64,7 +64,7 @@ def _rows(run, cutoff, target_ids=(), run_id=None):
         return [(row, True) for row in targets] + [(row, False) for row in recent]
 
 
-def _index(rid, state, updated):
+def _index(rid, state, updated, cutoff):
     """Do not turn passively inherited sources into a new piece of research."""
     note = {"run_id": rid, "at": time.strftime("%H:%M", time.localtime(updated))}
     question = state.get("user_question", "")
@@ -78,6 +78,29 @@ def _index(rid, state, updated):
     ))
     if kinds:
         note["sources_available"] = kinds
+    # A topic is enough to find a prior investigation, without injecting the
+    # answer, copying citations or extending their lifetime on every turn.
+    available = state.get("sources") or {}
+    queries = []
+    for ref, item in (state.get("evidence") or {}).items():
+        if item.get("read_state") != "native_search" or "context_origin_at" in item:
+            continue
+        query = (item.get("query") or "").strip()[:80]
+        if not query or query in note.get("question", "") or query in queries:
+            continue
+        if all(available.get(key, {}).get("created_at", 0) >= cutoff for key in [ref, *item.get("source_ids", [])]):
+            queries.append(query)
+        if len(queries) == 2:
+            break
+    if queries:
+        note["searched"] = queries
+    titles = dict.fromkeys(
+        item["title"][:60] for item in (state.get("evidence") or {}).values()
+        if item.get("kind") == "knowledge" and item.get("read_state") == "original"
+        and "context_origin_at" not in item and item.get("title")
+    )
+    if titles:
+        note["documents_read"] = list(titles)[:2]
     if state.get("api_errors"):
         note["has_errors"] = True
     return note
@@ -132,7 +155,9 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
             fresh = await asyncio.to_thread(refresh_evidence, {**old, "id": ref})
             if fresh:
                 checked[ref] = fresh
-                sources.append({"id": ref, "kind": "knowledge", "excerpt": fresh["excerpt"][:900]})
+                sources.append({"id": ref, "kind": "knowledge", "title": fresh["title"],
+                                "document_id": fresh["document_id"], "excerpt": fresh["excerpt"][:900],
+                                "truncated": fresh["truncated"] or len(fresh["excerpt"]) > 900})
         elif ref.startswith("qq:") and old.get("kind") == "group_facts":
             sources.append({**old, "id": ref, "freshness": "previous_turn_not_refetched"})
         elif ref.startswith(("h:", "i:")):
@@ -238,7 +263,7 @@ async def restore_context(run):
         if targeted or interrupted:
             note = await _details(run, rid, state, updated, status, cutoff, remaining, reason if targeted else None)
         else:
-            note = _index(rid, state, updated)
+            note = _index(rid, state, updated, cutoff)
         if not note or (size := len(_json(note))) > remaining:
             continue
         notes.append(note)
@@ -254,7 +279,7 @@ async def restore_context(run):
         run.context_run_ids = [note["run_id"] for note in notes]
         run.context_questions = questions
         run.working_context = (
-            "近期工作索引（历史资料）。追问或纠正需要旧依据时用 inspect_memory(run_id) 展开，已有 sources 可直接用。"
-            "answer 是已发文本，planning_result 记录当时意图；联网和群资料保留当时状态。\n"
+            "近期工作索引（历史资料）。已查主题或文档相关时用 inspect_memory(run_id) 展开。"
+            "已有 sources 直接用，只补缺口或更新时效。answer 是已发文本，planning_result 是当时意图。\n"
             + _json(notes)
         )

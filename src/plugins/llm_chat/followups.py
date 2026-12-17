@@ -99,13 +99,9 @@ def context(group, records=None):
     if not records:
         return ""
     return (
-        "这是未引用、未@的潜在接话。先判断当前在跟谁说，再看内容。"
-        "对方回应你近期发言中的具体问题、邀请或梗，或补充、纠正、反馈同一件事时，可以自然续上。"
-        "不同群友也可以接住你的话，判断依据是具体内容。话题相同或时间相邻只能辅助判断；群友也可能是在彼此交流。"
-        "填写 followup_target=bot|other|unclear。选 bot 时填写对应的 followup_anchor_id，（能确定时填写）；"
-        "对象是别人或不清楚时旁听。确定在接你的话后，对照那条已发回复：这次回答会多解决哪个问题、补哪条观点，或接住哪个笑点？"
-        "若只能换个例子重说同一结论，或对方已接过你的提醒继续讨论，选 silent。"
-        "几句连着说的内容当成一轮来听，有一个值得回应的点就只接那个点。"
-        "近期可接的 Bot 回复（对话资料，candidate_message_ids 是当时已经看到该回复的候选消息编号）：\n"
-        + json.dumps(records, ensure_ascii=False)
+        "这轮没有引用或 @。填写 followup_target=bot|other|unclear。任何群友回应你的问题、邀请或梗，"
+        "或补充、纠正、反馈同一件事，可选 bot 并填接续的 followup_anchor_id。仅时间相邻或同话题不足以确定对象。"
+        "指向他人、对象不清、只会重说旧结论或群友已接过话题时旁听。连发视为一轮，只接值得回应的新问题、观点或笑点。"
+        "近期 Bot 回复（candidate_message_ids 为能看到该回复的候选消息编号）：\n"
+        + json.dumps(records, ensure_ascii=False, separators=(",", ":"))
     )

@@ -5,10 +5,13 @@ This module creates no provider clients or model manager.
 import asyncio
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from .providers import parse_spec
 from .text_safety import unicode_safe
+
+if TYPE_CHECKING:
+    from .llm_logger import LLMCall
 
 
 REQUEST_TIMEOUT_EXTRA_KEY = "_request_timeout"
@@ -38,7 +41,7 @@ class ModelTurnTimeout(asyncio.TimeoutError):
 
 # 跨 await 传递当前会话 id；嵌套 LLM 调用（如工具内 model_manager.chat）自动继承
 current_session_id: ContextVar[Optional[str]] = ContextVar("current_session_id", default=None)
-current_model_call: ContextVar[tuple[str, str | None]] = ContextVar("current_model_call", default=("", None))
+current_model_call: ContextVar[tuple[str, Optional["LLMCall"]]] = ContextVar("current_model_call", default=("", None))
 
 
 @dataclass
@@ -82,6 +85,7 @@ class ChatResponse(str):
             text = ""
         obj = str.__new__(cls, unicode_safe(text))
         obj.reasoning_details = unicode_safe(reasoning_details)
+        obj.usage_reported = usage is not None
         obj.usage = usage or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         obj.model_spec = model_spec
         obj.primary_spec = primary_spec
@@ -144,7 +148,7 @@ def _step_tokens(response: Any) -> dict[str, int | None]:
         "total_tokens": field(usage, "total_tokens"),
         "cached_tokens": field(field(usage, "prompt_tokens_details"), "cached_tokens"),
     }
-    return {key: int(n) if isinstance(n, int) or (isinstance(n, str) and n.isdecimal()) else None
+    return {key: int(n) if (type(n) is int and n >= 0) or (isinstance(n, str) and n.isdecimal()) else None
             for key, n in tokens.items()}
 
 
