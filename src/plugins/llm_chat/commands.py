@@ -1,11 +1,13 @@
 """命令处理"""
 import asyncio
+import re
 from nonebot import logger, on_command
 from nonebot.permission import SUPERUSER
 from nonebot.exception import FinishedException
 from nonebot.adapters.onebot.v11 import (
     Bot,
     GroupMessageEvent,
+    PrivateMessageEvent,
     MessageEvent,
     Message,
     MessageSegment
@@ -15,7 +17,7 @@ from datetime import datetime
 
 from .models import model_manager, Message as LLMMessage
 from .memory import memory_manager
-from .config import config
+from .config import PERSONA, config
 from . import usage_db
 from .conversation import serialized_turn, session_key
 from .daily_luck import daily_luck_score
@@ -71,6 +73,44 @@ async def handle_memory_card(event: MessageEvent):
         encoded = await asyncio.to_thread(render)
         ensure_send_allowed(group_id)
         await memory_card_cmd.finish(MessageSegment.image(encoded))
+
+
+self_cmd = _command("self", {"自我认知", "随笔", "自述"}, takes_args=True)
+
+
+@self_cmd.handle()
+async def handle_self(event: MessageEvent, cmd_arg: Message = CommandArg()):
+    """The owner's journal always goes to their private chat, even when requested in a group."""
+    from lysbot import get_service_bot
+    from .card_renderer import card_png, render_document
+    from .card_templates import journal_card
+    from .conversation import ensure_send_allowed
+    from .delivery import deliver_once
+    from .reflections import journal_snapshot
+
+    arg = cmd_arg.extract_plain_text().strip()
+    if not isinstance(event, (GroupMessageEvent, PrivateMessageEvent)):
+        return
+    if arg and not re.fullmatch(r"[1-9][0-9]?", arg):
+        return
+    group_id = event.group_id if isinstance(event, GroupMessageEvent) else None
+    ensure_send_allowed(group_id)
+    data = await journal_snapshot(await memory_manager._get_db(), group_id, page=int(arg or 1))
+    doc = journal_card(data, PERSONA.name)
+    image = MessageSegment.image(await asyncio.to_thread(lambda: card_png(render_document(doc))))
+    ensure_send_allowed(group_id)
+    sender = get_service_bot()
+    if sender:
+        try:
+            status, _ = await deliver_once(
+                lambda: sender.send_private_msg(user_id=event.user_id, message=image),
+                session_id=session_key(event.user_id),
+            )
+            if status == "sent":
+                return
+        except Exception as exc:
+            logger.warning(f"[随笔] 私聊投递失败 {type(exc).__name__}")
+    await _finish_card(self_cmd, "角色随笔", "未确认私聊送达，请稍后私聊值班号重试")
 
 
 async def _record_command_interaction(
@@ -222,6 +262,7 @@ async def handle_help(event: MessageEvent):
 /help　查看这份帮助
 /model [provider:model_id]　查看或切换本会话聊天模型
 /summary [detail]　查看统计，详细内容私聊发送
+/self [页码]　查看角色随笔，卡片仅私聊发送
 /usage [24h|7d|30d|all] [global]　查看用量
 /meme　查看表情包统计
 

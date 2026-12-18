@@ -39,7 +39,7 @@ class CommandMatchingTests(unittest.IsolatedAsyncioTestCase):
         for private in (False, True):
             for text in ("/status", "/状态", "  /status  "):
                 self.assertTrue(await self.matches(commands.status_cmd, message_event(text, private=private)))
-            for name in ("model", "help", "summary", "usage", "meme"):
+            for name in ("model", "help", "summary", "usage", "meme", "self"):
                 matcher = getattr(commands, name + "_cmd")
                 event = message_event("/" + name, private=private)
                 self.assertFalse(await self.matches(matcher, event))
@@ -57,7 +57,7 @@ class CommandMatchingTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("这些词开头", text)
             for name in ("status", "memory", "jrrp", "dczx"):
                 self.assertIn("/" + name, public)
-            for name in ("help", "model", "summary", "usage", "meme"):
+            for name in ("help", "model", "summary", "usage", "meme", "self"):
                 self.assertIn("/" + name, admin)
             commands.config.trigger_words = ["小助手"]
             await commands.handle_help(message_event("/help", user_id=42))
@@ -79,9 +79,46 @@ class CommandMatchingTests(unittest.IsolatedAsyncioTestCase):
         for matcher, name, arg in (
             (commands.dczx_cmd, "/调查真相", "一个 主题"), (commands.model_cmd, "/模型", "openai:org/id"),
             (commands.summary_cmd, "/summary", "detail"), (commands.usage_cmd, "/用量", "global 7d"),
+            (commands.self_cmd, "/自我认知", "2"), (commands.self_cmd, "/随笔", "3"),
+            (commands.self_cmd, "/自述", "1"),
         ):
             self.assertFalse(await self.matches(matcher, message_event(name + arg, user_id=42)))
             self.assertTrue(await self.matches(matcher, message_event(name + " " + arg, user_id=42)))
+
+    async def test_journal_only_goes_to_master_in_private(self):
+        from src.plugins.llm_chat import reflections
+        from nonebot.adapters.onebot.v11 import MessageEvent
+        sender = SimpleNamespace(send_private_msg=AsyncMock(return_value={"message_id": 20}))
+        db = object()
+        with (
+            patch.object(commands.memory_manager, "_get_db", AsyncMock(return_value=db)),
+            patch.object(commands.self_cmd, "finish", AsyncMock()) as finish,
+            patch.object(commands, "_finish_card", AsyncMock()) as notice,
+            patch("lysbot.get_service_bot", return_value=sender),
+            patch.object(reflections, "journal_snapshot", AsyncMock(return_value={
+                "page": 2, "pages": 2, "days": 30, "total": 4, "notes": [("2026-05-26T08:00", "私密随笔")],
+                "active": None, "dream": None,
+            })) as read,
+        ):
+            await commands.handle_self(message_event("/self 2", private=True, user_id=42), Message("2"))
+            read.assert_awaited_once_with(db, None, page=2)
+            self.assertEqual(sender.send_private_msg.await_args.kwargs["message"].type, "image")
+            sender.send_private_msg.reset_mock()
+            group = message_event("/self", user_id=42)
+            await commands.handle_self(MessageEvent(**dict(group)), Message())
+            sender.send_private_msg.assert_not_awaited()
+            await commands.handle_self(group, Message())
+            read.assert_awaited_with(db, 7, page=1)
+            sent = sender.send_private_msg.await_args.kwargs
+            self.assertEqual((sent["user_id"], sent["message"].type), (42, "image"))
+            notice.assert_not_awaited()
+            sender.send_private_msg.side_effect = [{}, RuntimeError("私密随笔")]
+            for _ in range(2):
+                await commands.handle_self(group, Message())
+                notice.assert_awaited_once()
+                self.assertNotIn("私密随笔", str(notice.await_args))
+                notice.reset_mock()
+            finish.assert_not_awaited()
 
     async def test_unmatched_slashes_never_start_chat_or_proactive_work(self):
         with (
@@ -126,6 +163,10 @@ class CommandMatchingTests(unittest.IsolatedAsyncioTestCase):
             await commands.handle_usage(event, Message("7d extra"))
             await commands.handle_summary(event, Message("detail extra"))
             await commands.handle_model(event, Message("openai:a extra"))
+            with patch.object(commands.memory_manager, "_get_db", AsyncMock()) as db:
+                for arg in ("0", "01", "-1", "2 3", "其他群", "123456"):
+                    await commands.handle_self(event, Message(arg))
+                db.assert_not_awaited()
             for action in (send, read, set_model, usage):
                 action.assert_not_awaited()
 

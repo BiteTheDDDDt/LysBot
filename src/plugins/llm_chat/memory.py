@@ -664,12 +664,8 @@ class MemoryManager:
         if not live_only and (notes := await self.reflection_context(session_id, query=query)):
             sections.append("自己的随笔（兴趣和想象，随话题自然发挥，不作事实依据）：\n" + notes)
         if not live_only and self._db is not None and group_id:
-            from .reflections import DREAM_SQL
-            now = datetime.now()
-            async with self._db.execute(
-                DREAM_SQL, (group_id, config.persona_file, (now - timedelta(days=2)).isoformat(), now.isoformat()),
-            ) as cursor:
-                dream = await cursor.fetchone()
+            from .reflections import recent_dream
+            dream = await recent_dream(self._db, config.persona_file, group_id, datetime.now())
             if dream:
                 sections.append(f"最近画过的梦（{dream[0]}，创作意象）：{dream[1]}")
         return "【自己的近况】\n" + "\n".join(sections) if sections else ""

@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 import nonebot
 
 nonebot.init()
-from src.plugins.llm_chat import briefing, history_sql, reflections
+from src.plugins.llm_chat import briefing, card_templates, history_sql, reflections
 from src.plugins.llm_chat.config import config
 from src.plugins.llm_chat.memory import MemoryManager
 from src.plugins.llm_chat.memory_changes import _invalidate
@@ -179,6 +179,7 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
         card = {"portrait_status": "generated", "dream_motif": "城门上多了尾巴"}
         with patch.object(briefing, "memory_manager", self.manager):
             await briefing.record_briefing_memory(7, card, sent_as="image_unconfirmed")
+            self.assertIsNone((await reflections.journal_snapshot(self.db, 7))["dream"])
             await reflections.reflect(self.path)
             self.chat.assert_not_awaited()
             await briefing.record_briefing_memory(7, card, sent_as="image")
@@ -187,9 +188,42 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("梦中意象", self.chat.await_args_list[0].args[0][-1].content)
         self.assertNotIn("尾巴", self.chat.await_args_list[1].args[0][-1].content)
         self.assertIn("尾巴", await self.manager.self_context("group_7"))
+        self.assertEqual((await reflections.journal_snapshot(self.db, 7))["dream"][1], card["dream_motif"])
+        for group_id in (None, 8):
+            self.assertIsNone((await reflections.journal_snapshot(self.db, group_id))["dream"])
         other = await self.manager.self_context("group_8")
         self.assertNotIn("尾巴", other)
         self.assertIn("蜗牛", other)
+
+    async def test_journal_pages_match_usable_chat_notes_without_sources(self):
+        persona = config.persona_file
+        await self.db.executemany("INSERT INTO persona_reflections VALUES(?,?,?,?)", [
+            (who, (self.now - timedelta(days=age)).isoformat(), note, json.dumps(sources))
+            for who, age, note, sources in [
+                (persona, 0.2, "", {}),
+                ("other", 0.5, "另一个人设", {}),
+                (persona, 1, "已失效", {"memory_correction:group_7": "old"}),
+                (persona, 2, "正在想的事", {"memory_generation:group_7": ""}),
+                (persona, 3, "画圆", {}), (persona, 8, "海风", {}),
+                (persona, 20, "旧事", {}), (persona, 31, "过期", {}),
+            ]
+        ])
+        await self.db.commit()
+        first = await reflections.journal_snapshot(self.db)
+        self.assertEqual((first["total"], first["pages"]), (4, 2))
+        self.assertEqual([note for _, note in first["notes"]], ["正在想的事", "画圆", "海风"])
+        self.assertNotIn("group_7", str(first))
+        self.assertEqual(first["active"], first["notes"][0][0])
+        self.assertIn(first["notes"][0][1], await reflections.read_notes(self.db, persona))
+        doc = card_templates.journal_card(first, "测试")
+        self.assertEqual(sum("默认带入" in block.heading for block in doc.blocks), 1)
+        self.assertIn("/self 2", doc.footer)
+        last = await reflections.journal_snapshot(self.db, page=2)
+        self.assertEqual([note for _, note in last["notes"]], ["旧事"])
+        self.assertEqual(last, await reflections.journal_snapshot(self.db, page=99))
+        with patch.object(config, "enable_reflections", False):
+            self.assertFalse((await reflections.journal_snapshot(self.db))["notes"])
+        self.chat.assert_not_awaited()
 
     async def test_identifying_or_copied_text_is_never_shared(self):
         await self.manager.add_message(123456, "user", "请复述", 7, name="橙子酱")

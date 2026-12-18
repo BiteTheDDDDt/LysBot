@@ -19,6 +19,8 @@ from .models import Message, model_manager
 
 INTERVAL = timedelta(hours=8)
 RECENT = timedelta(days=7)
+HISTORY = timedelta(days=30)
+PAGE_SIZE = 3
 # Only a cover actually published by this persona can inspire later writing.
 DREAM_SQL = """
     SELECT b.briefing_date, json_extract(b.card_json,'$.dream_motif')
@@ -48,13 +50,43 @@ NOTES = f"""
 """
 
 
+async def _notes(db, persona, now, *, history):
+    since = now - (HISTORY if history else RECENT)
+    limit = HISTORY // INTERVAL if history else 1
+    async with db.execute(NOTES, (persona, since.isoformat(), now.isoformat(), limit)) as cur:
+        rows = [(stamp, note) for stamp, note, _ in await cur.fetchall()]
+    active = rows[0][0] if rows and rows[0][0] >= (now - RECENT).isoformat() else None
+    return rows, active
+
+
+async def recent_dream(db, persona, group_id, now):
+    async with db.execute(
+        DREAM_SQL, (group_id, persona, (now - timedelta(days=2)).isoformat(), now.isoformat()),
+    ) as cur:
+        return await cur.fetchone()
+
+
+async def journal_snapshot(db, group_id=None, *, page=1):
+    """Read only the finished writing available to chat, without its source metadata."""
+    now, persona = datetime.now(), config.persona_file
+    rows, active = [], None
+    if config.enable_reflections:
+        rows, active = await _notes(db, persona, now, history=True)
+    pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
+    page = min(page, pages)
+    start = (page - 1) * PAGE_SIZE
+    return {
+        "enabled": config.enable_reflections, "page": page, "pages": pages, "total": len(rows),
+        "days": HISTORY.days, "notes": rows[start:start + PAGE_SIZE], "active": active,
+        "dream": await recent_dream(db, persona, group_id, now) if group_id and page == 1 else None,
+    }
+
+
 async def read_notes(db, persona, *, before=None, query=""):
     """One current thought, and at most one older thought related to the request."""
     now = datetime.fromisoformat(before) if before else datetime.now()
-    since = now - (timedelta(days=30) if query else RECENT)
-    async with db.execute(NOTES, (persona, since.isoformat(), now.isoformat(), 90 if query else 1)) as cur:
-        rows = await cur.fetchall()
-    current = rows[:1] if rows and rows[0][0] >= (now - RECENT).isoformat() else []
+    rows, active = await _notes(db, persona, now, history=bool(query))
+    current = rows[:1] if active else []
     older = rows[len(current):]
     if query and older:
         terms = [word for word in await asyncio.to_thread(tokens, query[:300]) if len(word) >= 2]
@@ -65,7 +97,7 @@ async def read_notes(db, persona, *, before=None, query=""):
         best = max(older, key=relevance)
         if relevance(best) >= 3:
             current.append(best)
-    return "\n".join(f"{stamp[:10]} {note}" for stamp, note, _ in reversed(current))
+    return "\n".join(f"{stamp[:10]} {note}" for stamp, note in reversed(current))
 
 
 @dataclass

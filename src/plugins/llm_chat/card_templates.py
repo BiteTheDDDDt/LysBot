@@ -68,6 +68,28 @@ def format_usage_lines(stats):
     return usage_totals(stats) + [f"{name}  ·  {total}" for name, total in usage_models(stats)]
 
 
+def journal_card(data, name):
+    page, pages = data["page"], data["pages"]
+    blocks = []
+    for stamp, note in data["notes"]:
+        active = stamp == data["active"]
+        mode = "群聊默认带入" if active else "话题相关时回顾"
+        blocks.append(CardBlock(
+            f"{stamp[5:16].replace('T', ' ')}   ·   {mode}", [" ".join(note.split())],
+            accent=ACCENT_CYAN if active else ACCENT_BLUE,
+        ))
+    if not blocks:
+        blocks.append(CardBlock("暂时没有可用的随笔" if data["enabled"] else "角色随笔未开启"))
+    if data["dream"]:
+        date, motif = data["dream"]
+        blocks.append(CardBlock(f"本群梦境   ·   {date}", [motif], accent=ACCENT_VIOLET))
+    return CardDocument(
+        f"{name}的随笔", "自我认知", blocks,
+        subtitle=f"近 {data['days']} 天  ·  {data['total']} 篇  ·  第 {page} / {pages} 页",
+        footer=f"更早的随笔    /self {page + 1}" if page < pages else "",
+    )
+
+
 def build_card(template, data, *, group_name, group_id, date_label, activity_text="", portrait=None,
                member_portraits=None, activity_chart=None):
     label = f"{date_label}  ·  {str(group_name or group_id)[:48]}"
