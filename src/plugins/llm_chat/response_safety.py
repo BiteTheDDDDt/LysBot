@@ -8,6 +8,7 @@ from .capabilities import CAPABILITIES
 
 INVALID_REPLY = "这次回复异常，请稍后再试。"
 _TOOL_NAMES = frozenset({
+    "search_community", "read_community",
     "search_web_images", "send_web_image", "generate_image", "send_voice", "search_web", "recall_history", "send_poke", "send_meme", "start_fact_check", "get_daily_luck",
 })
 _LEADING_FENCE = re.compile(r"^```(?:json)?\s*", re.IGNORECASE)

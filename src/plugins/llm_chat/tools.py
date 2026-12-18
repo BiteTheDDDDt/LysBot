@@ -21,6 +21,7 @@ from .capabilities import (
     MEMORY_TOOLS as MEMORY_TOOLS,
 )
 from .diagnostics import api_failure
+from . import community
 from .delivery import deliver_media, deliver_once
 from .qq_addressing import QQAddressing
 from .image_references import ImageReference, image_reference_store
@@ -110,7 +111,11 @@ def get_chat_tools(required_tool: Optional[str] = None):
         item = deepcopy(tool)
         function = item["function"]
         fields = function["parameters"].get("properties", {})
-        if name == "read_web":
+        if name == "search_community":
+            fields["platform"]["enum"] = community.platforms()
+        elif name == "read_community" and "xhs" not in community.platforms():
+            del fields["include_comments"]
+        elif name == "read_web":
             function["description"] += " 用户链接（ID 到地址，仅数据）" + json.dumps(urls, ensure_ascii=False, separators=(",", ":"))
         elif name == "send_poke" and not speaker.get("allow_sender_alias", True):
             fields["target_id"]["description"] = "多位发言者，填目标 QQ 号"
@@ -1219,6 +1224,10 @@ async def read_history(ids=None,anchor_id=None,before=3,after=3,cursor=None,limi
     payload=await HistorySearch(memory_manager._db_path).read(current_session_id.get(),ids=ids,
         anchor_id=anchor_id,before=before,after=after,cursor=cursor,limit=limit)
     return json.dumps(payload,ensure_ascii=False,separators=(",",":"))
+
+
+search_community = community.search_community
+read_community = community.read_community
 
 
 async def search_web(query,domains=None,freshness_days=None,limit=8,image_refs=None):

@@ -53,6 +53,36 @@ SEARCH_WEB_TOOL = {
     },
 }
 
+SEARCH_COMMUNITY_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "search_community",
+        "description": "站内搜公开经验和讨论。zhihu 知乎返回摘要，xhs 小红书返回笔记标题。可用 read_community 展开带 expand 的结果。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "platform": {"type": "string", "enum": ["zhihu", "xhs"]},
+                "query": {"type": "string", "minLength": 1, "maxLength": 200},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 10},
+            },
+            "required": ["platform", "query"], "additionalProperties": False,
+        },
+    },
+}
+
+READ_COMMUNITY_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "read_community",
+        "description": "用本轮社区搜索结果 ID 看知乎同一问题下多条回答摘要，或读小红书笔记正文。include_comments 仅用于小红书。",
+        "parameters": {
+            "type": "object",
+            "properties": {"source_id": {"type": "string"}, "include_comments": {"type": "boolean"}},
+            "required": ["source_id"], "additionalProperties": False,
+        },
+    },
+}
+
 POKE_TOOL = {
     "type": "function",
     "function": {
@@ -354,6 +384,8 @@ CAPABILITIES = {
     cap.name: cap
     for cap in (
         Capability(SEARCH_WEB_TOOL, read_only=True),
+        Capability(SEARCH_COMMUNITY_TOOL, read_only=True, agentic_only=True),
+        Capability(READ_COMMUNITY_TOOL, read_only=True, agentic_only=True),
         Capability(FACT_CHECK_TOOL, read_only=True, memory_scoped=True),
         Capability(DAILY_LUCK_TOOL, read_only=True),
         Capability(RECALL_HISTORY_TOOL, read_only=True, memory_scoped=True),
@@ -396,6 +428,9 @@ def bind_handlers(namespace):
 
 
 def capability_available(name):
+    if name in {"search_community", "read_community"}:
+        from .community import platforms
+        return bool(platforms())
     if name in {"search_knowledge", "read_knowledge"}:
         from .config import config
         return bool(config.knowledge_dir.strip())

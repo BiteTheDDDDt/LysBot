@@ -1,7 +1,8 @@
 """Projections for the model only. Keep verified evidence and tool receipts intact."""
 import json
 
-_REPLAYABLE = {"query_history", "recall_history", "read_history", "search_web", "search_knowledge", "read_knowledge"}
+_REPLAYABLE = {"query_history", "recall_history", "read_history", "search_web", "search_knowledge", "read_knowledge",
+               "search_community", "read_community"}
 
 
 def _encode(value):

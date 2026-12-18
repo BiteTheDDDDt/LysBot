@@ -25,6 +25,7 @@ from .execution import ExecutionPolicy, execution_scope
 # Internal prompt/log budgets; deliberately not operator-facing settings.
 CONTEXT_MAX_CHARS = 40000
 TOOL_RESULT_LOG_MAX_CHARS = 2000
+READ_STATES = {"original", "native_search", "community_summary"}
 
 _runtime_path = None
 
@@ -101,6 +102,8 @@ class AgentRunner:
         self.cache: dict[str, str] = {}
         self.evidence: dict[str, dict] = {}
         self.sources: dict[str, dict] = {}
+        # Per-run opaque handles (including note tokens) never enter a checkpoint.
+        self.community_refs: dict[str, tuple[str, dict]] = {}
         self.actions: dict[str, dict] = {}
         self.status = "running"
         self._read_slots = asyncio.Semaphore(max(1, config.agent_read_concurrency))
@@ -313,6 +316,14 @@ class AgentRunner:
         self.status = status
         if answer is not None:
             cited_tokens = set(re.findall(r"[A-Za-z0-9_:-]+", str(answer)))
+
+            def cited(ref, value):
+                if ref in cited_tokens:
+                    return True
+                url = self.sources.get(ref, {}).get("url") or value.get("url")
+                # A question link is a prefix of every answer link below it.
+                return url and url in str(answer) and re.search(re.escape(url) + r"(?![a-zA-Z0-9_/-])", str(answer))
+
             verdict = self.identity_verdict or {}
             if verdict.get("status") == "verified":
                 cited_tokens.update(verdict["evidence_ids"])
@@ -321,16 +332,13 @@ class AgentRunner:
                 "model_path": self.model_path,
                 "evidence_ids": list(dict.fromkeys(
                     ref for key, value in self.evidence.items()
-                    if value.get("read_state") in {"original", "native_search"}
+                    if value.get("read_state") in READ_STATES
                     for ref in (value.get("source_ids", [key]) if value.get("read_state") == "native_search" else [key])
-                    if ref in cited_tokens or (
-                        (self.sources.get(ref, {}).get("url") or value.get("url"))
-                        and (self.sources.get(ref, {}).get("url") or value.get("url")) in str(answer)
-                    )
+                    if cited(ref, value)
                 )),
                 "read_evidence_ids": [
                     key for key, value in self.evidence.items()
-                    if value.get("read_state") in {"original", "native_search"}
+                    if value.get("read_state") in READ_STATES
                 ],
                 "tool_limitations": [
                     value for value in self.outcomes.values() if value.get("status") in {"partial", "unavailable"}
@@ -609,9 +617,15 @@ class AgentRunner:
                     added |= not prior or (
                         item.get("read_state") == "original" and prior.get("read_state") != "original"
                     )
-                    if not (item.get("read_state") == "search_snippet" and prior
-                            and prior.get("read_state") in {"original", "native_search"}):
-                        self.evidence[item["id"]] = item
+                    if prior and prior.get("read_state") in READ_STATES:
+                        if item.get("read_state") == "search_snippet":
+                            continue
+                        if item.get("read_state") == "community_summary" and (
+                            prior["read_state"] != "community_summary"
+                            or len(prior["excerpt"]) >= len(item["excerpt"])
+                        ):
+                            continue
+                    self.evidence[item["id"]] = item
             summary = data.get("search_summary")
             if name == "search_web" and isinstance(summary, dict) and isinstance(summary.get("content"), str):
                 refs = [ref for ref in summary.get("related_source_ids", []) if ref in self.sources]

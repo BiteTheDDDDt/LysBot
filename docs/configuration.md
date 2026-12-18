@@ -128,7 +128,22 @@ LysBot 按群和私聊分别存储聊天记录、摘要、重要信息和来源�
 | `MEMORY_LOCAL_MODEL_DIR` | 留空 | 默认读取数据目录下的 `models/bge-small-zh-v1.5` |
 | `MEMORY_LOCAL_THREADS` | `4` | ONNX 本地推理线程数，限制在 1 到 8 |
 
-设为 `AGENTIC_SEARCH_ENABLED=false` 后，仍可按关键词查历史，静态知识和基础联网搜索按各自配置启用。`read_history`、`query_history`、`inspect_memory`、`revise_memory` 和 `read_web` 从规划工具中移除。此开关不影响聊天存档和后台索引。
+设为 `AGENTIC_SEARCH_ENABLED=false` 后，仍可按关键词查历史，静态知识和基础联网搜索按各自配置启用。`read_history`、`query_history`、`inspect_memory`、`revise_memory`、`read_web` 和社区检索工具从规划工具中移除。此开关不影响聊天存档和后台索引。
+
+### 社区检索
+
+社区检索默认关闭。启用多步检索后，普通对话和 `/dczx` 可以独立使用已配置的平台，无需 `MODEL_SEARCH`。Planner 用 `search_community` 查公开讨论，再按需用 `read_community` 展开本轮有 `expand` 标记的来源。普通网页仍只对用户提供的链接开放 `read_web`。
+
+| 平台 | Bot 进程环境与依赖 | 可读取的内容 |
+| --- | --- | --- |
+| 知乎 `zhihu` | `ZHIHU_ACCESS_SECRET` 和 PATH 中的[官方 zhihu-cli](https://developer.zhihu.com/docs?key=zhihu_cli) | 问题、文章和回答摘要，可继续比较同一问题下的回答摘要 |
+| 小红书 `xhs` | `XHS_MCP_URL` 填 [xiaohongshu-mcp](https://github.com/xpzouying/xiaohongshu-mcp/blob/main/docs/API.md) 的服务根地址，如 `http://xhs-mcp:18060`。`XHS_MCP_TOKEN` 对应服务端 `AUTH_TOKEN` | 先搜标题，再读单篇笔记文字，按需附首屏最多 3 条评论 |
+
+Docker 部署时，选取对应容器架构的知乎 CLI，校验[官方发布清单](https://developer-cdn.zhihu.com/zhihu-cli/releases/stable/manifest.json)中的 SHA-256 后，将可执行文件只读挂载到 Bot 容器的 `/usr/local/bin/zhihu-cli`。用 `zhihu-cli auth status --verify` 和 `zhihu-cli quota` 验证账号与剩余额度。免费额度耗尽后可能产生费用，详见[知乎计价](https://developer.zhihu.com/docs?key=billing_price)。
+
+小红书使用第三方服务自带的 HTTP 接口，需单独运行并由账号所有者扫码登录。将服务放在独立的容器网络内，设置鉴权并为其单独持久化登录状态。Bot 无需挂载该服务的 Cookie。Bot 仅调用搜索和详情，不提供发布、点赞或关注操作。登录失效或遇到验证时，由账号所有者在服务端重新确认。
+
+查询会把检索词发给对应平台。启用后，可使用 Bot 的会话共用部署账号和额度。结果中的公开来源与摘录会进入当前会话的检索记录。小红书详情所需的临时令牌只留在本轮内存中，后续追问可复用已读内容，需重新展开时再次搜索。
 
 ### 找回依据
 

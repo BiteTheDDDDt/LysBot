@@ -111,7 +111,7 @@ def _read_attempts(state):
         {"tool": f["name"], "arguments": str(f.get("arguments", ""))[:350]}
         for msg in state.get("transcript", []) for call in msg.get("tool_calls", [])
         if (f := call.get("function", {})).get("name") in
-        {"recall_history", "query_history", "search_web", "search_knowledge"}
+        {"recall_history", "query_history", "search_web", "search_community", "search_knowledge"}
     ][-3:]
 
 
@@ -123,7 +123,9 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
     evidence = state.get("evidence") or {}
     available = state.get("sources") or {}
     answers = [ref for ref, value in evidence.items() if value.get("read_state") == "native_search"]
-    keys = dict.fromkeys([*verdict.get("evidence_ids", []), *answers, *evidence])
+    community = [ref for ref, value in evidence.items() if value.get("provenance") in {"zhihu", "xhs"}
+                 and value.get("read_state") in {"original", "community_summary"}]
+    keys = dict.fromkeys([*verdict.get("evidence_ids", []), *answers, *community, *evidence])
     linked = set()
     for ref in keys:
         if len(sources) >= 8:
@@ -149,6 +151,9 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
                             related_sources=[{"id": key, "url": available[key].get("url")} for key in refs])
             else:
                 item["url"] = available[ref].get("url")
+                if old.get("provenance") in {"zhihu", "xhs"}:
+                    item.update({k: old[k] for k in ("title", "author", "published_at", "provenance", "read_state") if k in old})
+                    checked[ref].pop("expand", None)
             sources.append(item)
         elif ref.startswith("k:"):
             from .knowledge import refresh_evidence

@@ -44,6 +44,7 @@ LysBot 在一个 NoneBot2 进程里处理会话、模型调用和后台任务。
 | 项目说明、设定和参考图 | `search_knowledge` 找条目，`read_knowledge` 取正文和图片引用。`knowledge/` 是所有会话共享的资料目录 |
 | 当前群主、名片、成员、公告和头像 | `get_group_facts` 向 QQ 网关实时查询，实际字段取决于网关和权限 |
 | 公开资料与群友给出的链接 | `search_web` 调用搜索模型，`read_web` 单独处理用户明确给出的地址。搜索结果中的 URL 不会自动交给网页读取工具逐条复核 |
+| [社区检索](configuration.md#社区检索) | `search_community` 直接查已接入的知乎或小红书，`read_community` 按本轮来源 ID 展开同题回答或笔记。两者共用只读工具执行层和证据上下文 |
 
 能力目录由 [capabilities.py](../src/plugins/llm_chat/capabilities.py) 声明。表中列的是可选路径，实际开放范围还取决于配置、会话、任务类型和可用模型。工具的权限、超时、并发与资源释放见 [执行层](../src/plugins/llm_chat/execution.py) 和 [扩展接口](extensions.md)。
 

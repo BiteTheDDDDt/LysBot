@@ -495,6 +495,40 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("body", r.sources["w:old"])
         self.assertEqual(note["sources"][0]["freshness"], "previous_turn_not_refetched")
 
+    async def test_community_detail_survives_but_note_token_never_leaves_the_run(self):
+        import os
+
+        from src.plugins.llm_chat import community_xhs, tools
+
+        run = self.runner()
+        self.addCleanup(agent_runner.current_run.reset, agent_runner.current_run.set(run))
+        item = {"title": "旅行清单", "url": "https://www.xiaohongshu.com/explore/abc", "author": "舟"}
+        handle = {"feed_id": "abc", "xsec_token": "secret-handle"}
+        with (
+            patch.dict(os.environ, XHS_MCP_URL="http://xhs:18060"),
+            patch.object(community_xhs, "search", return_value=[{**item, "excerpt": "仅标题", "_ref": handle}]),
+            patch.object(community_xhs, "read", return_value=[{**item, "excerpt": "带两把伞"}]) as read,
+        ):
+            search = await run.execute("search_community", '{"platform":"xhs","query":"旅行"}', tools.execute_tool)
+            sid = json.loads(search)["items"][0]["id"]
+            args = json.dumps({"source_id": sid, "include_comments": True})
+            details = await run.execute("read_community", args, tools.execute_tool)
+            run.transcript = [{"role": "tool", "content": s} for s in (search, details)]
+            await run.finish("complete", item["url"])
+            self.assertEqual(run.final_answer["evidence_ids"], [sid])
+            row = await (await self.db.execute("SELECT state_json FROM agent_runs WHERE id=?", (run.id,))).fetchone()
+            self.assertNotIn("secret-handle", row[0])
+            fresh = self.runner()
+            self.addCleanup(agent_runner.current_run.reset, agent_runner.current_run.set(fresh))
+            await restore_context(fresh)
+            note = await expand_context(fresh, run.id)
+            self.assertEqual(note["sources"][0]["excerpt"], "带两把伞")
+            self.assertEqual(note["sources"][0]["author"], "舟")
+            self.assertNotIn("expand", note["sources"][0])
+            denied = await fresh.execute("read_community", args, tools.execute_tool)
+            self.assertEqual(json.loads(denied)["status"], "invalid_arguments")
+            read.assert_awaited_once_with("http://xhs:18060", handle, True)
+
     async def test_native_search_answer_and_all_citations_survive_followup(self):
         from unittest.mock import AsyncMock
 
