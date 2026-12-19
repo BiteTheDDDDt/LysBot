@@ -14,6 +14,13 @@ class DecisionTrace:
     def skip(self, reason):
         self.data.update(delivery="skipped", reason=reason)
 
+    def reply_interaction(self):
+        """Keep the source rows of this turn attached to its delivered prose."""
+        metadata = {"kind": "reply"}
+        if self.source_ids:
+            metadata["request_source_ids"] = list(self.source_ids)
+        return metadata
+
     def failure(self, reason, notice_id=None):
         self.finish("failed")
         self.data["failure"] = reason
@@ -37,7 +44,7 @@ class DecisionTrace:
 
     def finish(self, delivery, *, run_id=None, message_ids=(), sent_parts=()):
         # A failed follow-up or bookkeeping step cannot undo an earlier send.
-        if sent_parts or self.data["delivery"] not in ("sent", "unconfirmed", "failed"):
+        if sent_parts or self.data["delivery"] not in ("sent", "partial", "unconfirmed", "failed"):
             self.data["delivery"] = delivery
         if run_id:
             self.data["run_id"] = run_id
@@ -73,6 +80,13 @@ class DecisionTrace:
             self.failure("表情包未能发送")
         if turn.sent_anything:
             self.sent(response, message_ids=message_ids, text=bool(turn.sent_texts), meme=turn.sent_meme)
+            if turn.interrupted:
+                part, status = turn.interrupted
+                parts = self.data.setdefault(status + "_parts", [])
+                if part not in parts:
+                    parts.append(part)
+            if self.data.get("unconfirmed_parts") or self.data.get("failed_parts"):
+                self.data["delivery"] = "partial"
 
     async def save(self):
         if self.source_ids:

@@ -64,8 +64,10 @@ class XiaohongshuTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["author"], "舟")
         self.assertIn("2023-12", first["published_at"])
         second, = await xhs.read(BASE, REF, True)
-        self.assertIn("评论（路人） 第2条", second["excerpt"])
-        self.assertNotIn("第3条", second["excerpt"])
+        self.assertEqual(second["excerpt"], "记得带伞")
+        self.assertEqual(second["comments"], [f"评论（路人） 第{i}条" for i in range(3)])
+        self.assertTrue(second["comments_truncated"])
+        self.assertNotIn("comments", first)
         self.assertNotIn("hidden", str(second))
         self.assertNotIn(REF["xsec_token"], str(second))
         with self.assertRaisesRegex(RuntimeError, "^xhs_invalid_response$"):

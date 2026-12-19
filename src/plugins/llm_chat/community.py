@@ -24,7 +24,7 @@ def _encode(data):
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
-async def _collect(run, platform, request, *, detail=False):
+async def _collect(run, platform, request, *, query=None):
     try:
         rows = await request
     except RuntimeError as exc:
@@ -38,13 +38,15 @@ async def _collect(run, platform, request, *, detail=False):
     for row in rows:
         ref = row.pop("_ref", None)
         key = register_url(run, row["url"], title=row["title"])
+        if query:
+            run.sources[key]["query"] = query
         if ref:
             run.community_refs[key] = (platform, ref)
             row["expand"] = "question_answers" if platform == "zhihu" else "note"
         if platform == "zhihu":
             state = "community_summary" if row["excerpt"] else "search_snippet"
         else:
-            state = "original" if detail else "search_snippet"
+            state = "original" if query is None else "search_snippet"
         items.append({**row, "id": key, "kind": "web", "read_state": state, "provenance": platform})
     return _encode(result("ok" if items else "empty", items))
 
@@ -60,7 +62,7 @@ async def search_community(platform: str, query: str, limit: int = 5):
         return _encode(failure("invalid_community_query", invalid=True))
     request = (community_zhihu.search(query.strip(), limit) if platform == "zhihu"
                else community_xhs.search(os.environ["XHS_MCP_URL"], query.strip(), limit))
-    return await _collect(run, platform, request)
+    return await _collect(run, platform, request, query=query.strip())
 
 
 async def read_community(source_id: str, include_comments: bool = False):
@@ -79,4 +81,4 @@ async def read_community(source_id: str, include_comments: bool = False):
         return _encode(failure("zhihu_comments_not_supported", invalid=True))
     request = (community_zhihu.read(ref) if platform == "zhihu"
                else community_xhs.read(os.environ["XHS_MCP_URL"], ref, include_comments))
-    return await _collect(run, platform, request, detail=True)
+    return await _collect(run, platform, request)

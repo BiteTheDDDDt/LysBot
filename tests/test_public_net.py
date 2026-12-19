@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 
 import httpx
@@ -6,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 import nonebot
 nonebot.init()
 
-from src.plugins.llm_chat import public_net
+from src.plugins.llm_chat import multimodal, public_net
 
 
 class _FakeResponse:
@@ -123,4 +124,86 @@ class PublicAddressTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 await public_net.fetch_pinned_bytes("https://example.com/a.png", client=client, max_bytes=16,
                                                     on_stage=stages.append)
-        self.assertEqual(stages, ["resolve", "request", "headers", "body"])
+        self.assertEqual(stages, ["resolve", "dns", "request", "headers", "body"])
+
+    async def test_same_host_concurrent_downloads_share_dns_and_doh_across_cancellation(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        first_stages, second_stages = [], []
+        client = _FakeClient([_FakeResponse(body=b"second"), _FakeResponse(body=b"third")])
+
+        async def lookup(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return httpx.Response(200, request=httpx.Request("GET", public_net.DOH_ENDPOINT),
+                                  json={"Status": 0, "Answer": [{"type": 1, "data": "93.184.216.34"}]})
+
+        resolver = AsyncMock()
+        resolver.__aenter__.return_value = resolver
+        resolver.get.side_effect = lookup
+
+        async def download(name, stages):
+            return await public_net.fetch_pinned_bytes(f"https://example.com/{name}", client=client,
+                                                        max_bytes=64, on_stage=stages.append)
+
+        with (
+            patch.object(public_net.socket, "getaddrinfo",
+                         return_value=[(None, None, None, None, ("198.18.0.8", 443))]) as system,
+            patch.object(public_net.httpx, "AsyncClient", return_value=resolver),
+        ):
+            first = asyncio.create_task(download("first", first_stages))
+            await asyncio.wait_for(entered.wait(), 2)
+            second = asyncio.create_task(download("second", second_stages))
+            await asyncio.sleep(0)
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            resolver.__aexit__.assert_not_awaited()
+            release.set()
+            self.assertEqual((await second)[0], b"second")
+            system.assert_called_once()
+            resolver.get.assert_awaited_once()
+            self.assertEqual(first_stages, ["resolve", "dns", "doh"])
+            self.assertEqual(second_stages, ["resolve", "doh", "request", "headers", "body"])
+            self.assertEqual(client.requests[0][0], "https://93.184.216.34/second")
+            self.assertEqual((await download("third", []))[0], b"third")
+            self.assertEqual(system.call_count, 2)  # no caching across non-overlapping requests
+            self.assertEqual(resolver.get.await_count, 2)
+            self.assertFalse(public_net._lookups)
+
+    async def test_download_diagnostics_keep_dns_and_doh_times_without_url(self):
+        async def fetch(url, *, on_stage, **kwargs):
+            on_stage("dns")
+            on_stage("doh")
+            raise TimeoutError()
+
+        with (
+            patch.object(public_net, "fetch_pinned_bytes", side_effect=fetch),
+            patch.object(multimodal.httpx, "AsyncClient", return_value=AsyncMock()),
+            patch.object(multimodal.logger, "warning") as warning,
+        ):
+            self.assertIsNone(await multimodal._download_image_uncached("https://example.com/private.png"))
+        logged = warning.call_args.args[0]
+        for field in ("stage=doh", "error_type=TimeoutError", "dns_ms=", "doh_ms=", "total_ms="):
+            self.assertIn(field, logged)
+        self.assertNotIn("private.png", logged)
+
+    async def test_shared_lookup_rejects_mixed_doh_answer_without_starting_fetch(self):
+        resolver = AsyncMock()
+        resolver.__aenter__.return_value = resolver
+        resolver.get.return_value = httpx.Response(200, request=httpx.Request("GET", public_net.DOH_ENDPOINT),
+                                                   json={"Status": 0, "Answer": [
+                                                       {"type": 1, "data": "93.184.216.34"},
+                                                       {"type": 1, "data": "10.0.0.1"}]})
+        client = _FakeClient([])
+        with (
+            patch.object(public_net.socket, "getaddrinfo",
+                         return_value=[(None, None, None, None, ("198.18.0.8", 443))]),
+            patch.object(public_net.httpx, "AsyncClient", return_value=resolver),
+        ):
+            results = await asyncio.gather(*(public_net.fetch_pinned_bytes(
+                f"https://example.com/{name}", client=client, max_bytes=64) for name in ("a", "b")),
+                return_exceptions=True)
+        self.assertEqual([str(error) for error in results], ["no_public_dns_answer"] * 2)
+        resolver.get.assert_awaited_once()
+        self.assertFalse(client.requests)
+        self.assertFalse(public_net._lookups)

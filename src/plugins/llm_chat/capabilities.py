@@ -37,7 +37,7 @@ SEARCH_WEB_TOOL = {
     "type": "function",
     "function": {
         "name": "search_web",
-        "description": "联网查公开资料，返回结论、来源和未确认项。query 可加时间、地点或领域。",
+        "description": "联网查公开资料，返回结论和来源。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -57,7 +57,7 @@ SEARCH_COMMUNITY_TOOL = {
     "type": "function",
     "function": {
         "name": "search_community",
-        "description": "站内搜公开经验和讨论。zhihu 知乎返回摘要，xhs 小红书返回笔记标题。可用 read_community 展开带 expand 的结果。",
+        "description": "搜知乎摘要或小红书标题，有 expand 时可用 read_community。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -161,9 +161,8 @@ RECALL_HISTORY_TOOL = {
     "type": "function",
     "function": {
         "name": "recall_history",
-        "description": "默认 hybrid 混合关键词和向量，keyword 找原话，semantic 找近义，timeline 浏览和 aggregate 统计 messages 可省 query。"
-        "author_ids 查作者，subject_ids 查重要信息所属人，sender_names 模糊查历史昵称。摘要和提取只作线索。"
-        "时间填 24h、7d 或 ISO 日期。默认 any、relevance、8 条，不含 generated_media。cursor 用同查询的 next_cursor。",
+        "description": "默认 hybrid 混合检索，keyword 找原话，semantic 找近义，timeline/aggregate 可省 query。"
+        "author_ids 查发言人，subject_ids 查事实所属人，sender_names 模糊匹配。时间用 24h、7d 或 ISO。默认 any、relevance、8 条，媒体须指定。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -233,11 +232,10 @@ QUERY_HISTORY_TOOL = {
     "type": "function",
     "function": {
         "name": "query_history",
-        "description": "自写本会话 SQLite SELECT，可用 JOIN、CTE、窗口函数和 JSON。"
+        "description": "本会话 SQLite SELECT。"
         "messages(id,source_id,sender_id,name,role,content,timestamp,qq_message_id,mentioned_user_ids,"
         "quoted_message_id,quoted_user_id,mentioned_bot,quoted_bot,directed_to_bot,decision_json)。"
-        "空 sql 看完整表结构（含 summaries、facts）和示例。查为何回应或沉默核对当时提及、引用、decision_json 和投递，缺记录为未知。"
-        "选 source_id 附最多 8 条原文片段，更多用 read_history。默认 30 行，不影响聚合。报错可改查。",
+        "空 sql 看完整结构及示例。decision_json 含参与和投递记录。选 source_id 附最多 8 条原文，更多用 read_history。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -261,7 +259,7 @@ MEMORY_TOOLS = [
         "type": "function",
         "function": {
             "name": "inspect_memory",
-            "description": "用 run_id 展开近期回答的触发消息和研究依据，追问刚才的回答可留空。无回答记录时用 query_history。owner_id 查个人记忆与变更，旧记录仅供审计。",
+            "description": "按 run_id 查回答的触发消息和依据，最近一轮可留空。owner_id 查个人记忆及变更。",
             "parameters": {
                 "type": "object",
                 "properties": {"owner_id": {"type": "integer"}, "run_id": {"type": "string"}},
@@ -340,8 +338,8 @@ GROUP_FACTS_TOOL = {
     "type": "function",
     "function": {
         "name": "get_group_facts",
-        "description": "实时 QQ 群资料，账号可用于送达。group 含全员禁言，leadership 查群主和管理。members 可按名片、昵称、QQ 或 role 查，与 notices 公告均用 next_offset 翻页，默认 15 条。"
-        "bot 值班号或 member 成员含名片和禁言。member/avatar 填 user_id。group、member、bot 可用 include_avatar 取头像引用，describe 取图并识别。",
+        "description": "实时群资料。leadership 查群主和管理，members 按名片、昵称、QQ 或角色查，和 notices 均用 next_offset 翻页。"
+        "member/avatar 填 user_id。group、member、bot 含禁言状态，include_avatar 取头像，describe 同时识别。",
         "parameters": {"type": "object", "properties": {
             "scope": {"type": "string", "enum": ["group", "members", "notices", "bot", "leadership", "member", "avatar"]},
             "query": {"type": "string", "maxLength": 120},

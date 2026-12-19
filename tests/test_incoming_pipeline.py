@@ -388,6 +388,80 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await chat.should_respond(event))
         await self.finish_background()
 
+    async def test_requested_upload_and_same_sender_direct_text_share_images_and_sources(self):
+        followups.answered(self.group_id, "请补图", direct=True, requested_image_from=123, message_ids=(55,))
+        image = self.event(MessageSegment.image(self.image_url), message_id=2, direct=False)
+        request = self.event(Message("看我刚发的图"), message_id=3)
+        decision = chat.PlannerDecision(addressing=chat.QQAddressing(reply_to=3))
+        with (
+            patch.object(chat.config, "aggregation_window", 0.1),
+            patch.object(chat, "plan_chat_action", AsyncMock(return_value=decision)) as plan,
+            patch.object(chat, "build_context_messages", AsyncMock(return_value=[])) as context,
+            patch.object(chat.model_manager, "run_turn", AsyncMock(return_value="那只猫在打哈欠")),
+        ):
+            for event in (image, request):
+                await chat.record_group_message(self.bot, event)
+                self.assertTrue(await chat.should_respond(event))
+                await chat.handle_chat(self.bot, event)
+            await chat.aggregation_buffers[self.group_id].task
+        plan.assert_awaited_once()
+        self.assertTrue(plan.await_args.kwargs["has_images"])
+        self.assertTrue(context.await_args.kwargs["user_images"])
+        self.assertFalse(chat.model_manager.analyze_image_for_meme.await_args.kwargs["background"])
+        self.assertIn("看我刚发的图", context.await_args.kwargs["user_content"])
+        self.assertFalse(followups.snapshot(self.group_id, requested_image_from=123))
+        self.assertEqual((await self.interaction_for(image))["decision"]["delivery"], "sent")
+        async with self.db.execute("SELECT interaction_json FROM messages_detail WHERE role='assistant'") as cur:
+            metadata = json.loads((await cur.fetchone())[0])
+        self.assertEqual(metadata, {"kind": "reply", "request_source_ids": [
+            image._llm_memory_source_id, request._llm_memory_source_id]})
+
+    async def test_requested_upload_is_independent_from_another_members_direct_question(self):
+        followups.answered(self.group_id, "请补图", direct=True, requested_image_from=123, message_ids=(55,))
+        anchor = followups.quoted_anchor(self.group_id, 55)
+        image = self.event(MessageSegment.image(self.image_url), message_id=2, direct=False)
+        request = self.event(Message("几点出发"), message_id=3)
+        request.user_id = request.sender.user_id = 321
+        with (
+            patch.object(chat.config, "aggregation_window", 0.1),
+            patch.object(chat, "plan_chat_action", AsyncMock(side_effect=[
+                chat.PlannerDecision(followup_anchor=anchor), chat.PlannerDecision()])) as plan,
+            patch.object(chat, "build_context_messages", AsyncMock(return_value=[])) as context,
+            patch.object(chat.model_manager, "run_turn", AsyncMock(side_effect=["是只猫", "下午三点"])),
+        ):
+            for event in (image, request):
+                await chat.record_group_message(self.bot, event)
+                await chat.handle_chat(self.bot, event)
+            await chat.aggregation_buffers[self.group_id].task
+        self.assertEqual([(c.kwargs["is_direct"], c.kwargs["has_images"]) for c in plan.await_args_list],
+                         [(False, True), (True, False)])
+        self.assertEqual([bool(c.kwargs["user_images"]) for c in context.await_args_list], [True, False])
+        self.assertEqual((await self.interaction_for(image))["decision"]["delivery"], "sent")
+        self.assertEqual((await self.interaction_for(request))["decision"]["delivery"], "sent")
+
+    async def test_merged_reply_renews_the_quoted_thread_of_the_selected_request(self):
+        followups.answered(self.group_id, "请补图", direct=True, requested_image_from=123, message_ids=(55,))
+        followups.answered(self.group_id, "几点出发", direct=True, message_ids=(56,))
+        anchor = followups.quoted_anchor(self.group_id, 56)
+        first = self.event(Message("稍等"), message_id=2)
+        second = self.event(Message("六点"), message_id=3)
+        second.user_id = second.sender.user_id = 321
+        decision = chat.PlannerDecision(addressing=chat.QQAddressing(reply_to=3))
+        with (
+            patch.object(chat.config, "aggregation_window", 0.1),
+            patch.object(chat, "plan_chat_action", AsyncMock(return_value=decision)),
+            patch.object(chat, "build_context_messages", AsyncMock(return_value=[])),
+            patch.object(chat.model_manager, "run_turn", AsyncMock(return_value="行，那就六点")),
+        ):
+            for event, quoted in ((first, 55), (second, 56)):
+                event.reply = SimpleNamespace(message_id=quoted, sender=SimpleNamespace(user_id=999), message=Message("问"))
+                await chat.record_group_message(self.bot, event)
+                await chat.handle_chat(self.bot, event)
+            await chat.aggregation_buffers[self.group_id].task
+        self.assertEqual(followups.quoted_anchor(self.group_id, 700), anchor)
+        self.assertEqual(followups.snapshot(self.group_id)[anchor], "行，那就六点")
+        self.assertTrue(followups.snapshot(self.group_id, requested_image_from=123))
+
     async def test_direct_prompt_keeps_a_plain_budget_condition_without_a_followup_window(self):
         request = self.event(Message("查预算"))
         condition = self.event(Message("查预算先按300元算"), message_id=2, direct=False)
@@ -501,6 +575,7 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         event = self.event(MessageSegment.image(self.image_url), direct=False)
         await asyncio.wait_for(chat.record_group_message(self.bot, event), timeout=5)
         await asyncio.wait_for(entered.wait(), timeout=5)
+        self.assertTrue(chat.model_manager.analyze_image_for_meme.await_args.kwargs["background"])
         raw = await self.rows()
         self.assertIn("等待识别", raw[0][1])
         self.assertFalse(await chat.should_respond(event))
@@ -519,6 +594,7 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         event = self.event(Message("这张是什么") + MessageSegment.image(self.image_url))
         recording = self.spawn_record(event)
         await asyncio.wait_for(entered.wait(), timeout=5)
+        self.assertFalse(chat.model_manager.analyze_image_for_meme.await_args.kwargs["background"])
         raw = await self.rows()
         self.assertEqual(len(raw), 1)
         self.assertIn("等待识别", raw[0][1])

@@ -477,6 +477,77 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         payload = r.working_context.split("\n", 1)[1]
         self.assertLess(len(payload), 1850)
 
+    async def test_reopen_fts_window_checks_each_original_and_never_impersonates_first_speaker(self):
+        from src.plugins.llm_chat import memory, tools
+        from src.plugins.llm_chat.memory_index import MemoryIndex
+        from src.plugins.llm_chat.model_types import current_session_id
+
+        sid = "group_7"
+        self.enterContext(patch.object(memory, "memory_manager", self.manager))
+        self.addCleanup(current_session_id.reset, current_session_id.set(sid))
+        worker = MemoryIndex(self.manager._db_path)
+        worker._bootstrap()
+        rows = [(202, "Dove", "中午吃什么"), (303, "Finch", "我喜欢喝咖啡"), (404, "Wren", "下午见")]
+        await self.db.executemany(
+            "INSERT INTO messages_detail(session_id,role,sender_id,name,content,timestamp) VALUES ('group_7','user',?,?,?,?)",
+            [(*row, f"2026-11-04T11:00:{i}0") for i, row in enumerate(rows)],
+        )
+        await self.db.commit()
+        self.assertTrue(worker._project_one())
+        expected = [f"h:0:messages:{i}" for i in (2, 3, 4)]
+
+        async def search(**kwargs):
+            run = self.runner()
+            token = agent_runner.current_run.set(run)
+            try:
+                payload = json.dumps(dict(mode="keyword", sources=["messages"], **kwargs))
+                raw = await run.execute("recall_history", payload, tools.execute_tool)
+                self.assertNotIn("source_hashes", raw)
+                await run.finish("complete", "已查")
+                return run
+            finally:
+                agent_runner.current_run.reset(token)
+
+        async def reopen(run):
+            fresh = self.runner()
+            await restore_context(fresh)
+            note = await expand_context(fresh, run.id)
+            return fresh, note
+
+        for _, name, _ in rows:
+            run = await search(query=name)
+            window, = run.evidence
+            self.assertTrue(window.startswith("i:"))
+            fresh, note = await reopen(run)
+            self.assertEqual([s["id"] for s in note["sources"]], expected)
+            self.assertEqual([(s["sender_id"], s["name"], s["excerpt"]) for s in note["sources"]], rows)
+            for i, item in enumerate(note["sources"]):
+                self.assertEqual(item["event_time"], f"2026-11-04T11:00:{i}0")
+                self.assertEqual(item["window_id"], window)
+                self.assertEqual(item["relation"], "window_member")
+                self.assertEqual(fresh.evidence[item["id"]]["id"], item["id"])
+            self.assertNotIn(window, fresh.evidence)
+
+        run = await search(query="咖啡")
+        fresh, note = await reopen(run)
+        self.assertEqual([s["id"] for s in note["sources"] if s["relation"] == "hit"], [expected[1]])
+        self.assertEqual(len(note["sources"]), 3)
+        with patch.object(config, "agent_context_carry_chars", 400):
+            fresh, note = await reopen(run)
+            self.assertTrue(note["sources_truncated"])
+            self.assertEqual(set(fresh.evidence), {s["id"] for s in note["sources"]})
+        filtered = await search(query="Finch", author_ids=["303"])
+        fresh, note = await reopen(filtered)
+        self.assertEqual(list(fresh.evidence), [expected[1]])
+        original = await search(query="Finch")
+        await self.db.execute("UPDATE messages_detail SET content='改过的偏好' WHERE id=3")
+        await self.db.commit()
+        fresh, note = await reopen(original)
+        self.assertTrue(note["sources_truncated"])
+        self.assertNotIn(expected[1], fresh.evidence)
+        self.assertNotIn("咖啡", str(note))
+        self.assertNotIn("改过的偏好", str(note))
+
     async def test_web_followup_keeps_source_id_but_does_not_claim_freshness(self):
         await self.save()
         row = await (await self.db.execute("SELECT state_json FROM agent_runs WHERE id='previous'")).fetchone()
@@ -529,6 +600,59 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.loads(denied)["status"], "invalid_arguments")
             read.assert_awaited_once_with("http://xhs:18060", handle, True)
 
+    async def test_long_note_retains_sampled_comments_and_search_but_not_the_handle(self):
+        import os
+        from src.plugins.llm_chat import community_xhs, tools
+
+        run = self.runner()
+        self.addCleanup(agent_runner.current_run.reset, agent_runner.current_run.set(run))
+        search = {"feeds": [{"id": "one", "modelType": "note", "noteCard": {"title": "雨天出行"},
+                             "xsecToken": "private-token"}]}
+        detail = {"data": {"note": {"noteId": "one", "desc": "图" * 960},
+                           "comments": {"list": [{"content": "蓝色雨衣"}]}}}
+        with patch.dict(os.environ, XHS_MCP_URL="http://xhs"), patch.object(
+            community_xhs, "_post", side_effect=[search, detail, detail]
+        ):
+            found = await run.execute("search_community", '{"platform":"xhs","query":"徒步装备"}', tools.execute_tool)
+            key = json.loads(found)["items"][0]["id"]
+            args = json.dumps({"source_id": key, "include_comments": True})
+            self.assertIn("蓝色雨衣", await run.execute("read_community", args, tools.execute_tool))
+            await run.execute("read_community", json.dumps({"source_id": key}), tools.execute_tool)
+            await run.finish("complete", "雨衣")
+            fresh = self.runner()
+            self.addCleanup(agent_runner.current_run.reset, agent_runner.current_run.set(fresh))
+            await restore_context(fresh)
+            note = await expand_context(fresh, run.id)
+            source, = note["sources"]
+            self.assertEqual(source["query"], "徒步装备")
+            self.assertIn("蓝色雨衣", source["comments"][0])
+            self.assertTrue(source["truncated"])
+            self.assertEqual(source["read_state"], "recovered_lead")
+            self.assertNotIn("private-token", str((note, fresh.sources, fresh.evidence)))
+            self.assertFalse(fresh.community_refs)
+            denied = json.loads(await fresh.execute("read_community", args, tools.execute_tool))
+            self.assertEqual(denied["error"]["code"], "community_source_not_expandable")
+
+    async def test_previous_checkpoint_formats_reopen_url_anchored_summary_and_joined_comments(self):
+        run = self.runner()
+        run.sources = {ref: {"url": "https://example.org/" + ref, "created_at": time.time()}
+                       for ref in ("w:a", "w:b", "w:note")}
+        run.evidence = {
+            "w:a": {"read_state": "native_search", "source_ids": ["w:a", "w:b"], "excerpt": "旧摘要"},
+            "w:note": {"read_state": "original", "provenance": "xhs", "title": "旅行笔记",
+                       "excerpt": "文" * 1000 + "\n评论（访客） 记得带伞"},
+        }
+        await run.finish("complete", "旧答复")
+        fresh = self.runner()
+        await restore_context(fresh)
+        note = await expand_context(fresh, run.id)
+        answer, post = note["sources"]
+        self.assertEqual(answer["excerpt"], "旧摘要")
+        self.assertEqual([s["id"] for s in answer["related_sources"]], ["w:a", "w:b"])
+        self.assertTrue(post["truncated"])
+        self.assertIn("记得带伞", post["comments"][0])
+        self.assertEqual(post["query"], "旅行笔记")
+
     async def test_native_search_answer_and_all_citations_survive_followup(self):
         from unittest.mock import AsyncMock
 
@@ -544,10 +668,12 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
              "read_state": "search_snippet", "source_ids": [second]},
         ], "search_summary": {"content": answer, "query": "定价", "searched_at": "2026-10-21T00:00:00+08:00",
                               "related_source_ids": [first, second]}}
-        await run.execute("search_web", '{"query":"定价"}', AsyncMock(return_value=json.dumps(payload)))
+        response = await run.execute("search_web", '{"query":"定价"}', AsyncMock(return_value=json.dumps(payload)))
+        answer_id = json.loads(response)["search_summary"]["id"]
+        self.assertNotIn(answer_id, run.sources)
         await run.finish("complete", "输入2美元 https://example.org/regions")
         self.assertEqual(run.final_answer["evidence_ids"], [second])
-        self.assertEqual(run.final_answer["read_evidence_ids"], [first])
+        self.assertEqual(run.final_answer["read_evidence_ids"], [answer_id])
         fresh = self.runner()
         await restore_context(fresh)
         self.assertFalse(fresh.sources)
@@ -555,11 +681,11 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"searched":["定价"]', fresh.working_context)
         note = await expand_context(fresh, run.id)
         self.assertEqual(len(note["sources"]), 1)
-        summary = next(source for source in note["sources"] if source["id"] == first)
+        summary = next(source for source in note["sources"] if source["id"] == answer_id)
         self.assertEqual(summary["excerpt"], answer)
         self.assertEqual(summary["provenance"], "native_search_answer")
         self.assertEqual({source["id"] for source in summary["related_sources"]}, {first, second})
-        self.assertEqual(fresh.evidence[first]["read_state"], "native_search")
+        self.assertEqual(fresh.evidence[answer_id]["read_state"], "native_search")
         self.assertEqual(summary["searched_at"], payload["search_summary"]["searched_at"])
         # An older source cannot be silently detached from a composite answer.
         run.sources[second]["created_at"] = time.time() - 3600
@@ -569,6 +695,42 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('"searched"', expired.working_context)
         await expand_context(expired, run.id)
         self.assertNotIn(first, expired.evidence)
+        self.assertNotIn(answer_id, expired.evidence)
+
+    async def test_two_searches_share_url_without_overwriting_answers_or_citations(self):
+        from unittest.mock import AsyncMock
+        from src.plugins.llm_chat.web_search import register_url
+
+        for order in (("cost", "weather"), ("weather", "cost")):
+            run = self.runner()
+            answers = {}
+            for query in order:
+                urls = ["https://example.org/" + suffix for suffix in ("shared", query)]
+                refs = [register_url(run, url) for url in urls]
+                payload = {"status": "ok", "items": [
+                    {"id": key, "kind": "web", "url": url, "read_state": "search_snippet", "excerpt": "标题"}
+                    for key, url in zip(refs, urls)
+                ], "search_summary": {"query": query, "content": "答案-" + query + "文" * 3900 + "结尾-" + query,
+                                      "related_source_ids": refs}}
+                tool = AsyncMock(return_value=json.dumps(payload))
+                response = await run.execute("search_web", json.dumps({"query": query}), tool)
+                answers[query] = (json.loads(response)["search_summary"]["id"], refs)
+            self.assertEqual(len(run.sources), 3)
+            for query in order:
+                await run.finish("complete", "见 https://example.org/" + query)
+                self.assertEqual(run.final_answer["evidence_ids"], [answers[query][1][1]])
+            fresh = self.runner()
+            await restore_context(fresh)
+            details = await expand_context(fresh, run.id)
+            self.assertEqual(len(details["sources"]), 2)
+            for source in details["sources"]:
+                query = source["query"]
+                self.assertTrue(source["truncated"])
+                self.assertTrue(source["excerpt"].startswith("答案-" + query))
+                self.assertTrue(source["excerpt"].endswith("结尾-" + query))
+                self.assertEqual((source["id"], [s["id"] for s in source["related_sources"]]), answers[query])
+                await fresh.finish("complete", "见 https://example.org/" + query)
+                self.assertEqual(fresh.final_answer["evidence_ids"], [answers[query][1][1]])
 
     async def test_title_only_search_result_does_not_replace_saved_search_answer(self):
         from unittest.mock import AsyncMock

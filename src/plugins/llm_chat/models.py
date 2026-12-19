@@ -8,6 +8,7 @@
 """
 from typing import List, Optional, Dict
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 import asyncio
 import math
 import time
@@ -64,6 +65,41 @@ def _quota_reset_delay(error: Exception) -> float:
                 return float(seconds)
         current = current.__cause__
     return 0.0
+
+
+class _VisionSlots:
+    """Use every slot, prioritizing interactive waiters without preempting running calls."""
+
+    def __init__(self, limit):
+        self.loop = asyncio.get_running_loop()
+        self.available = limit
+        self.waiting = {}
+        self.background = set()
+
+    def _wake(self):
+        while self.available and self.waiting:
+            # Stable among peers. A direct waiter can promote a shared recognition.
+            task = min(self.waiting, key=self.background.__contains__)
+            waiter = self.waiting.pop(task)
+            if not waiter.cancelled():
+                self.available -= 1
+                waiter.set_result(None)
+
+    @asynccontextmanager
+    async def claim(self):
+        task = asyncio.current_task()
+        waiter = self.waiting[task] = self.loop.create_future()
+        self._wake()
+        try:
+            await waiter
+            yield
+        finally:
+            self.waiting.pop(task, None)
+            # A queued cancellation never took a slot. A granted one must return it
+            # even if its task was cancelled before getting to run.
+            if not waiter.cancelled():
+                self.available += 1
+            self._wake()
 
 
 class ModelManager:
@@ -401,7 +437,8 @@ class ModelManager:
         )
         return str(analysis.get("description") or "")
 
-    async def analyze_image_for_meme(self, image_base64: str, session_id: Optional[str] = None) -> dict:
+    async def analyze_image_for_meme(self, image_base64: str, session_id: Optional[str] = None,
+                                     *, background: bool = False) -> dict:
         """一次 vision 调用同时拿到：自然语言描述 + 表情包元数据。
 
         返回 {description: str, is_meme: bool, topic: str|None}
@@ -417,7 +454,14 @@ class ModelManager:
             image_base64,
             session_id=session_id,
             caller="vision:analyze_image_for_meme",
+            background=background,
         )
+
+    def _vision_limiter(self):
+        slots = getattr(self, "_vision_slots", None)
+        if slots is None or slots.loop is not asyncio.get_running_loop():
+            self._vision_slots = _VisionSlots(max(1, int(config.vision_max_concurrency)))
+        return self._vision_slots
 
     def _vision_cache_limit(self) -> int:
         try:
@@ -450,13 +494,19 @@ class ModelManager:
         *,
         session_id: Optional[str],
         caller: str,
+        background: bool = False,
     ) -> dict:
+        slots = self._vision_limiter()
         if self._vision_cache_limit() <= 0:
-            return await self._analyze_image_for_meme_uncached(
-                image_base64,
-                session_id=session_id,
-                caller=caller,
-            )
+            task = asyncio.current_task()
+            if background:
+                slots.background.add(task)
+            try:
+                return await self._analyze_image_for_meme_uncached(
+                    image_base64, session_id=session_id, caller=caller,
+                )
+            finally:
+                slots.background.discard(task)
 
         sid = session_id or current_session_id.get() or "_unknown_"
         durable = sid.startswith("group_") and sid[6:].isdecimal()
@@ -470,6 +520,8 @@ class ModelManager:
 
         pending = self._vision_pending.get(key)
         if pending is not None:
+            if not background:
+                slots.background.discard(pending)
             return dict(await asyncio.shield(pending))
 
         async def analyze():
@@ -493,6 +545,9 @@ class ModelManager:
                 self._vision_pending.pop(key, None)
 
         task = asyncio.create_task(analyze())
+        if background:
+            slots.background.add(task)
+            task.add_done_callback(slots.background.discard)
         self._vision_pending[key] = task
         # Shared recognition survives one caller timing out; always consume errors
         # even when all callers have already left.
@@ -582,14 +637,10 @@ class ModelManager:
         caller: str = "vision:chat_with_images",
         recognition: bool = False,
     ) -> ChatResponse:
-        loop = asyncio.get_running_loop()
-        slots = getattr(self, "_vision_slots", None)
-        if slots is None or slots[0] is not loop:
-            slots = (loop, asyncio.Semaphore(max(1, int(config.vision_max_concurrency))))
-            self._vision_slots = slots
+        slots = self._vision_limiter()
 
         async def limited():
-            async with slots[1]:
+            async with slots.claim():
                 inputs = images
                 if recognition and len(images) == 1 and images[0].startswith("/9j/"):
                     inputs = [await asyncio.to_thread(vision_cache.recognition_copy, images[0])]

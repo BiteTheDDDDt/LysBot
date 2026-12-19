@@ -335,6 +335,58 @@ class SearchStorageTests(unittest.IsolatedAsyncioTestCase):
             # turn an exact eight-second budget into 8.000000000000114.
             self.assertEqual(deadline, started + 8)
 
+    async def test_common_token_keeps_substring_hits_in_facts_and_summaries(self):
+        db = await self.manager._get_db()
+        for text in ("latte", "latte", "lattesong"):
+            await db.execute("INSERT INTO summaries(session_id,content,created_at) VALUES('group_7',?,?)",
+                             (text, "2026-09-16T00:00:00"))
+            await db.execute("INSERT INTO important_info(session_id,user_id,info_type,content,created_at) "
+                             "VALUES('group_7',101,'user_preference',?,?)", (text, "2026-09-16T00:00:00"))
+        await db.commit()
+        while await asyncio.to_thread(self.index._project_one):
+            pass
+        with patch("src.plugins.llm_chat.retrieval.embed", AsyncMock(side_effect=RuntimeError)):
+            found = await self.search.search("group_7", query="latte", mode="hybrid", limit=2)
+        counts = found["metrics"]["candidate_counts"]
+        self.assertGreaterEqual(counts["fts"], 2)
+        self.assertEqual(counts["original_summaries"], 3)
+        self.assertEqual(counts["original_important_info"], 3)
+
+    async def test_interrupted_window_read_keeps_verified_originals_without_cursor(self):
+        with patch.object(self.search, "_projection_items", side_effect=sqlite3.OperationalError("interrupted")):
+            found = await self.search.search("group_7", query="5090", mode="keyword", limit=1)
+        self.assertEqual(found["status"], "partial")
+        self.assertTrue(found["items"][0]["id"].startswith("h:"))
+        self.assertTrue(found["truncated"])
+        self.assertIsNone(found["next_cursor"])
+        self.assertIn("verification_query_budget_exhausted", found["warnings"])
+        self.assertIn("verification_ms", found["metrics"])
+
+    async def test_interrupted_original_scan_keeps_indexed_candidates_for_verification(self):
+        canonical = self.search._canonical_where
+        def interrupt(sid, kind, query, filters, **kwargs):
+            if kind == "messages" and not kwargs.get("include_names"):
+                return "fail_scan()", []
+            return canonical(sid, kind, query, filters, **kwargs)
+
+        original = self.search._connect
+        @contextmanager
+        def connection(**kwargs):
+            with original(**kwargs) as db:
+                db.create_function("fail_scan", 0, db.interrupt)
+                yield db
+
+        with patch.object(self.search, "_canonical_where", side_effect=interrupt), patch.object(
+            self.search, "_connect", side_effect=connection
+        ):
+            found = await self.search.search("group_7", query="5090", mode="keyword")
+        self.assertEqual(found["status"], "partial")
+        self.assertIn("original_messages_query_budget_exhausted", found["warnings"])
+        self.assertTrue(found["items"])
+        self.assertNotIn("绝密跨群", str(found))
+        self.assertIn("fts_ms", found["metrics"])
+        self.assertIn("original_messages_ms", found["metrics"])
+
     async def test_source_change_during_embedding_requires_a_fresh_search(self):
         async def embedding_with_concurrent_write(*args, **kwargs):
             with connect(self.manager._db_path) as db:
@@ -422,6 +474,32 @@ class SearchStorageTests(unittest.IsolatedAsyncioTestCase):
             [(owner, json.loads(meta)["source_ids"], json.loads(meta)["authors"]) for owner, meta in rows],
             [(m.sender_id, [m.source_id], [str(m.sender_id)]) for m in messages],
         )
+
+    async def test_partial_event_dates_and_one_invalid_source_do_not_poison_batch(self):
+        messages = [
+            models.Message(role="user", content="我打算买 RTX 5090 显卡", sender_id=101, source_id=1),
+            models.Message(role="user", content="建议选量化版本 Orion 32B", sender_id=202, source_id=2),
+        ]
+        job = await queued_fact_job(self.manager, "group_7", messages)
+        response = [
+            {"user_id": 101, "type": "key_event", "content": "无效来源", "source_ids": [5]},
+            {"user_id": 101, "type": "key_event", "content": "计划购买显卡", "source_ids": [1],
+             "event_start": "2019-08", "event_end": "2022"},
+            {"user_id": 202, "type": "user_preference", "content": "偏好量化版", "source_ids": [2],
+             "event_start": "2026-09-01", "event_end": "未知"},
+        ]
+        with patch.object(models.model_manager, "chat", AsyncMock(return_value=json.dumps(response))):
+            await self.manager._process_important_info_job(job)
+        with connect(self.manager._db_path) as db:
+            rows = db.execute("SELECT user_id,provenance_json FROM important_info WHERE id>1 ORDER BY id").fetchall()
+            self.assertFalse(db.execute("SELECT 1 FROM important_info_jobs").fetchall())
+        self.assertEqual([row[0] for row in rows], [101, 202])
+        first, second = [json.loads(row[1]) for row in rows]
+        self.assertEqual([first["event_start_hint"], first["event_end_hint"]], ["2019-08", "2022"])
+        self.assertIsNone(first["event_start"])
+        self.assertIsNone(first["event_end"])
+        self.assertEqual(second["event_start"], "2026-09-01T00:00:00")
+        self.assertIsNone(second["event_end"])
 
     async def test_fact_extractor_rejects_a_source_from_another_group(self):
         message = models.Message(

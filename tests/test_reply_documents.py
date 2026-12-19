@@ -1,7 +1,7 @@
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, patch
 
 import nonebot
 
@@ -9,6 +9,7 @@ nonebot.init()
 
 from src.plugins.llm_chat import chat, followups, reply_documents
 from src.plugins.llm_chat.agent_runner import DeliveryUncertain, confirmed_reply
+from src.plugins.llm_chat.interaction import DecisionTrace
 from src.plugins.llm_chat.model_types import ChatResponse
 from src.plugins.llm_chat.planner import PlannerDecision, ReplyPart
 from src.plugins.llm_chat.qq_addressing import QQAddressing
@@ -24,7 +25,7 @@ class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
             send_group_forward_msg=AsyncMock(return_value={"message_id": "62", "res_id": "doc"}),
         )
         self.event = SimpleNamespace()
-        self.trace = Mock()
+        self.trace = DecisionTrace("group_7", (), mode="direct")
         self.decision = PlannerDecision(parts=[ReplyPart("text"), ReplyPart("text")],
                                         addressing=QQAddressing(reply_to=55, mention=22))
         self.history = self.enterContext(patch.object(chat.memory_manager, "add_message", AsyncMock()))
@@ -142,7 +143,23 @@ class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
         self.bot.send_group_forward_msg.assert_awaited_once()
         self.history.assert_awaited_once_with(0, "assistant", "A 线快一些", 7, model_spec="openai:test", interaction={"kind": "reply"})
         self.assertEqual(self.window.call_args.kwargs["message_ids"], [61])
-        self.assertFalse(self.trace.record_turn.call_args.args[1].all_text_sent)
+        self.assertEqual(self.trace.data["delivery"], "partial")
+        self.assertEqual(self.trace.data["unconfirmed_parts"], ["forward"])
+        self.assertEqual(self.trace.data["message_ids"], [61])
+        self.assertEqual(self.trace.data["sent_parts"], ["text"])
+
+    async def test_rejected_forward_keeps_lead_and_distinguishes_rejection_from_missing_receipt(self):
+        rejection = RuntimeError()
+        rejection.info = {"retcode": 100, "status": "failed"}
+        self.bot.send_group_forward_msg.side_effect = rejection
+        await self.finish("看这两条\n\n完整时刻表")
+        self.assertEqual(self.trace.data["delivery"], "partial")
+        self.assertEqual(self.trace.data["failed_parts"], ["forward"])
+        self.assertNotIn("unconfirmed_parts", self.trace.data)
+        self.assertEqual(self.trace.data["message_ids"], [61])
+        self.assertEqual(self.history.await_args.args[2], "看这两条")
+        self.bot.send_group_forward_msg.assert_awaited_once()
+        self.bot.send.assert_awaited_once()
 
     async def test_no_lead_does_not_break_code_or_invent_a_conclusion(self):
         body = "```python\nprint('x')\n```"

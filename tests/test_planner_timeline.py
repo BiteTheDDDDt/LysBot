@@ -1,6 +1,7 @@
 import json
 import unittest
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import nonebot
 
@@ -15,6 +16,45 @@ from src.plugins.llm_chat.qq_addressing import MessageIndex, MessageTarget
 
 
 class TimelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_repeated_dates_and_current_source_use_a_single_slot(self):
+        from src.plugins.llm_chat import models
+        from src.plugins.llm_chat.agent_runner import current_run
+        from src.plugins.llm_chat.model_turn import run_stages
+        manager = SimpleNamespace(_chat_impl=AsyncMock(return_value=models.ChatResponse("")))
+        runner = AgentRunner("group_7")
+        runner.request_source_ids = [4]
+        self.addCleanup(current_run.reset, current_run.set(runner))
+        history = [
+            Message("user", "同一内容", source_id=1, timestamp="2026-12-17T23:59:59"),
+            Message("user", "同一内容", source_id=2, timestamp="2026-12-18T00:01:00"),
+            Message("user", "附加条件", source_id=3, timestamp="2026-12-18T00:01:02"),
+            Message("user", "本轮原文", source_id=4),
+        ]
+        with patch("src.plugins.llm_chat.memory.memory_manager.self_context", AsyncMock(return_value="")):
+            await run_stages(manager, [*history, Message("user", "本轮原文")],
+                             model=None, role="chat", caller="test", session_id=runner.session_id,
+                             allow_fallback=True, required_tool=None, media_followup=False)
+        sent = manager._chat_impl.await_args.args[0]
+        timeline = next(m for m in sent if m.context_section == "history")
+        rows = json.loads(timeline.content.split("\n", 1)[1])["history"]
+        self.assertEqual([r[0] for r in rows], ["2026-12-17T23:59:59", "2026-12-18T00:01:00", "00:01:02"])
+        self.assertEqual([r[2] for r in rows], ["同一内容", "同一内容", "附加条件"])
+        self.assertEqual(sum(m.content.count("本轮原文") for m in sent), 1)
+
+    async def test_community_details_unlock_after_search_without_mutating_catalog(self):
+        backend = SimpleNamespace(model_name="test:planner", _create_completion=AsyncMock(return_value=None))
+        run = AgentRunner("group_7")
+        run.planning_active = True
+        tools = [{"function": {"name": name}} for name in ("search_community", "read_community", "query_history")]
+        for ready in (False, True):
+            if ready:
+                run.community_refs["w:ref"] = ("zhihu", {})
+            await run.step(backend, None, {"messages": [], "tools": tools})
+            names = [t["function"]["name"] for t in backend._create_completion.await_args.args[1]["tools"]]
+            self.assertEqual("read_community" in names, ready)
+            self.assertIn("query_history", names)
+        self.assertEqual(len(tools), 3)
+
     def test_actor_table_preserves_names_time_model_and_images(self):
         name = "同名" * 40
         stamp = "2026-12-13T09:22:33.123456"

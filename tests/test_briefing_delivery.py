@@ -273,6 +273,7 @@ class BriefingDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertNotIn("【角色随笔", prompt)
                 self.assertIn("#101", prompt)
+                self.assertTrue(prompt.endswith(briefing.digest_line(msg)))
                 self.assertIn("user_id=42", prompt)
                 self.assertIn("今日群友画像", prompt)
                 self.assertIn("本人正文", prompt)

@@ -1,14 +1,16 @@
+import json
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import aiosqlite
 import nonebot
 
 nonebot.init()
 
-from src.plugins.llm_chat import conversation
+from src.plugins.llm_chat import briefing, conversation
 from src.plugins.llm_chat.memory import MemoryManager
 from src.plugins.llm_chat.memory_schema import initialize_schema
 
@@ -138,6 +140,37 @@ class MemoryRepositoryTests(unittest.IsolatedAsyncioTestCase):
         evening = await self.manager.briefing_activity("group_71", datetime(2026, 11, 17, 23, 30))
         self.assertEqual(evening[0]["date"], "2026-11-11")
         self.assertEqual(evening[-1], {"date": "2026-11-17", "total": 1, "leader_id": 12, "leader_count": 1})
+
+    async def test_digest_budgets_whole_visible_rows_and_validates_only_those_sources(self):
+        db = await self.manager._get_db()
+        start = datetime(2026, 12, 17, 23, 30)
+        name = "很长的群昵称" * 9
+        await db.executemany(
+            "INSERT INTO messages_detail(session_id,role,name,sender_id,content,timestamp) "
+            "VALUES('group_71','user',?,123456789,?,?)",
+            [(name, f"【群员-{name}】 今天的天气还不错", (start + timedelta(hours=h, minutes=m)).isoformat())
+             for h in range(6, 24) for m in range(44)],
+        )
+        await db.commit()
+        with patch.object(briefing.config, "briefing_context_max_chars", 40000):
+            sampled, count = await self.manager.get_digest_messages("group_71", start, start + timedelta(days=1))
+        self.assertEqual(count, 792)
+        rendered = "\n".join(map(briefing.digest_line, sampled))
+        self.assertLessEqual(len(rendered), 40000)
+        self.assertGreater(len(rendered), 39500)
+        self.assertEqual({(datetime.fromisoformat(m.timestamp) - start) // timedelta(hours=1) for m in sampled},
+                         set(range(6, 24)))
+        ids = [m.source_id for m in sampled]
+        self.assertEqual(ids, sorted(ids))
+        self.assertEqual(rendered.count(name), 2 * len(ids))
+        self.assertTrue(all(m.content.endswith("还不错") for m in sampled))
+        self.assertNotIn(777, ids)
+        payload = json.dumps({"topics": ["天气"], "active_members": [
+            {"user_id": 123456789, "source_ids": [777], "personality_tag": "晴天", "comment": "不在输入里"},
+            {"user_id": 123456789, "source_ids": [ids[-1]], "personality_tag": "晴天", "comment": "晚上说天气"},
+        ]})
+        members = briefing.parse_briefing_payload(payload, source_messages=sampled)["active_members"]
+        self.assertEqual([m["source_ids"] for m in members], [[ids[-1]]])
 
     async def test_schema_migrates_legacy_rows_and_is_repeatable(self):
         async with aiosqlite.connect(self.manager._db_path) as db:

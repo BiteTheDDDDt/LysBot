@@ -7,6 +7,7 @@ import time
 
 from .config import config
 from .memory_index import connect, generation
+from .research_context import compact_answer
 from .retrieval import HistorySearch
 
 
@@ -88,7 +89,8 @@ def _index(rid, state, updated, cutoff):
         query = (item.get("query") or "").strip()[:80]
         if not query or query in note.get("question", "") or query in queries:
             continue
-        if all(available.get(key, {}).get("created_at", 0) >= cutoff for key in [ref, *item.get("source_ids", [])]):
+        refs = item.get("source_ids", [ref])
+        if refs and all(available.get(key, {}).get("created_at", 0) >= cutoff for key in refs):
             queries.append(query)
         if len(queries) == 2:
             break
@@ -115,6 +117,34 @@ def _read_attempts(state):
     ][-3:]
 
 
+async def _history_sources(run, ref, old, checked, updated, limit):
+    """Reopen only the scoped originals retained by the search, even after reindexing."""
+    window = ref.startswith("i:")
+    ids = old.get("source_ids") if window else [ref]
+    if not ids or old.get("id", ref) != ref:
+        return [], True
+    ids = [key for key in ids if key not in checked]
+    if not ids:
+        return [], False
+    result = await HistorySearch(run.memory_path).read(run.session_id, ids=ids, limit=limit)
+    sources = []
+    for fresh in result.get("items", []):
+        key = fresh["id"]
+        expected = old.get("source_hashes", {}).get(key) if window else old.get("content_hash")
+        if key not in ids or (expected and expected != fresh.get("content_hash")):
+            continue
+        excerpt = fresh["excerpt"][:900]
+        item = {k: fresh[k] for k in ("id", "kind", "sender_id", "name", "role", "event_time")
+                if fresh.get(k) is not None}
+        item.update(excerpt=excerpt, truncated=fresh["truncated"] or len(fresh["excerpt"]) > len(excerpt),
+                    relation="window_member" if window else old.get("relation", "hit"))
+        if window or old.get("window_id"):
+            item["window_id"] = ref if window else old["window_id"]
+        checked[key] = {**fresh, **item, "content": excerpt, "context_origin_at": old.get("context_origin_at", updated)}
+        sources.append(item)
+    return sources, len(sources) < len(ids) or bool(result.get("truncated"))
+
+
 async def _details(run, rid, state, updated, status, cutoff, budget, target=None):
     from .agent_runner import confirmed_reply
     sources = []
@@ -125,34 +155,45 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
     answers = [ref for ref, value in evidence.items() if value.get("read_state") == "native_search"]
     community = [ref for ref, value in evidence.items() if value.get("provenance") in {"zhihu", "xhs"}
                  and value.get("read_state") in {"original", "community_summary"}]
-    keys = dict.fromkeys([*verdict.get("evidence_ids", []), *answers, *community, *evidence])
-    linked = set()
+    # A direct hit takes precedence over the same message in a wider window.
+    direct = [ref for ref in evidence if ref.startswith("h:")]
+    keys = dict.fromkeys([*verdict.get("evidence_ids", []), *answers, *community, *direct, *evidence])
+    linked = {key for ref in answers for key in evidence[ref].get("source_ids", [])}
+    incomplete = False
     for ref in keys:
-        if len(sources) >= 8:
-            break
         old = evidence.get(ref)
         if not old or old.get("context_origin_at", updated) < cutoff:
             continue
+        if ref in linked and old.get("read_state") == "search_snippet":
+            continue
+        if len(sources) >= 8:
+            incomplete = True
+            break
         if ref.startswith("w:"):
             native = old.get("read_state") == "native_search"
-            # A native answer already contains its complete citation list.
-            if ref in linked and old.get("read_state") == "search_snippet":
-                continue
+            # Both old URL-keyed answers and per-call answers depend on all their URLs.
             refs = old.get("source_ids", [ref]) if native else [ref]
-            if not refs or any(available.get(key, {}).get("created_at", 0) < cutoff for key in [ref, *refs]):
+            if not refs or any(available.get(key, {}).get("created_at", 0) < cutoff for key in refs):
                 continue
             checked[ref] = {**old, "read_state": "native_search" if native else "recovered_lead"}
             item = {"id": ref, "kind": "web", "excerpt": old.get("excerpt", "")[:4000 if native else 900],
                     "freshness": "previous_turn_not_refetched"}
             if native:
-                linked.update(refs)
                 item.update(provenance="native_search_answer", query=old.get("query"),
                             searched_at=old.get("searched_at"), truncated=bool(old.get("truncated")),
                             related_sources=[{"id": key, "url": available[key].get("url")} for key in refs])
             else:
                 item["url"] = available[ref].get("url")
                 if old.get("provenance") in {"zhihu", "xhs"}:
-                    item.update({k: old[k] for k in ("title", "author", "published_at", "provenance", "read_state") if k in old})
+                    item.update({k: old[k] for k in ("title", "author", "published_at", "provenance") if k in old})
+                    item.update(query=available[ref].get("query") or old.get("title"), read_state="recovered_lead")
+                    # Legacy notes joined a one-line body and its sampled comments with newlines.
+                    if old["provenance"] == "xhs":
+                        body, *comments = old.get("excerpt", "").split("\n")
+                        item.update(excerpt=body[:900], truncated=bool(old.get("truncated")) or len(body) > 900)
+                        if old.get("comments") or comments:
+                            item["comments"] = old.get("comments") or comments
+                            item["comments_truncated"] = old.get("comments_truncated", True)
                     checked[ref].pop("expand", None)
             sources.append(item)
         elif ref.startswith("k:"):
@@ -166,14 +207,9 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
         elif ref.startswith("qq:") and old.get("kind") == "group_facts":
             sources.append({**old, "id": ref, "freshness": "previous_turn_not_refetched"})
         elif ref.startswith(("h:", "i:")):
-            result = await HistorySearch(run.memory_path).read(run.session_id, ids=[ref], limit=1)
-            if result.get("status") != "ok" or not result.get("items"):
-                continue
-            fresh = result["items"][0]
-            if old.get("content_hash") and old["content_hash"] != fresh.get("content_hash"):
-                continue
-            checked[ref] = {**fresh, "read_state": "original"}
-            sources.append({"id": ref, "kind": fresh.get("kind"), "excerpt": fresh.get("excerpt", "")[:900]})
+            items, missing = await _history_sources(run, ref, old, checked, updated, 8 - len(sources))
+            sources.extend(items)
+            incomplete |= missing
 
     note = {"run_id": rid, "question": state.get("user_question", "")[:600],
             "answer": confirmed_reply(state)[:800], "sources": sources}
@@ -191,9 +227,18 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
         ]
     if verdict:
         note["identity"] = verdict
+    if incomplete:
+        note["sources_truncated"] = True
+    # Keep the conclusions and citations of several searches together when
+    # their full text would crowd out a later query.
+    if len(answers) > 1 and len(_json(note)) > budget:
+        for source in sources:
+            if source["id"] in answers:
+                compact_answer(source, "excerpt")
     # Keep references whole. Only inject evidence actually shown to the model.
     while sources and len(_json(note)) > budget:
         sources.pop()
+        note["sources_truncated"] = True
     if len(_json(note)) > budget:
         return None
     included = {item["id"] for item in sources}
@@ -203,7 +248,8 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
         if ref not in checked:
             continue
         item = checked[ref]
-        run.evidence.setdefault(ref, {**item, "context_origin_at": evidence[ref].get("context_origin_at", updated)})
+        origin = item.get("context_origin_at", evidence.get(ref, {}).get("context_origin_at", updated))
+        run.evidence.setdefault(ref, {**item, "context_origin_at": origin})
         if ref.startswith("w:"):
             refs = item.get("source_ids", [ref]) if item["read_state"] == "native_search" else [ref]
             for key in refs:

@@ -106,12 +106,16 @@ async def read(base_url: str, ref: dict, include_comments: bool) -> list[dict]:
             item["published_at"] = datetime.fromtimestamp(timestamp / 1000, UTC).isoformat(timespec="seconds")
         except (OverflowError, OSError, ValueError):
             pass
-    parts = [_text(note.get("desc"), 1400) or "未提供文字正文"]
+    body = _text(note.get("desc"), 1400)
+    item["excerpt"] = body or "未提供文字正文"
+    item["truncated"] = len(body) > 1400
     comments = detail.get("comments")
     if include_comments and isinstance(comments, dict) and isinstance(comments.get("list"), list):
+        item["comments"] = []
+        item["comments_truncated"] = len(comments["list"]) > 3 or bool(comments.get("hasMore"))
         for comment in comments["list"][:3]:
             if isinstance(comment, dict) and (text := _text(comment.get("content"))):
                 name = _author(comment.get("userInfo")) or "匿名"
-                parts.append(f"评论（{name}） {text}")
-    item["excerpt"] = "\n".join(parts)
+                item["comments"].append(f"评论（{name}） {text}")
+                item["comments_truncated"] |= len(text) > 160
     return [item]

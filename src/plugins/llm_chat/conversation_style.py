@@ -25,7 +25,7 @@ def _planning_style(*, group_formats: bool) -> str:
 【交接】
 输出 JSON
 {{"response_mode":"social|factual|mixed","verify_group_identity":false,"content":"结果、接话点及必要依据","reply_requirements":[],"reply_mode":"tiny|sentence|detailed",{format_field}"text_parts":1,"answer_draft":"","should_reply":true}}
-reply_requirements 写 0—3 条关键对象、事实或条件。factual/mixed 可在 answer_draft 给出不超过 500 字的可发答案。核验过程留在工具记录，只交接影响答案的缺口。
+reply_requirements 写 0—3 条影响答案的条件。简单问答在 content 给结论和关键依据即可。需要展开的 factual/mixed 可另给 500 字内的 answer_draft。核验过程留在工具记录。
 按结果修正 reply_mode。闲聊通常 text_parts=1，两个独立短句或详细分段可用 2，配表情或收尾最多一条。媒体已答完用 0，另有问题或有用补充才用 1 并在 content 写出这句。
 
 """ + REPLY_MODE_GUIDANCE
@@ -49,7 +49,7 @@ def build_rendering_handoff(content, *, response_mode, requirements, answer_draf
     """Keep one semantic handoff for every chat candidate, including fallbacks."""
     payload = {"response_mode": response_mode, "content": content,
                "reply_requirements": requirements}
-    if response_mode in {"factual", "mixed"} and answer_draft:
+    if response_mode in {"factual", "mixed"} and answer_draft and answer_draft.strip() != content.strip():
         payload["answer_draft"] = answer_draft
     return (
         "【本轮内容交接】\n"

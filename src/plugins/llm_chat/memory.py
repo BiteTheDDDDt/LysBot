@@ -46,6 +46,24 @@ class FactRecord(tuple):
         return obj
 
 
+def _event_dates(item):
+    """Keep partial precision without inventing a day for time filters."""
+    dates = {"event_start": None, "event_end": None}
+    for field in ("event_start", "event_end"):
+        value = item.get(field)
+        if not value:
+            continue
+        text = str(value).strip()
+        if re.fullmatch(r"[0-9]{4}(?:-(?:0[1-9]|1[0-2]))?", text):
+            dates[field + "_hint"] = text
+            continue
+        try:
+            dates[field] = datetime.fromisoformat(text).isoformat()
+        except ValueError:
+            _log.warning(f"[important_info] ignored invalid optional {field}")
+    return dates
+
+
 def _parse_important_info_entries(
     result: str,
     allowed_types: List[str],
@@ -888,7 +906,7 @@ class MemoryManager:
 - 每项格式：{{"user_id":123,"type":"user_preference","content":"喜欢吃火锅","source_ids":[本批原消息ID],"assertion":"asserted","attribute":"饮食偏好","event_start":null,"event_end":null,"supersedes":[]}}。
 - source_ids 必须是本批真实原消息ID；没有可定位来源时才允许留空，不能编造。
 - assertion 只能是 asserted（实际陈述）、planned（计划）、negated（否定）、reported（转述）、uncertain（推断/不确定）。计划购买不是已经购买，助手猜测不能成为用户事实。
-- attribute 是具体事项，如显卡型号、饮食偏好；同一事项使用已有稳定名称。事件时间不明确则留 null；不能把消息时间自动当成事件发生时间。
+- attribute 是具体事项，如显卡型号、饮食偏好；同一事项使用已有稳定名称。event_start / event_end 用 ISO 日期或时间，只知道年或月时在内容里保留原精度，日期字段留 null。消息时间不能自动当成事件发生时间。
 - 仅在原消息明确纠正/替换已有事实时提供 supersedes；相互冲突但无法确认的说法并存。
 - 个人信息必须归属给对话中对应的稳定 user_id；群体共识或无法可靠归属的信息使用 user_id=0。
 - user_id 只能使用 0 或上面列出的已知群成员ID，不得编造。
@@ -915,15 +933,14 @@ class MemoryManager:
             allowed_user_ids=allowed_user_ids,
         )
 
-        records=[]
-        for owner, kind, content, item in entries:
+        def to_record(owner, kind, content, item):
             support=item.get("source_ids") or []
             if not isinstance(support,list) or any(type(mid) is not int or mid not in valid_sources for mid in support):
                 raise ValueError("事实来源不在本批可验证消息中")
             if valid_sources and not support:
                 raise ValueError("新事实缺少原消息来源")
             assertion=item.get("assertion","uncertain" if support else "legacy")
-            if support and assertion not in {"asserted","planned","negated","reported","uncertain"}:
+            if support and assertion not in ("asserted","planned","negated","reported","uncertain"):
                 raise ValueError("未知事实断言类型")
             if support and not any(valid_sources[mid].role=="user" for mid in support):
                 assertion="uncertain"
@@ -932,16 +949,22 @@ class MemoryManager:
                 raise ValueError("计划、转述或推断不能替换已确认事实")
             if not isinstance(supersedes,list) or any(type(mid) is not int or mid not in previous or previous[mid]["user_id"]!=owner for mid in supersedes):
                 raise ValueError("被替换事实不在同一人物的已知记忆中")
-            dates={}
-            for field in ("event_start","event_end"):
-                value=item.get(field)
-                dates[field]=datetime.fromisoformat(value).isoformat() if value else None
             metadata={"source_ids":support,"provenance":"derived" if support else "legacy_unlinked",
                       "source_hashes":{str(mid):hashlib.sha256(valid_sources[mid].content.encode()).hexdigest() for mid in support},
                       "authors":list(dict.fromkeys(str(valid_sources[mid].sender_id) for mid in support if valid_sources[mid].sender_id is not None)),
                       "assertion":assertion,"attribute":str(item.get("attribute") or kind)[:100],
-                      "supersedes":supersedes,**dates}
-            records.append(FactRecord(owner,kind,content,metadata))
+                      "supersedes":supersedes,**_event_dates(item)}
+            return FactRecord(owner, kind, content, metadata)
+
+        records = []
+        for index, entry in enumerate(entries):
+            try:
+                records.append(to_record(*entry))
+            except ValueError as error:
+                # A completely unusable model response can still be retried.
+                if not records and index == len(entries) - 1:
+                    raise
+                _log.warning(f"[important_info] skipped candidate {index}: {error}")
         return records
 
     async def get_all_summaries(self, session_id: str) -> List[dict]:

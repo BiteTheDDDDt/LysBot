@@ -8,6 +8,7 @@ from typing import Awaitable, Callable, Optional
 from nonebot import logger
 from nonebot.adapters.onebot.v11 import Message
 
+from .delivery import is_definite_send_failure
 from .forward_reply import send_group_forward
 from .planner import PlannerDecision, ReplyPart
 from .qq_addressing import MENTION_SLOT, QQAddressing
@@ -51,6 +52,7 @@ class SentTurn:
     sent_texts: list[str]
     sent_meme: Optional[dict]
     all_text_sent: bool = True
+    interrupted: tuple[str, str] | None = None
 
     @property
     def sent_anything(self) -> bool:
@@ -238,6 +240,7 @@ async def send_response_turn(
     mentioned: set[int] = set()
     sent_texts: list[str] = []
     sent_meme: Optional[dict] = None
+    interrupted = None
 
     for idx, (kind, payload) in enumerate(items):
         is_first = not (sent_texts or sent_meme)
@@ -269,14 +272,18 @@ async def send_response_turn(
                     from .tools import get_last_sent_meme
 
                     sent_meme = get_last_sent_meme()
-        except (Exception, asyncio.CancelledError):
+        except (Exception, asyncio.CancelledError) as error:
             # Deliberate: a partial send already happened, so stop sending but
             # still return what was delivered for the caller to record. Nothing
             # else runs after this loop, so the cancelled task ends here.
             if not sent_texts and not sent_meme:
                 raise
-            logger.warning("[turn] 后续发送中断，保留已经发出的回复记录")
+            part = "forward" if kind == "document" and isinstance(payload.payload, GroupForward) else kind
+            status = "failed" if is_definite_send_failure(error.__cause__ or error) else "unconfirmed"
+            interrupted = (part, status)
+            logger.warning(f"[turn] 后续发送中断 part={part} status={status}，保留已确认的回复")
             break
 
     planned_texts = sum(kind in {"text", "document"} for kind, _ in items)
-    return SentTurn(sent_texts=sent_texts, sent_meme=sent_meme, all_text_sent=len(sent_texts) == planned_texts)
+    return SentTurn(sent_texts=sent_texts, sent_meme=sent_meme, all_text_sent=len(sent_texts) == planned_texts,
+                    interrupted=interrupted)

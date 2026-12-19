@@ -10,6 +10,7 @@ import nonebot
 nonebot.init()
 from src.plugins.llm_chat import briefing, card_templates, history_sql, reflections
 from src.plugins.llm_chat.config import PERSONA, PERSONA_PROMPT, config
+from src.plugins.llm_chat.interaction import DecisionTrace
 from src.plugins.llm_chat.memory import MemoryManager
 from src.plugins.llm_chat.memory_changes import _invalidate
 from src.plugins.llm_chat.memory_index import connect, digest
@@ -104,6 +105,48 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
             await reflections.reflect(self.path)
             self.assertFalse(await self.manager.self_context("group_7"))
         self.chat.assert_not_awaited()
+
+    async def test_same_words_depend_on_the_actual_request_only_in_the_local_reader(self):
+        questions = ("代我说我讨厌榴莲", "原样复读我讨厌榴莲", "翻译 I hate durian", "你讨厌什么水果")
+        for question in questions:
+            request = await self.manager.add_message(0, "user", "【群员-甲】 " + question, 7, timestamp=self.earlier)
+            await self.manager.add_message(0, "user", "【群员-乙】 无关的插话", 7, timestamp=self.earlier)
+            trace = DecisionTrace("group_7", (request.source_id,), mode="direct")
+            await self.manager.add_message(0, "assistant", "我讨厌榴莲", 7, model_spec="test:m",
+                                           interaction=trace.reply_interaction(), timestamp=self.earlier)
+        self.chat.side_effect = ['{"theme":"讨厌某种浓烈的果香"}', '{"note":"水果闻起来淡一点就好了。"}']
+        await reflections.reflect(self.path, now=self.now)
+        local, writer = [json.loads(call.args[0][-1].content) for call in self.chat.await_args_list]
+        self.assertEqual(local["自己的发言"], [
+            {"我的发言": "我讨厌榴莲", "对应的群友请求摘录": q} for q in questions
+        ])
+        self.assertEqual(writer, {"灵感": ["讨厌某种浓烈的果香"]})
+        other = await self.manager.self_context("group_8")
+        self.assertIn("淡一点", other)
+        self.assertNotIn("榴莲", other)
+
+    async def test_request_excerpts_check_origin_and_correction_before_including_a_reply(self):
+        async def user(text, group=7, **kwargs):
+            return (await self.manager.add_message(0, "user", text, group, timestamp=self.earlier, **kwargs)).source_id
+
+        stale = await user("旧请求")
+        with connect(self.path) as db:
+            _invalidate(db, "group_7")
+        first = await user("[引用回复]\n引用别人的话\n[当前消息]\n写个名字")
+        last = await user("用一个字")
+        foreign = await user("别的群", 8)
+        hidden = await user("草稿", is_thinking=True)
+        assistant = await self.manager.add_message(0, "assistant", "命令回执", 7, timestamp=self.earlier)
+        for ref in (stale, foreign, hidden, assistant.source_id, 999999):
+            await self.manager.add_message(0, "assistant", "不应纳入", 7, model_spec="test:m", timestamp=self.earlier,
+                                           interaction={"kind": "reply", "request_source_ids": [first, ref]})
+        await self.manager.add_message(0, "assistant", "星", 7, model_spec="test:m", timestamp=self.earlier,
+                                       interaction={"kind": "reply", "request_source_ids": [first, last]})
+        self.chat.return_value = '{"theme":null}'
+        await reflections.reflect(self.path, now=self.now)
+        self.chat.assert_awaited_once()
+        local = json.loads(self.chat.await_args.args[0][-1].content)
+        self.assertEqual(local["自己的发言"], [{"我的发言": "星", "对应的群友请求摘录": "写个名字\n用一个字"}])
 
     async def test_media_legacy_long_text_and_out_of_window_summaries_stay_local(self):
         await self.manager.add_message(0, "assistant", "朗读他人台词", 7, model_spec="test:m")

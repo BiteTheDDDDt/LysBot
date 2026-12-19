@@ -102,6 +102,7 @@ class AgentRunner:
         self.cache: dict[str, str] = {}
         self.evidence: dict[str, dict] = {}
         self.sources: dict[str, dict] = {}
+        self.search_retry_at: dict[str, float] = {}
         # Per-run opaque handles (including note tokens) never enter a checkpoint.
         self.community_refs: dict[str, tuple[str, dict]] = {}
         self.actions: dict[str, dict] = {}
@@ -400,9 +401,18 @@ class AgentRunner:
         ensure_send_allowed(group_id)
         await self.validate_scope()
         closing_research = self.planning_active and self.remaining() <= self.research_reserve()
-        if closing_research and kwargs.get("tools"):
+        if kwargs.get("tools"):
+            # Each step starts from the full catalog. Follow-up tools appear
+            # once their inputs exist, without guessing intent from the query.
+            unavailable = set()
+            if closing_research:
+                unavailable.update(READ_TOOLS | {"report_progress"})
+            if not self.community_refs:
+                unavailable.add("read_community")
+            if self.progress_count >= config.agent_progress_max_messages:
+                unavailable.add("report_progress")
             kwargs["tools"] = [t for t in kwargs["tools"]
-                               if t["function"]["name"] not in READ_TOOLS | {"report_progress"}]
+                               if t["function"]["name"] not in unavailable]
             if not kwargs["tools"]:
                 kwargs.pop("tools", None)
                 kwargs.pop("tool_choice", None)
@@ -603,11 +613,6 @@ class AgentRunner:
                 detail = data["error"]
                 if detail.get("observed_at") and detail.get("operation"):
                     self.api_errors = (self.api_errors + [detail])[-8:]
-            if isinstance(data.get("items"), list):
-                from .research_context import model_result
-                result = model_result(data)
-            if data.get("status") not in {"unavailable", "invalid_arguments"}:
-                self.cache[key] = str(result)
             added = bool(name == "inspect_memory" and (
                 data.get("request_interactions") or (data.get("research") or {}).get("sources")
             ))
@@ -616,9 +621,11 @@ class AgentRunner:
                     prior = self.evidence.get(item["id"])
                     added |= not prior or (
                         item.get("read_state") == "original" and prior.get("read_state") != "original"
-                    )
+                    ) or bool(item.get("comments") and not prior.get("comments"))
                     if prior and prior.get("read_state") in READ_STATES:
                         if item.get("read_state") == "search_snippet":
+                            continue
+                        if prior.get("comments") and item.get("provenance") == "xhs" and not item.get("comments"):
                             continue
                         if item.get("read_state") == "community_summary" and (
                             prior["read_state"] != "community_summary"
@@ -630,16 +637,23 @@ class AgentRunner:
             if name == "search_web" and isinstance(summary, dict) and isinstance(summary.get("content"), str):
                 refs = [ref for ref in summary.get("related_source_ids", []) if ref in self.sources]
                 if refs and summary["content"].strip():
-                    # Anchor a composite answer once; source_ids retains all of
-                    # its references, not an attribution to the first webpage.
-                    self.evidence[refs[0]] = {
-                        **self.evidence.get(refs[0], {}), "id": refs[0], "kind": "web",
+                    # Multiple searches may share any or all of their URLs.
+                    # The answer belongs to the call, never to one of those pages.
+                    answer_id = "w:answer:" + uuid.uuid4().hex[:20]
+                    summary["id"] = answer_id
+                    self.evidence[answer_id] = {
+                        "id": answer_id, "kind": "web",
                         "excerpt": summary["content"], "read_state": "native_search",
                         "provenance": "native_search_answer", "source_ids": refs,
                         "query": summary.get("query", ""), "searched_at": summary.get("searched_at"),
                         "truncated": bool(summary.get("truncated")),
                     }
                     added = True
+            if isinstance(data.get("items"), list):
+                from .research_context import model_result
+                result = model_result(data)
+            if data.get("status") not in {"unavailable", "invalid_arguments"}:
+                self.cache[key] = str(result)
             self.no_new_evidence_calls = 0 if added or data.get("aggregation") or data.get("rows") else self.no_new_evidence_calls + 1
         else:
             if isinstance(result, MediaValidationFailure):

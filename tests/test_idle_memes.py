@@ -96,12 +96,30 @@ class IdleMemeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await (await self.db.execute('SELECT human_at FROM idle_meme_state')).fetchone())[0], self.old)
 
     async def test_planner_or_selection_failure_leaves_quiet_group_eligible(self):
-        self.plan.side_effect = [RuntimeError('temporary'), self.decision, self.decision]
-        self.pick.side_effect = [None, self.meme]
+        self.plan.side_effect = [RuntimeError('temporary'), self.decision]
+        self.pick.side_effect = [self.meme, OSError("temporary"), self.meme]
         with self.assertRaisesRegex(RuntimeError, 'temporary'):
             await idle.share_idle_meme(self.bot, 98765)
-        self.assertFalse(await idle.share_idle_meme(self.bot, 98765))
+        with self.assertRaisesRegex(OSError, 'temporary'):
+            await idle.share_idle_meme(self.bot, 98765)
         self.assertTrue(await idle.share_idle_meme(self.bot, 98765))
+        self.send.assert_awaited_once()
+
+    async def test_empty_library_does_not_repeat_idle_plan_even_if_model_asks_for_meme(self):
+        self.pick.return_value = None
+        for _ in range(12):
+            self.assertFalse(await idle.share_idle_meme(self.bot, 98765))
+        self.plan.assert_awaited_once()
+        self.assertFalse(self.plan.await_args.kwargs["idle_meme_available"])
+        self.send.assert_not_awaited()
+        self.bot.send_group_msg.assert_not_awaited()
+
+    async def test_missing_topic_reuses_the_available_random_joke(self):
+        self.plan.return_value = PlannerDecision(parts=[ReplyPart("meme", "shock")])
+        self.pick.side_effect = [self.meme, None]
+        self.assertTrue(await idle.share_idle_meme(self.bot, 98765))
+        self.assertTrue(self.plan.await_args.kwargs["idle_meme_available"])
+        self.assertEqual([call.args[0] for call in self.pick.await_args_list], [None, "shock"])
         self.send.assert_awaited_once()
 
     async def test_only_definite_delivery_failure_allows_another_attempt(self):
@@ -126,6 +144,7 @@ class IdleMemeTests(unittest.IsolatedAsyncioTestCase):
     async def test_share_text_during_shorter_pause_without_meme(self):
         self.old = datetime.fromtimestamp(time.time() - 1900).isoformat()
         idle.activity.return_value = (self.old, self.old)
+        idle.meme_manager.is_on_cooldown.return_value = True
         self.plan.return_value = PlannerDecision(reason="想到了一个站名")
         self.bot.send_group_msg.return_value = {"message_id": 8}
         with patch.object(idle, "_resolve_planner_context", AsyncMock(return_value="昨天给站起名")), patch.object(
@@ -136,6 +155,7 @@ class IdleMemeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("梦里画过铃", render.await_args.args[0][-1].content)
         self.assertIsNotNone(idle.followups.quoted_anchor(98765, 8))
         self.bot.send_group_msg.assert_awaited_once()
+        self.assertFalse(self.plan.await_args.kwargs["idle_meme_available"])
         self.pick.assert_not_awaited()
 
     def test_quiet_interval_requires_no_recent_bot_or_human_activity(self):

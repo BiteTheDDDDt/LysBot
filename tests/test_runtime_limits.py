@@ -12,6 +12,73 @@ from src.plugins.llm_chat.config import config
 
 
 class RuntimeLimitsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_interactive_vision_overtakes_waiting_background_without_reserving_capacity(self):
+        manager = models.ModelManager()
+        full, release = asyncio.Event(), asyncio.Event()
+        order = []
+
+        async def candidates(messages, images, **kwargs):
+            order.append(images[0])
+            if len(order) == 2:
+                full.set()
+            await release.wait()
+            return models.ChatResponse("看见了")
+
+        def start(name, background=True):
+            return asyncio.create_task(manager._get_image_analysis(
+                name, session_id="private_77", caller="test", background=background))
+
+        with (
+            patch.object(manager, "_vision_slots", None, create=True),
+            patch.object(manager, "_vision_cache_limit", return_value=0),
+            patch.object(config, "vision_max_concurrency", 2),
+            patch.object(manager, "_chat_with_images_candidates", side_effect=candidates),
+        ):
+            tasks = [start("first"), start("second"), start("waiting")]
+            await asyncio.wait_for(full.wait(), 2)
+            self.assertEqual(order, ["first", "second"])
+            cancelled = start("cancelled", False)
+            tasks.append(start("direct", False))
+            await asyncio.sleep(0)
+            cancelled.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await cancelled
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*tasks), 2)
+            self.assertEqual(order, ["first", "second", "direct", "waiting"])
+            self.assertEqual(manager._vision_slots.available, 2)
+            self.assertFalse(manager._vision_slots.waiting)
+
+    async def test_direct_use_promotes_a_shared_background_recognition_without_a_second_call(self):
+        manager = models.ModelManager()
+        entered, release = asyncio.Event(), asyncio.Event()
+        order = []
+
+        async def candidates(messages, images, **kwargs):
+            order.append(images[0])
+            entered.set()
+            await release.wait()
+            return models.ChatResponse("看见了")
+
+        def start(name, background=True):
+            return asyncio.create_task(manager._get_image_analysis(
+                name, session_id="private_78", caller="test", background=background))
+
+        with (
+            patch.object(manager, "_vision_slots", None, create=True),
+            patch.object(manager, "_vision_cache_limit", return_value=4),
+            patch.object(config, "vision_max_concurrency", 1),
+            patch.object(manager, "_chat_with_images_candidates", side_effect=candidates),
+        ):
+            tasks = [start("holder"), start("waiting"), start("same")]
+            await asyncio.wait_for(entered.wait(), 2)
+            tasks.append(start("same", False))
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*tasks), 2)
+            self.assertEqual(order, ["holder", "same", "waiting"])
+            self.assertEqual(manager._vision_slots.available, 1)
+
     async def test_vision_concurrency_limit_is_shared_across_sessions(self):
         manager = models.ModelManager()
         entered, release = asyncio.Event(), asyncio.Event()

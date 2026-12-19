@@ -110,6 +110,10 @@ class PendingMessage:
         text = getattr(self.event, "get_plaintext", lambda: self.message)()
         return _group_message_direction(self.event, text)[0]
 
+    @property
+    def requested(self) -> bool:
+        return self.directed_to_bot or bool(getattr(self.event, "_llm_image_followups", None))
+
 
 @dataclass
 class AggregationBuffer:
@@ -121,8 +125,7 @@ class AggregationBuffer:
     wakeup: asyncio.Event = field(default_factory=asyncio.Event)
 
     def first_requested(self) -> int | None:
-        return next((i for i, item in enumerate(self.messages)
-                     if item.directed_to_bot or getattr(item.event, "_llm_image_followups", None)), None)
+        return next((i for i, item in enumerate(self.messages) if item.requested), None)
 
 
 # 群消息聚合缓冲区：{group_id: AggregationBuffer}
@@ -504,8 +507,33 @@ async def _finalize_immediate_tool_turn(
     )
 
 
+def _direct_followup_anchor(group_id, events, addressing):
+    """Bind the next reply to the request QQ addressed, not the batch's first event."""
+    from . import followups
+
+    selected = [event for event in events if addressing.reply_to is not None
+                and _get_event_message_id(event) == addressing.reply_to]
+    if selected:
+        quoted = followups.quoted_anchor(group_id, _get_event_message_id(_event_reply(selected[0])))
+        if quoted is not None:
+            return quoted
+        # A separate message from the same author may carry the requested picture.
+        events = [e for e in events if getattr(e, "_llm_image_followups", None)
+                  and e.user_id == selected[0].user_id]
+    elif len({getattr(e, "user_id", None) for e in events}) > 1:
+        events = [e for e in events if e.user_id in addressing.audience]
+    anchors = set()
+    for event in events:
+        quoted = followups.quoted_anchor(group_id, _get_event_message_id(_event_reply(event)))
+        if quoted is not None:
+            anchors.add(quoted)
+        if getattr(event, "_llm_image_followups", None):
+            anchors.update(_event_followups(event))
+    return next(iter(anchors)) if len(anchors) == 1 else None
+
+
 async def _finish_response_turn(bot, event, user_id, group_id, *, direct, response,
-                                reply_policy, planner_decision, planned_meme, trace=None):
+                                reply_policy, planner_decision, planned_meme, trace=None, source_events=()):
     """Deliver the planned reply and record whichever parts were sent."""
     from .tools import get_last_sent_image, get_last_sent_voice
 
@@ -522,7 +550,8 @@ async def _finish_response_turn(bot, event, user_id, group_id, *, direct, respon
             from . import followups
             anchor_id = planner_decision.followup_anchor if planner_decision else None
             if direct:
-                anchor_id = followups.quoted_anchor(group_id, _get_event_message_id(_event_reply(event)))
+                addressing = planner_decision.addressing if planner_decision else QQAddressing()
+                anchor_id = _direct_followup_anchor(group_id, source_events or (event,), addressing)
             followups.answered(group_id, value, direct=direct,
                                closed=bool(planner_decision and planner_decision.action == "close"),
                                requested_image_from=getattr(run, "requested_image_from", None) if all_text_sent else None,
@@ -558,7 +587,7 @@ async def _finish_response_turn(bot, event, user_id, group_id, *, direct, respon
         history_text = _build_assistant_history_text(sent_turn.text_for_memory, sent_turn.sent_meme)
         await memory_manager.add_message(0 if group_id else user_id, "assistant", history_text, group_id,
                                          model_spec=model_spec if sent_turn.text_for_memory else None,
-                                         interaction={"kind": "reply"} if not sent_turn.sent_meme else None)
+                                         interaction=trace.reply_interaction() if not sent_turn.sent_meme else None)
     except Exception as error:
         logger.error(f"回复已发送，后续记忆记录失败: {error}")
 
@@ -683,12 +712,17 @@ async def add_to_aggregation_buffer(bot: Bot, event: GroupMessageEvent,
         planner_decision=None,
     ))
     hard_cap = max(config.aggregation_max_messages * 3, 30)
+    dropped = None
     if len(buffer.messages) > hard_cap:
-        buffer.messages = buffer.messages[-hard_cap:]
+        # Evict ordinary candidates before a direct request or a requested upload.
+        index = next((i for i, item in enumerate(buffer.messages) if not item.requested), 0)
+        dropped = buffer.messages.pop(index)
         logger.warning(f"[消息聚合] 群 {group_id} 缓冲区达到上限 {hard_cap}")
     buffer.wakeup.set()
     if buffer.task is None or buffer.task.done():
         buffer.task = asyncio.create_task(delayed_process(bot, group_id), name=f"aggregation-{group_id}")
+    if dropped:
+        await _skip_group_events(group_id, [dropped.event], "消息聚合队列已满")
 
 
 # ===== 消息记录 =====
@@ -963,8 +997,9 @@ async def _enrich_group_record(bot, event, resolved, stored_message, sender_name
     if images_base64:
         from .memes import clean_meme_memory_description, meme_manager
         image_descriptions = {}
+        background = not is_to_bot and not getattr(event, "_llm_image_followups", None)
         analyses = await asyncio.gather(*(
-            model_manager.analyze_image_for_meme(encoded, session_id=f"group_{group_id}")
+            model_manager.analyze_image_for_meme(encoded, session_id=f"group_{group_id}", background=background)
             for _, encoded in downloaded_images
         ), return_exceptions=True)
         ensure_current_session()
@@ -1168,7 +1203,7 @@ def _format_nearby_context(pending, directed, collected_until) -> str:
                                           "name": row.sender_name, "text": row.content}
     for pm in pending:
         targets_bot, elsewhere = _group_message_direction(pm.event, current_request_text(pm.event, pm.message))
-        if not targets_bot and not elsewhere:
+        if not targets_bot and not elsewhere and not getattr(pm.event, "_llm_image_followups", None):
             message_id = _get_event_message_id(pm.event)
             nearby[message_id if message_id is not None else id(pm.event)] = {
                 "message_id": message_id, "user_id": pm.user_id, "name": pm.sender_name, "text": pm.message,
@@ -1588,6 +1623,20 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
     direct = bool(directed)
     nearby_context = ""
     if direct:
+        # A picture we requested is a pending answer in its own right. Keep it
+        # with the sender's instructions and out of other people's tool inputs.
+        requests = [pm for pm in collected if pm.directed_to_bot or
+                    (getattr(pm.event, "_llm_image_followups", None) and _event_followups(pm.event))]
+        if len(requests) > len(directed):
+            authors = dict.fromkeys(pm.user_id for pm in requests)
+            if len(authors) > 1:
+                for author in authors:
+                    batch = [pm for pm in requests if pm.user_id == author]
+                    if any(pm.directed_to_bot for pm in batch):
+                        batch.extend(pm for pm in collected if not pm.requested)
+                    await handle_merged_chat(bot, group_id, batch, _collected_until=_collected_until)
+                return
+            directed = requests
         # Nearby group messages can clarify the request. Keep them separate
         # from current instructions and from the event used for tool effects.
         nearby_context = _format_nearby_context(pending_messages, directed, _collected_until)
@@ -1836,6 +1885,7 @@ async def _do_handle_merged_chat(
             )
         await _finish_response_turn(
             bot, event, primary_user_id, group_id, direct=direct, response=response_text, trace=trace,
+            source_events=tuple(pm.event for pm in pending_messages),
             reply_policy=reply_policy, planner_decision=planner_decision, planned_meme=planned_meme,
         )
     except Exception as error:

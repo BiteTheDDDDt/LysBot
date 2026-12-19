@@ -12,7 +12,7 @@ def _encode(value):
 def _item(item):
     if not isinstance(item, dict):
         return item
-    row = {k: v for k, v in item.items() if v is not None and v != [] and k != "content_hash"}
+    row = {k: v for k, v in item.items() if v is not None and v != [] and k not in ("content_hash", "source_hashes")}
     if row.get("content") == row.get("excerpt"):
         row.pop("content", None)
     if str(row.get("id", "")).startswith("w:") and row.get("title") == row.get("excerpt"):
@@ -54,6 +54,14 @@ def model_result(data):
     return _encode(result)
 
 
+def compact_answer(summary, field):
+    """Keep the beginning and conclusion of a native answer, with all citations."""
+    text = summary.get(field)
+    if isinstance(text, str) and len(text) > 1000:
+        summary[field] = text[:750] + "…" + text[-250:]
+        summary["truncated"] = True
+
+
 def _earlier_result(message):
     # All entries here are replayable read tools. Never shorten a delivery,
     # error, aggregate, SQL row or the newest batch the model has yet to see.
@@ -73,9 +81,8 @@ def _earlier_result(message):
         if isinstance(excerpt, str) and len(excerpt) > 240:
             item.update(excerpt=excerpt[:180] + "…" + excerpt[-60:], truncated=True)
     summary = result.get("search_summary")
-    if isinstance(summary, dict) and isinstance(summary.get("content"), str) and len(summary["content"]) > 1000:
-        text = summary["content"]
-        summary.update(content=text[:750] + "…" + text[-250:], truncated=True)
+    if isinstance(summary, dict):
+        compact_answer(summary, "content")
     result["preview"] = "旧轮摘录，按来源 ID 回读，或复用原查询参数取完整结果"
     brief = _encode(result)
     return {**message, "content": brief} if len(brief) < len(content) else message
@@ -115,7 +122,11 @@ def bound_research(messages, evidence, *, measure, budget):
             except (ValueError, TypeError):
                 result = {}
             if isinstance(result, dict):
-                for item in result.get("items") or []:
+                summary = result.get("search_summary")
+                items = result.get("items") or []
+                if isinstance(summary, dict) and summary.get("id") in evidence:
+                    items = [summary]
+                for item in items:
                     if isinstance(item, dict) and item.get("id") in evidence:
                         dropped_ids[item["id"]] = evidence[item["id"]]
         removed.update(range(start, end))

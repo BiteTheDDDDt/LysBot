@@ -96,6 +96,18 @@ class ProactiveValueTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(decision.media_unavailable)
         self.assertEqual(decision.text_part_count, 1)
 
+    async def test_idle_planner_only_offers_available_actions(self):
+        with (
+            patch.object(planner, "_resolve_planner_context", AsyncMock(return_value="")),
+            patch.object(planner, "_request_action", AsyncMock(return_value={"action": "silent"})) as request,
+        ):
+            await planner.plan_chat_action(session_id="group_7", group_id=7, current_message="", mode="proactive",
+                                           trigger_kind="idle", idle_meme_available=False)
+        prompt = request.await_args.args[0]
+        self.assertNotIn("meme", prompt)
+        self.assertIn('"type":"text"', prompt)
+        self.assertEqual(request.await_args.kwargs["actions"], ("silent", "reply"))
+
     async def test_generation_receives_same_policy(self):
         with (
             patch.object(proactive.memory_manager, "get_history", AsyncMock(return_value=[])),

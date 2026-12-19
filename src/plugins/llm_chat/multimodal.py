@@ -1,6 +1,7 @@
 """多模态消息处理"""
 import asyncio
 import base64
+import time
 from collections import OrderedDict
 from typing import List, Optional, Tuple
 import httpx
@@ -42,10 +43,20 @@ def _remember_download(url: str, image_data: bytes) -> None:
 
 async def _download_image_uncached(url: str) -> Optional[bytes]:
     stage = "queue"
+    started = changed = time.monotonic()
+    elapsed = {}
 
     def set_stage(value: str) -> None:
-        nonlocal stage
+        nonlocal stage, changed
+        now = time.monotonic()
+        elapsed[stage] = elapsed.get(stage, 0.0) + now - changed
+        changed = now
         stage = value
+
+    def timings() -> str:
+        set_stage(stage)
+        return " ".join(f"{key}_ms={elapsed.get(key, 0) * 1000:.0f}" for key in ("queue", "dns", "doh")) + (
+            f" total_ms={(changed - started) * 1000:.0f}")
 
     try:
         # Incoming image URLs are user-controlled: resolve and pin a public
@@ -64,10 +75,11 @@ async def _download_image_uncached(url: str) -> Optional[bytes]:
             )
             if not data:
                 raise ValueError("empty_image")
+            logger.debug(f"[multimodal] 图片下载完成 {timings()}")
             return data
     except Exception as error:
         status = f" status={error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else ""
-        logger.warning(f"[multimodal] 图片下载失败 stage={stage} error_type={type(error).__name__}{status}")
+        logger.warning(f"[multimodal] 图片下载失败 stage={stage} error_type={type(error).__name__}{status} {timings()}")
         return None
 
 async def download_image(url: str) -> Optional[bytes]:

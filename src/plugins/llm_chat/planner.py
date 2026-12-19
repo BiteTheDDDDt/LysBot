@@ -541,6 +541,7 @@ async def plan_chat_action(
     current_targets: tuple[MessageTarget, ...] = (),
     current_source_ids: tuple[int, ...] = (),
     unread_through: int | None = None,
+    idle_meme_available: bool = True,
 ) -> PlannerDecision:
     """Choose an interaction from the actions available for this trigger."""
     idle = trigger_kind == "idle"
@@ -608,12 +609,14 @@ async def plan_chat_action(
     # One planner request, with the same prefix across direct and implicit group turns.
     rules = ["你是 QQ 参与规划器。判断怎么参与，只输出一个 JSON 对象。"]
     if idle:
-        rules.append(
-            '群里安静下来，没人叫你。可分享一张独立网络梗图，或一句自己惦记的事、新点子。没想法就 silent。'
-            'silent 用空 parts。reply 只填一项，文字在 reason 交代具体想法给 chat，meme 省略 topic 则从网络梗图库随机抽。'
-            f"可选 topic 有 {'、'.join(sorted(ALLOWED_TOPICS))}。"
-            '\n{"action":"silent|reply","reason":"缘由","parts":[{"type":"text|meme","topic":"可选"}]}'
-        )
+        rules.append("群里安静下来，没人叫你。可分享一句自己惦记的事或新点子，文字在 reason 交代具体想法给 chat。"
+                     "没想法就 silent，用空 parts。reply 只填一项。")
+        if idle_meme_available:
+            rules.append("也可分享一张独立网络梗图，meme 省略 topic 则从网络梗图库随机抽。"
+                         f"可选 topic 有 {'、'.join(sorted(ALLOWED_TOPICS))}。"
+                         '\n{"action":"silent|reply","reason":"缘由","parts":[{"type":"text|meme","topic":"可选"}]}')
+        else:
+            rules.append('{"action":"silent|reply","reason":"缘由","parts":[{"type":"text"}]}')
     else:
         rules.append(
             "先看作者、引用和实际对象。群友互相打趣或争论未必在评价你。明确厌烦或希望你少说就少接，普通互损可接梗。"

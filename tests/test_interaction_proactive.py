@@ -38,6 +38,17 @@ class ProactiveDecisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("冷却", skipped["reason"])
         self.plan.assert_awaited_once()
 
+    async def test_proactive_text_preserves_the_trigger_row_for_the_reply(self):
+        self.bot.send_group_msg.return_value = {"message_id": 76}
+        self.plan.return_value = PlannerDecision(action="reply", parts=[ReplyPart("text")])
+        with (
+            patch.object(self.manager, "generate_proactive_response", AsyncMock(return_value="出发")),
+            patch("src.plugins.llm_chat.model_identity.update_group_card_for_response", AsyncMock()),
+        ):
+            self.assertEqual((await self.attempt())["delivery"], "sent")
+        self.assertEqual(proactive.memory_manager.add_message.await_args.kwargs["interaction"],
+                         {"kind": "reply", "request_source_ids": [81]})
+
     async def test_unconfirmed_repeat_never_records_a_reply_or_retries(self):
         self.manager.set_planner_cooldown(517)
         before = self.manager.planner_cooldowns.copy()

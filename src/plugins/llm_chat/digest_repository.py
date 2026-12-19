@@ -1,8 +1,10 @@
 """Published briefing/news persistence using the shared memory transaction lock."""
 import asyncio
 import json
+import re
+from collections import defaultdict, deque
 from datetime import date, datetime, timedelta
-from typing import Awaitable, Callable, Dict, List, Optional
+from typing import Awaitable, Callable, List, Optional
 
 import aiosqlite
 
@@ -10,6 +12,25 @@ from .logging_setup import memory_logger as _log
 from .sqlite_utils import measured_write_lock, SQLITE_WRITE_RETRIES, SQLITE_WRITE_RETRY_BASE_DELAY
 from .model_types import Message
 from .config import config
+
+
+def authored_text(content: str) -> str:
+    """Read the user's own words without quoted, forwarded or image descriptions."""
+    text = str(content or "").strip()
+    if "\n\n用户消息:" in text:
+        text = text.rsplit("\n\n用户消息:", 1)[1].strip()
+    if "[当前消息]" in text:
+        text = text.rsplit("[当前消息]", 1)[1].strip()
+    text = re.sub(r"^【群员-[^】]+】\s*", "", text)
+    if text.startswith(("[引用回复]", "[合并转发]", "[合并转发预览]", "[仅分享图片", "[图片识别失败]", "[图片引用:")):
+        return ""
+    return text.split("\n[图片引用:", 1)[0].strip()
+
+
+def digest_line(message: Message) -> str:
+    """The exact line counted by the sampler and presented to the briefing model."""
+    return (f"#{getattr(message, 'source_id', None) or '-'} [{message.timestamp}] "
+            f"{message.role}[user_id={message.sender_id or '-'}, name={message.name or '-'}]: {message.content}")
 
 
 class DigestRepository:
@@ -29,22 +50,41 @@ class DigestRepository:
         params = (session_id, start.isoformat(), end.isoformat())
         async with db.execute(f"SELECT COUNT(*) FROM messages_detail WHERE {where} AND role='user'", params) as cursor:
             total_users = (await cursor.fetchone())[0]
-        # Stream chronologically and allocate one text budget to each hour, so busy evenings
-        # cannot completely erase the morning from a daily digest.
-        per_hour = max(200, int(config.briefing_context_max_chars) // 24)
-        hourly_used: Dict[int, int] = {}
-        messages = []
+        # Count a newline on every row, including the last one (refunded here).
+        remaining = max(1, int(config.briefing_context_max_chars)) + 1
+        buckets = defaultdict(deque)
+        buffered = defaultdict(int)
         async with db.execute(
-            f"SELECT id,role,name,sender_id,content,timestamp FROM messages_detail WHERE {where} ORDER BY timestamp,id", params
+            f"SELECT id,role,name,sender_id,substr(content,1,1200),timestamp FROM messages_detail "
+            f"WHERE {where} ORDER BY timestamp,id", params
         ) as cursor:
             async for source_id, role, name, sender_id, content, timestamp in cursor:
-                hour_slot = int((datetime.fromisoformat(timestamp) - start).total_seconds() // 3600)
-                remaining = per_hour - hourly_used.get(hour_slot, 0)
-                if remaining <= 0:
+                hour = (datetime.fromisoformat(timestamp) - start) // timedelta(hours=1)
+                if buffered[hour] >= remaining:
                     continue
-                text = str(content)[:min(remaining, 1200)]
-                hourly_used[hour_slot] = hourly_used.get(hour_slot, 0) + len(text) + 40
-                messages.append(Message(role=role,name=name,sender_id=sender_id,content=text,timestamp=timestamp,source_id=source_id))
+                msg = Message(role=role, name=name, sender_id=sender_id, content=content,
+                              timestamp=timestamp, source_id=source_id)
+                size = len(digest_line(msg)) + 1
+                if size <= remaining:
+                    buckets[hour].append((size, msg))
+                    buffered[hour] += size
+
+        # Give the least represented hour the next whole line. Quiet hours leave
+        # their unused share for busy ones, even when the day starts at 23:30.
+        used = dict.fromkeys(buckets, 0)
+        messages = []
+        while used:
+            hour = min(used, key=used.get)
+            size, msg = buckets[hour].popleft()
+            if size > remaining:
+                del used[hour]
+                continue
+            messages.append(msg)
+            used[hour] += size
+            remaining -= size
+            if not buckets[hour]:
+                del used[hour]
+        messages.sort(key=lambda msg: (msg.timestamp, msg.source_id))
         return messages, int(total_users)
 
 

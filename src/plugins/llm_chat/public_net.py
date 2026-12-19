@@ -33,8 +33,53 @@ def _check_url(url: str) -> tuple[str, str, int]:
     return parsed.scheme, host, parsed.port or 443
 
 
-async def _public_addresses(url: str, client: httpx.AsyncClient) -> list[str]:
-    """Resolve and pin a public destination, including hosts behind Fake-IP DNS."""
+async def _resolve_host(host, port, client, on_stage):
+    resolved = await asyncio.to_thread(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
+    addresses = list(dict.fromkeys(ipaddress.ip_address(item[4][0]) for item in resolved))
+    if addresses and all(address.is_global for address in addresses):
+        return [str(address) for address in sorted(addresses, key=lambda address: address.version)]
+    if not addresses or not all(address in FAKE_IP_RANGE for address in addresses):
+        raise ValueError("non_public_address")
+    # Only the known Fake-IP range takes this path. Never allow that range as a
+    # destination: resolve the hostname independently and connect to the real IP.
+    if on_stage:
+        on_stage("doh")
+    async with AsyncExitStack() as stack:
+        if client is None:
+            # Shared image lookups must survive the initiating downloader closing its client.
+            client = await stack.enter_async_context(httpx.AsyncClient(
+                timeout=httpx.Timeout(15.0, connect=5.0), trust_env=False,
+            ))
+        response = await client.get(DOH_ENDPOINT, params={"name": host, "type": "A"}, follow_redirects=False)
+    response.raise_for_status()
+    data = response.json()
+    addresses = [ipaddress.ip_address(item["data"]) for item in data.get("Answer", []) if item.get("type") == 1]
+    if data.get("Status") != 0 or not addresses or not all(address.is_global for address in addresses):
+        raise ValueError("no_public_dns_answer")
+    return list(dict.fromkeys(map(str, addresses)))
+
+
+class _Lookup:
+    """One in-flight lookup. Each download times its own wait, including late joins."""
+
+    def __init__(self, host, port):
+        self.stage = "dns"
+        self.listeners = []
+        self.task = asyncio.create_task(_resolve_host(host, port, None, self.set_stage))
+        self.task.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+
+    def set_stage(self, stage):
+        self.stage = stage
+        for listener in self.listeners:
+            if listener:
+                listener(stage)
+
+
+_lookups: dict[tuple, _Lookup] = {}
+
+
+async def _public_addresses(url: str, client=None, *, on_stage=None) -> list[str]:
+    """Validate every URL. Share only concurrent downloads, never a cached answer."""
     _, host, port = _check_url(url)
     try:
         literal = ipaddress.ip_address(host)
@@ -44,21 +89,23 @@ async def _public_addresses(url: str, client: httpx.AsyncClient) -> list[str]:
         if not literal.is_global:
             raise ValueError("non_public_address")
         return [str(literal)]
-    resolved = await asyncio.to_thread(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
-    addresses = list(dict.fromkeys(ipaddress.ip_address(item[4][0]) for item in resolved))
-    if addresses and all(address.is_global for address in addresses):
-        return [str(address) for address in sorted(addresses, key=lambda address: address.version)]
-    if not addresses or not all(address in FAKE_IP_RANGE for address in addresses):
-        raise ValueError("non_public_address")
-    # Only the known Fake-IP range takes this path. Never allow that range as a
-    # destination: resolve the hostname independently and connect to the real IP.
-    response = await client.get(DOH_ENDPOINT, params={"name": host, "type": "A"}, follow_redirects=False)
-    response.raise_for_status()
-    data = response.json()
-    addresses = [ipaddress.ip_address(item["data"]) for item in data.get("Answer", []) if item.get("type") == 1]
-    if data.get("Status") != 0 or not addresses or not all(address.is_global for address in addresses):
-        raise ValueError("no_public_dns_answer")
-    return list(dict.fromkeys(map(str, addresses)))
+    if client is not None:
+        return await _resolve_host(host, port, client, on_stage)
+    key = (asyncio.get_running_loop(), host, port)
+    lookup = _lookups.get(key)
+    if lookup is None or lookup.task.done():
+        lookup = _lookups[key] = _Lookup(host, port)
+    lookup.listeners.append(on_stage)
+    try:
+        if on_stage:
+            on_stage(lookup.stage)
+        return await asyncio.shield(lookup.task)
+    finally:
+        lookup.listeners.remove(on_stage)
+        if not lookup.listeners and _lookups.get(key) is lookup:
+            _lookups.pop(key)
+            if not lookup.task.done():
+                lookup.task.cancel()
 
 
 async def resolve_public_address(url: str, client: httpx.AsyncClient) -> str:
@@ -82,7 +129,7 @@ async def fetch_pinned_bytes(
     for _ in range(max_redirects):
         if on_stage:
             on_stage("resolve")
-        addresses = (await _public_addresses(current, client))[:3]
+        addresses = (await _public_addresses(current, on_stage=on_stage))[:3]
         original = httpx.URL(current)
         request_headers = {"Host": original.netloc.decode("ascii"), "Connection": "close", **(headers or {})}
         if on_stage:

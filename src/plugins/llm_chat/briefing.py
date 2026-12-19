@@ -20,6 +20,7 @@ require("nonebot_plugin_apscheduler")
 from nonebot_plugin_apscheduler import scheduler
 
 from .config import config
+from .digest_repository import authored_text, digest_line
 from .memory import memory_manager
 from .models import model_manager, Message as LLMMessage
 from .utils import clean_response
@@ -87,15 +88,7 @@ def _member_own_text(message) -> str:
     """Only authored text can support a daily member card, not quoted/image observations."""
     if message.role != "user" or getattr(message, "is_thinking", False):
         return ""
-    text = str(message.content or "").strip()
-    if "\n\n用户消息:" in text:
-        text = text.rsplit("\n\n用户消息:", 1)[1].strip()
-    if "[当前消息]" in text:
-        text = text.rsplit("[当前消息]", 1)[1].strip()
-    text = re.sub(r"^【群员-[^】]+】\s*", "", text)
-    if text.startswith(("[引用回复]", "[合并转发]", "[合并转发预览]", "[仅分享图片", "[图片识别失败]", "[图片引用:")):
-        return ""
-    return text.split("\n[图片引用:", 1)[0].strip()
+    return authored_text(message.content)
 
 
 def _parse_members(items, source_messages) -> list:
@@ -599,11 +592,7 @@ async def _send_daily_briefing_impl(
                     logger.info(f"[每日简报] 群 {group_id} 的 {target_date} 生成已达上限或仍在退避，跳过")
                     continue
                 logger.info(f"[每日简报] 群 {group_id} 生成尝试 {attempt}/{BRIEFING_MAX_ATTEMPTS}")
-                conversation_text = "\n".join(
-                    f"#{getattr(msg, 'source_id', None) or '-'} [{msg.timestamp}] "
-                    f"{msg.role}[user_id={msg.sender_id or '-'}, name={msg.name or '-'}]: {msg.content}"
-                    for msg in recent_msgs
-                )[:max(1000, int(config.briefing_context_max_chars))]
+                conversation_text = "\n".join(map(digest_line, recent_msgs))
 
                 # 调试：检查conversation_text是否包含正确的群信息
                 logger.debug(f"[每日简报] 群 {group_id} 的conversation_text前100字: {conversation_text[:100]}")

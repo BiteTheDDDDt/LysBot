@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import shutil
 import time
@@ -117,7 +118,7 @@ async def search(query: str, *, domains=None, freshness_days=None, limit=8, imag
     from .native_search import native_search
     from .providers import parse_spec
     from .roles import resolve_role
-    from .network_retry import retry_budget
+    from .network_retry import retry_budget, retry_delay
 
     run = current_run.get()
     if not run:
@@ -160,10 +161,19 @@ async def search(query: str, *, domains=None, freshness_days=None, limit=8, imag
         return failure("invalid_freshness", invalid=True)
     primary, fallbacks = resolve_role("search")
     errors = []
-    deadline = time.monotonic() + max(0.1, retry_budget(config.agent_tool_timeout) - 1)
+    started = time.monotonic()
+    deadline = started + max(0.1, retry_budget(config.agent_tool_timeout) - 1)
+    # Only pause subsequent queries in this investigation, never a deliberate
+    # repeated candidate in the same configured chain or an unrelated turn.
+    paused = {k: v for k, v in run.search_retry_at.items() if v > started}
     for attempt, spec in enumerate([primary, *fallbacks]):
         try:
             provider, _ = parse_spec(spec)
+            wait = paused.get(spec, 0) - time.monotonic()
+            if wait > 0:
+                errors.append({"operation": spec, "code": "search_backend_cooling_down",
+                               "retry_after_seconds": math.ceil(wait), "retryable": True})
+                continue
             if time.monotonic() < _search_pause_until.get(provider, 0):
                 errors.append({"operation": spec, "code": "search_account_unavailable",
                                "message": "搜索服务凭证仍在冷却期", "retryable": False})
@@ -197,6 +207,7 @@ async def search(query: str, *, domains=None, freshness_days=None, limit=8, imag
                 ),
                 timeout=min(retry_budget(config.web_search_request_timeout), remaining),
             )
+            run.search_retry_at.pop(spec, None)
             if not payload["sources"]:
                 raise RuntimeError("provider_returned_no_verifiable_sources")
             items = []
@@ -259,6 +270,11 @@ async def search(query: str, *, domains=None, freshness_days=None, limit=8, imag
         except Exception as error:  # noqa: BLE001 -- isolated external search backend with explicit failure output.
             from .diagnostics import api_failure
             detail = api_failure(error, operation=spec)
+            # native_search has already applied the common network retry policy.
+            delay = retry_delay(error)
+            if delay and detail["retryable"]:
+                run.search_retry_at[spec] = time.monotonic() + delay
+                detail["retry_after_seconds"] = math.ceil(delay)
             errors.append(detail)
             run.api_errors = (run.api_errors + [detail])[-8:]
             if any(code in str(error).lower() for code in ("arrearage", "insufficient_quota", "invalid_api_key")):
@@ -266,6 +282,8 @@ async def search(query: str, *, domains=None, freshness_days=None, limit=8, imag
                 _search_pause_until[provider] = time.monotonic() + 600
     payload = failure("search_backends_unavailable", retryable=any(e["retryable"] for e in errors))
     payload["backend_errors"] = errors
+    if any(e.get("retry_after_seconds") for e in errors):
+        payload["error"]["message"] = "搜索服务暂不可用。先用已取得的资料或其他可用来源，换关键词不会恢复服务。"
     return payload
 
 

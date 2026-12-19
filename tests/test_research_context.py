@@ -70,6 +70,19 @@ class ResearchContextTests(unittest.TestCase):
         bound_research(messages, {}, measure=measure, budget=8500)
         self.assertEqual(messages, [*prefix, *old, *recent])
 
+    def test_eviction_preserves_per_call_conclusion_instead_of_shared_url_title(self):
+        evidence = {"w:url": {"excerpt": "公共标题"}}
+        messages = []
+        for key in ("w:answer:a", "w:answer:b"):
+            evidence[key] = {"excerpt": "结论" + key, "source_ids": ["w:url"]}
+            messages += exchange("search_web", key, {"status": "ok", "items": [{"id": "w:url"}],
+                                "search_summary": {"id": key, "content": "正文" * 2000}})
+        messages += exchange("read_history", "c", {"status": "empty", "items": []})
+        bound_research(messages, evidence, measure=measure, budget=900)
+        for key in ("w:answer:a", "w:answer:b"):
+            self.assertIn("结论" + key, messages[-1]["content"])
+        self.assertNotIn("公共标题", messages[-1]["content"])
+
     def test_preview_only_for_recoverable_background(self):
         text = "开头" * 400 + "中间" * 500 + "结尾" * 150
         old = Message("assistant", text, source_id=17)

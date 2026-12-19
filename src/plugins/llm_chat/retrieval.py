@@ -10,9 +10,11 @@ import re
 import secrets
 import sqlite3
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from .memory_index import CHUNK_VERSION, FTS_CURSOR, SOURCE_TABLES, connect, digest, embed, encode, generation, tokens
+from .logging_setup import memory_logger as log
 
 _CURSOR_SECRET = secrets.token_bytes(32)
 _QUERY_STOP_WORDS = frozenset(
@@ -79,6 +81,21 @@ _QUERY_STOP_WORDS = frozenset(
         "提到了",
     ]
 )
+
+
+@contextmanager
+def _stage(metrics, name, warnings):
+    """Only a budget interrupt is recoverable. Keep already checked rows."""
+    start = time.monotonic()
+    try:
+        yield
+    except sqlite3.OperationalError as error:
+        if "interrupted" not in str(error):
+            raise
+        warnings.append(name + "_query_budget_exhausted")
+    finally:
+        key = name + "_ms"
+        metrics[key] = metrics.get(key, 0) + round((time.monotonic() - start) * 1000)
 
 
 def result(status="ok", items=None, **metadata):
@@ -306,6 +323,12 @@ class HistorySearch:
             metrics["total_ms"] = round((time.monotonic() - started) * 1000)
             warnings.extend(backend_warnings)
             candidate_key = metrics.pop("_candidate_key", None)
+            interrupted = any(w.endswith("_query_budget_exhausted") for w in warnings)
+            if interrupted:
+                log.warning(f"[recall] mode={mode} warnings={warnings} metrics={metrics}")
+                if not items:
+                    return {**failure("query_budget_exhausted_refine_filters"), "metrics": metrics,
+                            "warnings": warnings, "truncated": True}
             # Even unchanged source/index counts can yield different ranks after
             # a backend recovers. Never apply an old offset to a different pool.
             if cursor and cursor_state.get("candidates") != candidate_key:
@@ -348,7 +371,7 @@ class HistorySearch:
                 next_cursor=cursor_encode(key, offset + limit, state={
                     "times": [since, until], "snapshot": snapshot, "candidates": candidate_key,
                 })
-                if not appended and truncated and len(items) == limit and offset + limit < 300
+                if not interrupted and not appended and truncated and len(items) == limit and offset + limit < 300
                 else None,
                 hits=items,
                 count=len(items),
@@ -356,15 +379,17 @@ class HistorySearch:
         except (ValueError, TypeError, KeyError) as error:
             return failure(str(error), invalid=True)
         except (sqlite3.Error, OSError) as error:
+            metrics["total_ms"] = round((time.monotonic() - started) * 1000)
+            metrics.pop("_candidate_key", None)
+            log.warning(f"[recall] mode={mode} error={type(error).__name__} metrics={metrics}")
             return failure(
                 "query_budget_exhausted_refine_filters" if "interrupted" in str(error) else type(error).__name__,
                 retryable="interrupted" not in str(error),
-            )
+            ) | {"metrics": metrics}
 
     def _canonical_where(self, sid, kind, query, filters, *, include_names=False):
         clauses, params = ["session_id=?"], [sid]
         from .memory_changes import active_sql
-        clauses.append(active_sql(kind))
         column = "timestamp" if kind == "messages" else "json_extract(provenance_json,'$.event_start')"
         if kind == "messages":
             clauses.append("COALESCE(is_thinking,0)=0")
@@ -414,6 +439,8 @@ class HistorySearch:
             clauses.append(
                 "role='assistant' AND (content LIKE '%【生成图片%' OR content LIKE '%【语音%' OR content LIKE '%【表情包%')"
             )
+        # Cheap substring filters can discard rows before decoding provenance.
+        clauses.append(active_sql(kind))
         return " AND ".join(clauses), params
 
     def _original_item(self, row, kind, gen, *, full=False):
@@ -470,7 +497,7 @@ class HistorySearch:
             " AND j.source_id=m.source_id AND j.generation=m.generation AND j.priority=0)"
         ), params
 
-    def _lexical(self, db, sid, gen, query, mode, filters, metrics, warnings, limit):
+    def _lexical(self, db, sid, gen, query, mode, filters, metrics, warnings, limit, deadline):
         """Search indexed terms first. Preserve substring lookup for exact/keyword,
         unindexed sources and queries without a usable lexical hit.
         """
@@ -478,6 +505,8 @@ class HistorySearch:
 
         counts = metrics["candidate_counts"]
         indexed = []
+        # Stop candidate discovery early enough to read the matched originals.
+        db.set_progress_handler(lambda: time.monotonic() >= deadline, 10000)
         if "fts" in self.lexical_sources and query and mode != "timeline" and not filters["exact_phrase"]:
             words = [t for t in tokens(query) if t not in _QUERY_STOP_WORDS][:24]
             op = " AND " if filters["match_mode"] == "all" else " OR "
@@ -485,14 +514,15 @@ class HistorySearch:
             if match:
                 scoped, args = self._projection_where(sid, gen, filters, " ".join(words))
                 try:
-                    indexed = [r[0] for r in db.execute(
-                        f"""SELECT m.id FROM memory_fts f CROSS JOIN memory_items m ON m.id=f.rowid
-                        WHERE memory_fts MATCH ? AND {scoped}
-                        ORDER BY bm25(memory_fts,1.0,0.4),m.id LIMIT 301""", (match, *args))]
+                    with _stage(metrics, "fts", warnings):
+                        for (item_id,) in db.execute(
+                            f"""SELECT m.id FROM memory_fts f CROSS JOIN memory_items m ON m.id=f.rowid
+                            WHERE memory_fts MATCH ? AND {scoped}
+                            ORDER BY bm25(memory_fts,1.0,0.4),m.id LIMIT 301""", (match, *args)):
+                            indexed.append(item_id)
                     counts["fts"] = len(indexed)
-                except sqlite3.OperationalError as error:
-                    warnings.append("fts_query_budget_exhausted" if "interrupted" in str(error)
-                                    else "fts_backend_unavailable")
+                except sqlite3.OperationalError:
+                    warnings.append("fts_backend_unavailable")
         channels = []
         # When the hybrid keyword channel has enough candidates, verify substrings
         # directly against their sources. Keep explicit keyword search exhaustive.
@@ -513,6 +543,8 @@ class HistorySearch:
             table = SOURCE_TABLES[kind]
             if kind != "messages":
                 where += " AND " + supported_sql(kind)
+            # Keep substring matches in derived sources even when their tokenized
+            # forms differ from the query (e.g. a name inside a longer handle).
             if narrow and kind == "messages":
                 marks = ",".join("?" for _ in indexed)
                 where += (f" AND id IN (SELECT source_id FROM memory_links WHERE item_id IN ({marks})"
@@ -525,9 +557,13 @@ class HistorySearch:
             order = f"id {direction}"
             if kind == "messages" and (mode == "timeline" or filters["sort"] != "relevance"):
                 order = f"timestamp {direction}, " + order
-            rows = db.execute(f"SELECT * FROM {table} WHERE {where} ORDER BY {order} LIMIT 301", args).fetchall()
+            rows = []
+            with _stage(metrics, "original_" + kind, warnings):
+                rows.extend(db.execute(f"SELECT * FROM {table} WHERE {where} ORDER BY {order} LIMIT 301", args))
             counts["original_" + kind] = len(rows)
             channels.append([self._original_item(row, kind, gen) for row in rows[:300]])
+            if warnings and warnings[-1].endswith("_query_budget_exhausted"):
+                break
         if indexed:
             channels.append(indexed[:300])
         return channels
@@ -566,24 +602,29 @@ class HistorySearch:
             raise ValueError("candidate_budget_exhausted_refine_query")
         ranked, warnings = [], []
         lexical = mode != "semantic" or vector is None
-        with self._connect(deadline=deadline) as db:
-            if generation(db, sid) != gen:
-                return [], False, ["scope_changed"]
-            if lexical:
-                ranked = self._lexical(db, sid, gen, query, mode, filters, metrics, warnings, limit)
+        if lexical:
+            # Reserve part of the existing eight seconds for vector search and verification.
+            cutoff = deadline - (3 if vector is not None else 1)
+            with self._connect(deadline=deadline) as db:
+                if generation(db, sid) != gen:
+                    return [], False, ["scope_changed"]
+                ranked = self._lexical(db, sid, gen, query, mode, filters, metrics, warnings, limit, cutoff)
         if vector is not None and re.fullmatch(r"[a-f0-9]{16}", version):
+            vector_started = time.monotonic()
             try:
-                with self._connect(vectors=True, deadline=deadline) as db:
+                with self._connect(vectors=True, deadline=deadline - 1) as db:
                     ranked.append(self._nearest(db, sid, gen, version, vector, filters, metrics, warnings))
             except (ImportError, sqlite3.Error, OSError, RuntimeError) as error:
                 warnings.append(
                     "vector_query_budget_exhausted" if "interrupted" in str(error) else "vector_backend_unavailable"
                 )
-                if not lexical:
-                    items, truncated, fallback_warnings = self._retrieve(
-                        sid, gen, version, query, mode, filters, None, offset, limit, metrics
-                    )
-                    return items, truncated, warnings + fallback_warnings
+            finally:
+                metrics["vector_ms"] = round((time.monotonic() - vector_started) * 1000)
+            if not lexical and not ranked:
+                items, truncated, fallback_warnings = self._retrieve(
+                    sid, gen, version, query, mode, filters, None, offset, limit, metrics
+                )
+                return items, truncated, warnings + fallback_warnings
 
         # Fuse window IDs before expanding them. A window found by both engines
         # is checked once, and a later page sees the same immutable ranking.
@@ -608,8 +649,11 @@ class HistorySearch:
             for start in range(0, len(order), batch_size):
                 batch = order[start:start + batch_size]
                 ids = [key for key in batch if isinstance(key, int)]
-                metrics["windows_checked"] += len(ids)
-                windows = self._projection_items(db, ids, sid, gen, filters) if ids else {}
+                windows = {}
+                if ids and "verification_query_budget_exhausted" not in warnings:
+                    metrics["windows_checked"] += len(ids)
+                    with _stage(metrics, "verification", warnings):
+                        windows = self._projection_items(db, ids, sid, gen, filters)
                 for key in batch:
                     for item in ([originals[key]] if key in originals else windows.get(key, ())):
                         if temporal:
@@ -625,9 +669,10 @@ class HistorySearch:
             unique = []
             for item in known + unknown:
                 self._append_unique(item, seen, unique, metrics)
+        incomplete = any(w.endswith("_query_budget_exhausted") for w in warnings)
         if capped or len(unique) > 300:
             warnings.append("candidate_budget_limited_refine_query_for_exhaustive_results")
-        return unique[offset : min(300, offset + limit)], len(unique) > offset + limit or capped, warnings
+        return unique[offset : min(300, offset + limit)], incomplete or len(unique) > offset + limit or capped, warnings
 
     @staticmethod
     def _append_unique(item, seen, unique, metrics):
@@ -763,6 +808,7 @@ class HistorySearch:
                     "excerpt": content[:500],
                     "content": content[:500],
                     "source_ids": [o["id"] for o in originals],
+                    "source_hashes": {o["id"]: o["content_hash"] for o in originals},
                     "authors": list(dict.fromkeys(a for o in originals for a in o["authors"])),
                     "subjects": meta.get("subjects", []),
                     "event_time": row["event_start"],

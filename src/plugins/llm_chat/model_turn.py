@@ -114,6 +114,7 @@ def _planning_background(messages, index=None, *, generation=None, protected_ids
     actors = {}
     entries = []
     images = []
+    last_day = None
     for message in messages:
         role = "reference" if message.is_reference or message.is_summary else message.role
         actor = (role, message.sender_id, message.name, message.model_spec)
@@ -127,7 +128,14 @@ def _planning_background(messages, index=None, *, generation=None, protected_ids
                 and message.source_id and message.source_id not in protected_ids):
             ref = f"h:{generation}:messages:{message.source_id}"
             content = content[:600] + f'…[预览，原文用 read_history(ids=["{ref}"])]…' + content[-180:]
-        entry = [message.timestamp, author, content]
+        stamp = message.timestamp
+        if stamp:
+            day, separator, clock = stamp.partition("T")
+            if separator and len(day) == 10:
+                if day == last_day:
+                    stamp = clock
+                last_day = day
+        entry = [stamp, author, content]
         mid = index.record(message) if index else None
         if mid is not None or message.images:
             entry.append(mid)
@@ -139,7 +147,7 @@ def _planning_background(messages, index=None, *, generation=None, protected_ids
         role="user", is_reference=True, images=images or None,
         context_section="history",
         content="【背景资料】仅作参考。本轮消息单列在后。作者表 [编号,角色,QQ,昵称,文本模型]，"
-                "历史 [时间,作者编号,原文,可选QQ消息ID,可选图序号]。\n"
+                "历史 [时间,作者编号,原文,可选QQ消息ID,可选图序号]，省略日期沿用上一个日期。\n"
                 + json.dumps({"authors": [[n, *actor] for actor, n in actors.items()], "history": entries},
                              ensure_ascii=False, separators=(",", ":")),
     )
@@ -157,7 +165,9 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     runner.revise_output = True
     request = current_user_message(messages)
     instructions = [m for m in messages if m.role == "system"]
-    background = [m for m in messages if m is not request and m.role != "system" and not m.is_thinking]
+    current_ids = set(runner.request_source_ids) if request else set()
+    background = [m for m in messages if m is not request and m.role != "system" and not m.is_thinking
+                  and not (m.role == "user" and m.source_id in current_ids and not m.images and not m.is_reference)]
     policy = runner.reply_policy
     optional_participation = policy and policy.optional_participation
     addressing = getattr(policy, "addressing", None)

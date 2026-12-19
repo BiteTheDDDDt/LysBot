@@ -101,6 +101,19 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
         handle.assert_awaited_once()
         self.assertEqual([item.user_id for item in handle.await_args.args[2]], [42, 84])
 
+    async def test_full_buffer_keeps_direct_requests_and_requested_uploads_ahead_of_chatter(self):
+        sender = SimpleNamespace(card="甲", nickname="甲")
+        with patch.object(chat.config, "aggregation_max_messages", 5), patch.object(chat, "_skip_group_events", AsyncMock()) as skip:
+            for i in range(32):
+                event = SimpleNamespace(group_id=914, user_id=42, sender=sender, message_id=i, to_me=i == 0)
+                if i == 1:
+                    event._llm_image_followups = {3: "发张图"}
+                await chat.add_to_aggregation_buffer(None, event, str(i), [], [])
+            buffer = chat.aggregation_buffers[914]
+            self.assertEqual(len(buffer.messages), 30)
+            self.assertEqual([pm.event.message_id for pm in buffer.messages[:3]], [0, 1, 4])
+            self.assertEqual([call.args[1][0].message_id for call in skip.await_args_list], [2, 3])
+
     @staticmethod
     def _pending_message(user_id: int, sender_name: str, message: str):
         return chat.PendingMessage(
@@ -154,6 +167,18 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
                                              reply_policy=MEDIA_REPLY, planner_decision=None, planned_meme=None)
         bot.send.assert_awaited_once()
         self.assertEqual(followups.active(99).answer, "天空换成什么颜色？")
+
+    def test_unaddressed_merged_answer_does_not_consume_either_quoted_thread(self):
+        from src.plugins.llm_chat import followups
+
+        self.addCleanup(followups.windows.pop, 912, None)
+        events = []
+        for user, message_id in ((42, 105), (84, 106)):
+            followups.answered(912, str(user), direct=True, message_ids=(message_id,))
+            events.append(SimpleNamespace(user_id=user, reply=SimpleNamespace(message_id=message_id)))
+        self.assertIsNone(chat._direct_followup_anchor(912, events, chat.QQAddressing()))
+        self.assertEqual(chat._direct_followup_anchor(912, events, chat.QQAddressing(audience=(84,))),
+                         followups.quoted_anchor(912, 106))
 
     async def test_declined_implicit_reply_does_not_deliver_its_preselected_meme(self):
         from src.plugins.llm_chat.models import ChatResponse

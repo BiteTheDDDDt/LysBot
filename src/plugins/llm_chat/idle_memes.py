@@ -67,12 +67,15 @@ async def share_idle_meme(bot, group_id):
     latest, human = await activity(group_id)
     if not quiet_enough(latest, human, previous_human, last_delivery, time.time()):
         return False
+    # Check eligibility and file availability once, then reuse the draw if no topic is requested.
+    picked = None if meme_manager.is_on_cooldown(group_id) else await meme_manager.pick_random(None, meme_kind="joke")
     decision = await plan_chat_action(
         session_id=f"group_{group_id}", group_id=group_id, current_message="",
         mode="proactive", is_direct=False, trigger_kind="idle", bot_self_id=str(bot.self_id),
+        idle_meme_available=picked is not None,
     )
     logger.info(f"[idle_share] group={group_id} choice={decision.action} parts={[p.type for p in decision.parts]}")
-    if decision.action == "silent":
+    if decision.action == "silent" or (decision.meme_part and not picked):
         await _record_idle_state(db, group_id, human, last_delivery)
         return False
 
@@ -112,11 +115,8 @@ async def share_idle_meme(bot, group_id):
 
     if meme_manager.is_on_cooldown(group_id):
         return False
-    picked = await meme_manager.pick_random(decision.meme_topic or None, meme_kind="joke")
-    if not picked and decision.meme_topic:
-        picked = await meme_manager.pick_random(None, meme_kind="joke")
-    if not picked:
-        return False
+    if decision.meme_topic:
+        picked = await meme_manager.pick_random(decision.meme_topic, meme_kind="joke") or picked
     meme_id, path, description = picked
     async with db.execute("SELECT topic FROM memes WHERE id=?", (meme_id,)) as cur:
         row = await cur.fetchone()

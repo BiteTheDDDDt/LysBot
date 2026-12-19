@@ -348,6 +348,36 @@ class SearchIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["items"], [])
         self.assertFalse(self.run.sources)
 
+    async def test_search_backoff_is_per_model_and_turn_and_recovers(self):
+        payload = native.parse_search_response(completed())
+        search = AsyncMock(side_effect=[TimeoutError(), payload, payload, payload])
+        with patch.object(native, "native_search", search), patch.object(config, "network_retry_delay", 25):
+            first = await web_search.search("one")
+            second = await web_search.search("two")
+            self.assertEqual([c.args[0] for c in search.await_args_list], [GPT, "dashscope:test-search", "dashscope:test-search"])
+            self.assertEqual(first["status"], "ok")
+            self.assertEqual(second["status"], "ok")
+            self.run.search_retry_at[GPT] = 0
+            await web_search.search("three")
+            self.assertEqual(search.await_args.args[0], GPT)
+            self.assertNotIn(GPT, self.run.search_retry_at)
+
+    async def test_exhausted_backend_does_not_retry_each_rephrasing(self):
+        with (patch.object(native, "native_search", AsyncMock(side_effect=TimeoutError())) as search,
+              patch.object(config, "network_retry_delay", 25)):
+            await web_search.search("one")
+            before = search.await_count
+            result = await web_search.search("two")
+            self.assertEqual(search.await_count, before)
+            self.assertEqual(result["status"], "unavailable")
+            self.assertIn("retry_after_seconds", result["backend_errors"][0])
+            token = current_run.set(AgentRunner("another-turn"))
+            try:
+                await web_search.search("two")
+                self.assertGreater(search.await_count, before)
+            finally:
+                current_run.reset(token)
+
     async def test_native_search_answer_retains_source_references(self):
         payload = native.parse_search_response(completed())
         payload["content"] = "2026 年的新价格与旧公告不同，请核对最新调价来源。"
