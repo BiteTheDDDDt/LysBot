@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 import httpx
 
 from .config import config
+from .diagnostics import provider_error_code
 from .execution import ExecutionPolicy, execution_scope
 from .llm_logger import finish_call, native_usage, start_call
 from .news_sources import publication_date
@@ -47,7 +48,7 @@ def _public_url(value):
 def parse_search_response(response: dict) -> dict:
     """Do not accept partial text, invented URLs or an unexecuted search tool."""
     if response.get("status") != "completed":
-        raise RuntimeError("Responses search did not complete")
+        raise RuntimeError(f"Responses search did not complete: {_error_code(response)}")
     output = response.get("output") or []
     searches = [
         item
@@ -67,7 +68,7 @@ def parse_search_response(response: dict) -> dict:
         excerpt = raw.get("excerpt") or raw.get("snippet")
         excerpt = excerpt.strip()[:4000] if isinstance(excerpt, str) else ""
         if url in by_url:
-            if title:
+            if title and by_url[url]["title"] == host:
                 by_url[url]["title"] = title
             if published:
                 by_url[url].update(published_at=published, date_evidence="search_provider")
@@ -85,14 +86,13 @@ def parse_search_response(response: dict) -> dict:
                 "excerpt": excerpt,  # Only provider fields, never dates inferred from generated prose.
             }
 
-    # Some CLIProxyAPI routes omit action.sources despite include. Citations in
-    # the terminal message are also authoritative API metadata, not text links.
-    for item in searches:
-        for raw in (item.get("action") or {}).get("sources") or []:
-            add(raw)
+    # Prefer the answer's actual citations to the (often much larger) list of
+    # consulted pages, before applying either the catalog or caller's limit.
     texts = []
     for item in output:
         if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        if item.get("phase") == "commentary" or item.get("status") in {"in_progress", "incomplete"}:
             continue
         for part in item.get("content") or []:
             if not isinstance(part, dict) or part.get("type") != "output_text":
@@ -101,6 +101,9 @@ def parse_search_response(response: dict) -> dict:
             for annotation in part.get("annotations") or []:
                 if isinstance(annotation, dict) and annotation.get("type") == "url_citation":
                     add(annotation)
+    for item in searches:
+        for raw in (item.get("action") or {}).get("sources") or []:
+            add(raw)
     if not by_url:
         raise RuntimeError("Responses search returned no verifiable sources")
     return {
@@ -112,6 +115,12 @@ def parse_search_response(response: dict) -> dict:
     }
 
 
+def _error_code(payload: dict) -> str:
+    # Responses stream errors carry code at the top level; failed responses
+    # and HTTP errors nest it. Never forward upstream messages or query text.
+    return provider_error_code(payload) or "request_failed"
+
+
 def _terminal_event(data: str):
     if data == "[DONE]":
         return None
@@ -119,8 +128,7 @@ def _terminal_event(data: str):
     kind = event.get("type")
     if kind in {"error", "response.failed", "response.incomplete"}:
         detail = event.get("response") or event
-        error = detail.get("error") or detail.get("incomplete_details") or {}
-        raise RuntimeError(f"Responses search {kind}: {error.get('code') or error.get('reason') or 'failed'}")
+        raise RuntimeError(f"Responses search {kind}: {_error_code(detail)}")
     if kind == "response.completed":
         return event.get("response")
     return None
@@ -128,17 +136,9 @@ def _terminal_event(data: str):
 
 async def _collect_response(response: httpx.Response) -> dict:
     if not response.is_success:
-        # Never put raw upstream payloads (which may echo input) in errors.
-        code = "request_failed"
-        try:
-            data = json.loads(await response.aread())
-            error = data.get("error") or {}
-            code = str(error.get("code") or error.get("type") or code)[:100]
-        except (ValueError, AttributeError):
-            pass
         from .network_retry import ResponseError
-        raise ResponseError(f"Responses search HTTP {response.status_code}: {code}",
-                            status_code=response.status_code, headers=response.headers)
+        await response.aread()
+        raise ResponseError.from_http(response, prefix="Responses search ")
     if "application/json" in response.headers.get("content-type", ""):
         chunks, size = [], 0
         async for chunk in response.aiter_bytes():

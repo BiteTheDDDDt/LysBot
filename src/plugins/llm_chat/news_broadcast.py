@@ -419,10 +419,7 @@ async def _dashscope_native_search(
 
                 detail = response.text[:500]
                 from .network_retry import ResponseError
-                last_error = ResponseError(
-                    f"DashScope HTTP {response.status_code}: {detail}",
-                    status_code=response.status_code, headers=response.headers,
-                )
+                last_error = ResponseError.from_http(response, prefix="DashScope ")
                 if response.status_code == 400 and "url error" in detail.lower():
                     continue
                 raise last_error

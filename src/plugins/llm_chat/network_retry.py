@@ -1,13 +1,14 @@
 """One bounded retry policy for outbound API requests, never whole tool turns."""
 import asyncio
+import math
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-import math
-import time
 
 from .config import config
+from .diagnostics import api_failure, provider_error_code
 from .logging_setup import general_logger
 
 _deadline = ContextVar('network_retry_deadline', default=None)
@@ -18,6 +19,23 @@ class ResponseError(RuntimeError):
         super().__init__(message)
         self.status_code = status_code
         self.headers = headers or {}
+
+    @classmethod
+    def from_http(cls, response, prefix=""):
+        """Keep machine-readable cooldowns, never the raw request/body in the exception."""
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {}
+        code = provider_error_code(payload) or "request_failed"
+        error = cls(f"{prefix}HTTP {response.status_code}: {code}",
+                    status_code=response.status_code, headers=response.headers)
+        error.body = {"code": code}
+        if code == "model_cooldown":
+            seconds = (payload.get("error") or payload).get("reset_seconds")
+            if type(seconds) in (int, float):
+                error.body["reset_seconds"] = seconds
+        return error
 
 
 class RetryableResponseError(RuntimeError):
@@ -55,10 +73,10 @@ def retry_scope(seconds):
 
 
 def retry_delay(error, *, replay_safe=True):
-    from .diagnostics import api_failure
     if isinstance(error, StepTimeout):
         return None
-    if api_failure(error, operation='request')['code'] in {'quota_exhausted', 'authentication_failed', 'access_denied', 'invalid_request'}:
+    failure = api_failure(error, operation='request')
+    if failure['code'] in {'quota_exhausted', 'authentication_failed', 'access_denied', 'invalid_request'}:
         return None
     chain, seen, current = [], set(), error
     while current is not None and id(current) not in seen:
@@ -66,6 +84,8 @@ def retry_delay(error, *, replay_safe=True):
     statuses = [getattr(e, 'status_code', None) or getattr(getattr(e, 'response', None), 'status_code', None) for e in chain]
     status = next((value for value in statuses if isinstance(value, int)), None)
     names = {type(e).__name__ for e in chain}
+    if status is not None and 400 <= status < 500 and status != 429:
+        return None
     connect = bool(names & {'ConnectError', 'ConnectTimeout', 'ConnectionRefusedError'})
     incomplete = isinstance(error, RetryableResponseError)
     transient = status in {429, 500, 502, 503, 504} or connect or incomplete
@@ -79,6 +99,8 @@ def retry_delay(error, *, replay_safe=True):
     for e in chain:
         response = getattr(e, 'response', None)
         headers = getattr(e, 'headers', None) or getattr(response, 'headers', {})
+        if headers.get('x-should-retry') == 'false':
+            return None
         value = headers.get('retry-after') or headers.get('Retry-After')
         if value is not None:
             try:
@@ -91,8 +113,12 @@ def retry_delay(error, *, replay_safe=True):
             break
         body = getattr(e, 'body', None)
         detail = body.get('error', body) if isinstance(body, dict) else {}
-        if detail.get('code') == 'model_cooldown' and isinstance(detail.get('reset_seconds'), (int, float)):
-            delay = float(detail['reset_seconds']); break
+        if isinstance(detail, dict) and detail.get('code') == 'model_cooldown':
+            if type(seconds := detail.get('reset_seconds')) in (int, float):
+                if seconds > 60:
+                    return None
+                delay = float(seconds)
+                break
     if not math.isfinite(delay) or delay > 60:
         return None
     return max(0, delay)
@@ -130,8 +156,7 @@ async def post_with_retry(client, url, *, headers, body, operation, files=None, 
             call.start()
         response = await client.post(url, headers=headers, **({'data': body, 'files': files} if files else {'json': body}))
         if response.status_code >= 400:
-            raise ResponseError(f'HTTP {response.status_code}: {response.text[:300]}',
-                                status_code=response.status_code, headers=response.headers)
+            raise ResponseError.from_http(response)
         return decode(response) if decode is not None else response
     return await request_with_retry(request, operation=operation, replay_safe=replay_safe,
                                     on_retry=call.retry if call is not None else None)

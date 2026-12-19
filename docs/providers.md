@@ -40,7 +40,7 @@ master 可用 [`/model provider:model_id`](commands.md) 临时切换当前会话
 | `dashscope` | 百炼兼容接口，按地域核对模型 ID、密钥及地址 | 原生搜索 | [试用额度](https://help.aliyun.cn/zh/model-studio/new-free-quota)、[计费](https://help.aliyun.cn/zh/model-studio/bill-query-and-cost-management) |
 | `tencentmaas` | 腾讯云 TokenHub 模型 ID。`kimi-k3` 自动省略固定采样参数并用 `max_completion_tokens` | 无 | [体验包](https://cloud.tencent.com/document/product/1823/130053)、[计费](https://cloud.tencent.com/document/product/1823/130054) |
 | `volc` | 火山方舟模型 ID 或推理接入点 ID，经方舟兼容适配器 | 无 | [试用额度](https://docs.volcengine.com/docs/ark/free-inference-quota?lang=zh&redirect=1)、[计费](https://docs.volcengine.com/docs/ark/model-pricing?lang=zh&redirect=1) |
-| `openai` | GPT 文本或匹配协议的兼容接口 | GPT 原生搜索、GPT Image | [API 定价](https://developers.openai.com/api/docs/pricing)、[订阅 API credits](https://developers.openai.com/api/docs/guides/chatgpt-api-credits) |
+| `openai` | GPT 文本；推理模型调用函数时使用 Responses | 识图、GPT 原生搜索、GPT Image | [API 定价](https://developers.openai.com/api/docs/pricing)、[订阅 API credits](https://developers.openai.com/api/docs/guides/chatgpt-api-credits) |
 | `deepseek` | 如 `deepseek-flash`、`deepseek-v4-pro` | 无 | [模型与价格](https://api-docs.deepseek.com/quick_start/pricing) |
 | `google` | Google 文本和视觉走 OpenAI 兼容接口 | Gemma 识图、原生 TTS | [Gemini API 定价](https://ai.google.dev/gemini-api/docs/pricing) |
 | `anthropic` | Claude 原生 Messages。当前适配器仅发送文本，不能承担工具调用 | 无 | [模型与定价](https://platform.claude.com/docs/en/about-claude/pricing) |
@@ -49,20 +49,28 @@ master 可用 [`/model provider:model_id`](commands.md) 临时切换当前会话
 
 **自定义地址**请填写 API 前缀。OpenAI 兼容文本接口会追加 `/chat/completions`，各专用接口路径见下表。改 URL 不会改变 provider 的能力规则。直连 Anthropic 时请显式设置 `ANTHROPIC_BASE_URL=https://api.anthropic.com`。当前代码默认值已有 `/v1`，适配器再追加 `/v1/messages` 会重复路径。
 
+### 从 CLIProxyAPI 换到 OpenAI 直连
+
+只切换正文时，设置 `OPENAI_API_KEY` 和 `MODEL_CHAT="openai:gpt-6.3-astra | cliproxyapi:gpt-6.3-astra"`。两项分别读取各自的密钥和地址，后者仅在回退时接手。群名片显示实际生成正文的渠道，不跟随 planner 或搜索模型。要让未单配的文本角色也走直连，请改 `MODEL_GENERAL`，并检查已有的角色覆盖项。
+
+- 直连 GPT-5、GPT-6 和 o 系列普通文本、识图用 Chat Completions。输出预算映射为 `max_completion_tokens`（包含推理 token），不传通用采样和惩罚参数。
+- 同系列调用函数和回传工具结果改用 [Responses](https://developers.openai.com/api/docs/guides/function-calling)，预算为 `max_output_tokens`。请求设置 `store: false`，同一模型在本轮内续传加密推理项；持久化和跨渠道回退只保留可见内容及工具记录。自定义地址必须支持所用协议，只测通普通聊天不能证明 planner 可用。
+- `MODEL_SEARCH`、`MODEL_VISION`、`MODEL_IMAGE_GEN` 和 `MODEL_TTS` 不继承文本模型。分别按下表配置；不要把语音切到 GPT 文本模型。
+
 ## 专用能力究竟能填什么
 
 四项都可留空。填写后，**每个候选**都须通过对应的本地规则，再由部署者验证真实接口。下列 ID 匹配均忽略大小写。
 
 | 配置 | 代码接受的 provider 和型号 | 实际请求 |
 | --- | --- | --- |
-| `MODEL_VISION` | `cliproxyapi` 含 `gpt-5.`、`gpt-6-luna`、`gemini` 或 `claude`，排除含 `image` 的 ID。`google` 含 `gemma`。`nvidia` 含 `gemma` 或 `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`。`siliconflow` 含 `qwen`、`VL`、`GLM-4.6V` 或 `GLM-4.5V` | Chat Completions 图片输入。子串匹配也可能放行纯文本型号，需实测识图 |
-| `MODEL_SEARCH` | `dashscope` 接受任意非空 ID，需模型支持原生搜索。`openai` 和 `cliproxyapi` 只接受 `gpt-6-astra`、`gpt-6-luna`、`gpt-5.6-sol`、`gpt-5.6-terra`、`gpt-5.6-luna`、`gpt-5.5`，可带 `-YYYY-MM-DD` 后缀 | 百炼 `enable_search` 或 GPT `/responses` 的 `web_search`。默认多步检索要求接口提供可核验来源 |
+| `MODEL_VISION` | `openai` 和 `cliproxyapi` 支持下列搜索 GPT 系列，另支持 GPT-4o、4.1、5/5.x 标准型号及相应 mini/nano 版本。`cliproxyapi` 另匹配含 `gpt-5.`、`gpt-6-luna`、`gemini` 或 `claude` 且不含 `image` 的 ID。`google` 含 `gemma`。`nvidia` 含 `gemma` 或 `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`。`siliconflow` 含 `qwen`、`VL`、`GLM-4.6V` 或 `GLM-4.5V` | Chat Completions 图片输入。子串匹配也可能放行纯文本型号，需实测识图 |
+| `MODEL_SEARCH` | `dashscope` 接受任意非空 ID，需模型支持原生搜索。`openai` 和 `cliproxyapi` 接受 GPT-6 或 6.x 的 Astra、Sol、Terra、Luna（如 `gpt-6.3-astra`），GPT-5.6 的 Sol、Terra、Luna 和 `gpt-5.5`，可带 `-YYYY-MM-DD` 后缀 | 百炼 `enable_search` 或 GPT `/responses` 的 `web_search`。默认多步检索要求接口提供可核验来源 |
 | `MODEL_TTS` | `google` 且 ID 含 `tts` | 使用 `GOOGLE_API_KEY` 和独立的 `GOOGLE_TTS_BASE_URL`，请求 `/models/{model_id}:generateContent` 获取音频 |
 | `MODEL_IMAGE_GEN` | `openai` 或 `cliproxyapi` 且 ID 含 `gpt-image` | 纯文字生图请求 `/images/generations`，带参考图请求 `/images/edits`，两者分别验证 |
 
 几种看似相近的操作有不同依赖。
 
-- **识图与带图搜索**分别配置。默认多步检索允许将会话原图随 `search_web` 发给 GPT Responses 搜索候选，百炼搜索适配器不接收图片。直连 `openai` 未列入 `MODEL_VISION` 的识图规则。
+- **识图与带图搜索**分别配置。默认多步检索允许将会话原图随 `search_web` 发给 GPT Responses 搜索候选，百炼搜索适配器不接收图片。
 - **查找已有图片**优先使用原生搜索。未配 `MODEL_SEARCH` 或没有图片候选时，仍可访问 Wikimedia Commons，无需生图模型。
 - **读取用户明确提供的网页**在默认多步检索下不依赖 `MODEL_SEARCH`。留空搜索模型仍可能访问外部网站。
 - **每日新闻**要求开启简报并配置 `MODEL_SEARCH`。简报群像和群友漫画需要 `MODEL_IMAGE_GEN`，关闭插画仍可生成正文。

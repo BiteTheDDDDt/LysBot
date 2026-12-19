@@ -8,7 +8,7 @@ requires-python = ">=3.11"
 dependencies = [
     "nonebot2[fastapi]>=2.2.0",
     "nonebot-adapter-onebot>=2.4.0",
-    "openai>=1.0.0",
+    "openai>=2.0.0",
     "httpx>=0.25.0",
     "aiosqlite>=0.19.0",
     "pydantic>=2.0.0",

@@ -1,8 +1,30 @@
 """Bounded, session-scoped originals for image edits; only IDs enter text history."""
 from collections import OrderedDict
 from dataclasses import dataclass
+import base64
 import hashlib
 import time
+
+
+def image_mime(data: bytes) -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def image_data_url(encoded: str) -> str:
+    """Read only the signature. Keep the legacy fallback for unknown formats."""
+    try:
+        mime = image_mime(base64.b64decode(encoded[:16], validate=True))
+    except ValueError:
+        mime = None
+    return f"data:{mime or 'image/jpeg'};base64,{encoded}"
 
 
 @dataclass(frozen=True)

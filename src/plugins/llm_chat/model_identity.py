@@ -102,8 +102,10 @@ def format_model_spec_label(spec_or_model_id: str | None) -> str:
 
 async def label_usage_models(stats: dict) -> None:
     """Freeze catalog labels in the briefing snapshot, independent of renderer caches."""
-    await refresh_proxy_model_identity()
-    for row in stats.get("by_spec") or []:
+    rows = stats.get("by_spec") or []
+    if any((row.get("spec") or "").startswith(("cliproxyapi:", "codexproxy:")) for row in rows):
+        await refresh_proxy_model_identity()
+    for row in rows:
         spec = row.get("spec") or ""
         row["display_label"] = format_model_spec_label(spec)
         if spec.split(":", 1)[0] in {"cliproxyapi", "codexproxy"}:
@@ -171,7 +173,8 @@ async def update_group_card_for_response(bot: Any, group_id: int | None, respons
     key = (str(bot.self_id), int(group_id))
     try:
         async with asyncio.timeout(5):
-            await refresh_proxy_model_identity()
+            if spec.startswith(("cliproxyapi:", "codexproxy:")):
+                await refresh_proxy_model_identity()
             label = format_model_spec_label(spec)
             if not label:
                 return

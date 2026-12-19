@@ -8,7 +8,9 @@ import httpx
 from openai import AsyncOpenAI
 
 from .config import config, get_tool_usage_prompt, NO_TOOL_PROMPT
+from .image_references import image_data_url
 from .llm_logger import native_usage
+from .openai_compat import chat_wire_message, normalize_chat_kwargs, requires_responses, tool_completion
 from .providers import parse_spec, model_supports_tools
 from .streaming import collect_completion
 from .model_types import (
@@ -114,6 +116,11 @@ class OpenAICompatibleAdapter(ModelAdapter):
         return self._provider == "cliproxyapi" and self.model_id.lower() == "gpt-oss-120b-medium"
 
     async def _create_completion(self, client, kwargs: Dict[str, Any]):
+        if self._provider == "openai":
+            if requires_responses(self.model_id, kwargs):
+                return await tool_completion(client, kwargs)
+            # Tool steps and provider fallback append messages after prepare_request.
+            kwargs = {**kwargs, "messages": [chat_wire_message(m) for m in kwargs["messages"]]}
         # Antigravity's non-streaming gpt-oss endpoint rejects an upstream-added
         # stream_options field (reproduced with CLIProxyAPI v7.2.149). Only this
         # confirmed route uses SSE; callers still receive a complete response.
@@ -144,7 +151,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
                 for img in msg.images:
                     content.append({
                         "type": "image_url",
-                        "image_url": {"url": f"data:image/jpeg;base64,{img}"},
+                        "image_url": {"url": image_data_url(img)},
                     })
                 msg_dict["content"] = content
             else:
@@ -237,6 +244,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
             request_options["max_retries"] = 0
         if request_options:
             client = self.client.with_options(**request_options)
+        kwargs = normalize_chat_kwargs(self._provider, self.model_id, kwargs)
         return client, kwargs, formatted, supports_tools, selected_tools
 
     async def chat(self, messages, extra_body=None, tools_enabled=False,
@@ -290,7 +298,7 @@ class VolcAdapter(OpenAICompatibleAdapter):
                 for img in msg.images:
                     content.append({
                         "type": "image_url",
-                        "image_url": {"url": f"data:image/jpeg;base64,{img}"},
+                        "image_url": {"url": image_data_url(img)},
                     })
                 content.append({"type": "text", "text": msg.content})
                 formatted.append({"role": msg.role, "content": content})

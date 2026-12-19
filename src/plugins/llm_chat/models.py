@@ -322,13 +322,13 @@ class ModelManager:
                     raise
                 except Exception as error:
                     last_err = error
-                    log.warning(f"[fallback] 原生搜索 spec={spec} 失败: {error}，尝试下一个")
+                    log.warning(f"[fallback] 原生搜索 spec={spec} 失败: {error_summary(error)}，尝试下一个")
                     continue
             try:
                 adapter = self.get_or_build_adapter(spec)
             except Exception as e:
                 last_err = e
-                log.warning(f"[fallback] 构造 adapter 失败 spec={spec}: {e}")
+                log.warning(f"[fallback] 构造 adapter 失败 spec={spec}: {error_summary(e)}")
                 continue
 
             extra = per_call_extra_factory(spec) if per_call_extra_factory else None
@@ -694,7 +694,7 @@ class ModelManager:
                     adapter = self.get_or_build_adapter(spec)
                 except Exception as e:
                     last_err = e
-                    log.warning(f"[fallback] 构造 vision adapter 失败 spec={spec}: {e}")
+                    log.warning(f"[fallback] 构造 vision adapter 失败 spec={spec}: {error_summary(e)}")
                     continue
 
                 extra = per_call_extra_factory(spec) if per_call_extra_factory else None

@@ -131,7 +131,7 @@ async def search(query: str, *, domains=None, freshness_days=None, limit=8, imag
     image_refs = list(dict.fromkeys(image_refs or []))
     image_kwargs = {}
     if image_refs:
-        from .image_references import image_reference_store
+        from .image_references import image_data_url, image_reference_store
         from .tools import _image_context
         from .conversation import session_key
 
@@ -142,7 +142,7 @@ async def search(query: str, *, domains=None, freshness_days=None, limit=8, imag
         if any(ref not in references for ref in image_refs):
             return failure("image_reference_unavailable_or_expired", invalid=True)
         image_kwargs["image_data_urls"] = [
-            "data:image/jpeg;base64," + references[ref].base64 for ref in image_refs
+            image_data_url(references[ref].base64) for ref in image_refs
         ]
     if (
         not isinstance(query, str)
@@ -281,7 +281,9 @@ async def search(query: str, *, domains=None, freshness_days=None, limit=8, imag
                 detail["retry_after_seconds"] = math.ceil(delay)
             errors.append(detail)
             run.api_errors = (run.api_errors + [detail])[-8:]
-            if any(code in str(error).lower() for code in ("arrearage", "insufficient_quota", "invalid_api_key")):
+            if (provider == "openai" and detail["code"] == "quota_exhausted") or any(
+                code in str(error).lower() for code in ("arrearage", "insufficient_quota", "invalid_api_key")
+            ):
                 # Credentials failing on GPT must not disable a healthy Qwen fallback.
                 _search_pause_until[provider] = time.monotonic() + 600
     payload = failure("search_backends_unavailable", retryable=any(e["retryable"] for e in errors))

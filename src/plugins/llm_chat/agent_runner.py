@@ -833,6 +833,9 @@ class AgentRunner:
                 assistant_call = (
                     message.model_dump(exclude_none=True) if hasattr(message, "model_dump") else dict(message)
                 )
+                if getattr(response, "responses_items", None):
+                    # Only the current adapter's local list carries this stateless replay.
+                    assistant_call["_responses_items"] = response.responses_items
                 formatted.append(assistant_call)
                 # Provider reasoning is transient request state. Persist the
                 # observable calls/content, not the provider's reasoning text.
@@ -966,16 +969,16 @@ class AgentRunner:
             error.usage = accumulated_usage
             raise
         except Exception as e:
+            from .diagnostics import error_summary
             if media_sent_during_call or (tools_enabled and self.media_delivered):
                 # Never retry the whole model fallback chain after the QQ media
                 # has already been sent; doing so could generate a duplicate.
-                log.warning(f"[adapter] 媒体已发送但最终收尾失败，保留媒体并返回空文字: {e}")
+                log.warning(f"[adapter] 媒体已发送但最终收尾失败，保留媒体并返回空文字: {error_summary(e)}")
                 return ChatResponse("", usage=accumulated_usage)
             if media_attempted_during_call:
-                log.warning(f"[adapter] 媒体尝试后请求失败，禁止整条模型链重试: {e}")
+                log.warning(f"[adapter] 媒体尝试后请求失败，禁止整条模型链重试: {error_summary(e)}")
                 return MediaFailureResponse(media_failure_reply, usage=accumulated_usage)
             # 降为 warning：fallback 链会接管，最终全部失败时由 ModelManager 打 error
-            from .diagnostics import error_summary
             log.warning(f"[adapter] {backend.model_name} API 调用异常: {error_summary(e)}")
             error = RuntimeError(f"API 请求出现错误: {error_summary(e)}")
             error.usage = accumulated_usage

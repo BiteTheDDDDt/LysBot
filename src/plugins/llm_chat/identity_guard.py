@@ -122,7 +122,8 @@ async def verify_identity(run, draft, backend, client, kwargs, *, refs=None):
         '证据不足或冲突无法消解输出{"person_id":null,"evidence_ids":[]}。不要生成用户可见答案。'
     )
     request = {k: v for k, v in kwargs.items() if k not in {"tools", "tool_choice", "messages", "response_format"}}
-    request["max_tokens"] = 500
+    limit_key = "max_completion_tokens" if "max_completion_tokens" in request else "max_tokens"
+    request[limit_key] = 500
     request["messages"] = [
         {"role": "system", "content": prompt},
         {

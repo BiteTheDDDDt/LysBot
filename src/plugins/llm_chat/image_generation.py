@@ -1,8 +1,7 @@
 """Role-routed image generation adapters.
 
-Image output uses provider-native endpoints instead of the chat adapter.  The
-initial implementation targets the OpenAI-compatible Images API exposed by
-the local CLIProxyAPI service.
+OpenAI and CLIProxyAPI both use the Images API, independently of the
+chat adapter and its token and sampling parameters.
 """
 from __future__ import annotations
 
@@ -16,6 +15,8 @@ import httpx
 from nonebot import logger
 
 from .config import config
+from .diagnostics import api_failure
+from .image_references import image_mime
 from .llm_logger import NativeCall, native_usage
 from .providers import (
     PROVIDERS,
@@ -79,15 +80,10 @@ def resolve_image_size(orientation: str = "auto") -> str:
 
 
 def _detect_image_mime(image_bytes: bytes) -> str:
-    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if image_bytes.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if image_bytes.startswith((b"GIF87a", b"GIF89a")):
-        return "image/gif"
-    if image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP":
-        return "image/webp"
-    raise ImageGenerationError("图片接口返回了无法识别的图片格式")
+    mime = image_mime(image_bytes)
+    if not mime:
+        raise ImageGenerationError("图片接口返回了无法识别的图片格式")
+    return mime
 
 
 def _validate_image(image_bytes: bytes) -> str:
@@ -122,7 +118,11 @@ async def _post_with_retries(
         return await post_with_retry(client, url, headers=headers, body=body,
                                      operation='image.generate', files=files, call=call)
     except Exception as error:
-        raise ImageGenerationError(f"请求失败：{error}") from error
+        # An upstream error can echo credentials or a private edit prompt.
+        # Keep the cause for retry/quota classification, not the raw body in logs.
+        failure = api_failure(error, operation="image.generate")
+        status = f"HTTP {failure['http_status']} " if failure["http_status"] else ""
+        raise ImageGenerationError(f"请求失败：{status}{failure['code']}") from error
 
 
 async def _download_remote_image(url: str, client: httpx.AsyncClient) -> bytes:

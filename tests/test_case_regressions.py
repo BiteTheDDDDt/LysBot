@@ -6,12 +6,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import nonebot
+from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage
 
 nonebot.init()
 
 from src.plugins.llm_chat import incoming, model_adapters, agent_runner, context_builder, models, tools
 from src.plugins.llm_chat.config import config
-from test_tool_rounds import FakeToolMessage, make_response, make_tool_call
 
 
 class CaseRegressions(unittest.IsolatedAsyncioTestCase):
@@ -59,18 +59,27 @@ class CaseRegressions(unittest.IsolatedAsyncioTestCase):
 
         decision = PlannerDecision(parts=[ReplyPart("image")])
         tools.set_image_context(99, 42, bot=SimpleNamespace())
-        close_plan = SimpleNamespace(content=json.dumps({
+        close_plan = json.dumps({
             "response_mode": "social", "verify_group_identity": False,
             "content": "图片已发送，媒体已经足够", "text_parts": 0,
-        }), tool_calls=[])
+        })
+        call = ResponseFunctionToolCall(
+            type="function_call", id="fc_image", call_id="image", name="generate_image",
+            arguments=json.dumps({"prompt": "一只鸽子"}), status="completed",
+        )
+        done = ResponseOutputMessage(
+            type="message", id="msg_done", role="assistant", status="completed",
+            content=[{"type": "output_text", "text": close_plan, "annotations": []}],
+        )
         create = AsyncMock(side_effect=[
-            make_response(FakeToolMessage([make_tool_call("image", "generate_image", {"prompt": "一只鸽子"})])),
-            make_response(close_plan),
+            SimpleNamespace(model="gpt-5.6-sol", status="completed", output=[item], usage=None)
+            for item in (call, done)
         ])
         adapter = models.OpenAICompatibleAdapter(
             "openai:gpt-5.6-sol", "test-key", "https://example.com/v1", "gpt-5.6-sol",
         )
-        adapter.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        await adapter.client.close()
+        adapter.client = SimpleNamespace(responses=SimpleNamespace(create=create))
 
         async def send(name, arguments):
             self.assertEqual(name, "generate_image")
@@ -96,7 +105,9 @@ class CaseRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(str(response), "")
         self.assertEqual(create.await_count, 2)
         execute.assert_awaited_once()
-        self.assertIn("generate_image", {tool["function"]["name"] for tool in create.await_args_list[0].kwargs["tools"]})
+        self.assertIn("generate_image", {tool["name"] for tool in create.await_args_list[0].kwargs["tools"]})
+        self.assertTrue(any(item.get("type") == "function_call_output" and item.get("call_id") == "image"
+                            for item in create.await_args_list[1].kwargs["input"]))
         self.assertFalse(create.await_args_list[1].kwargs.get("tools"))
         self.assertEqual(response.agent_run.text_parts, 0)
         self.assertEqual(list(response.agent_run.actions.values())[0]["status"], "sent")

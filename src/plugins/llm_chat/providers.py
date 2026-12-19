@@ -53,8 +53,16 @@ PROVIDERS: Dict[str, ProviderSpec] = {
 # 这里只保留具体模型例外；不要用空子串禁用整个 provider。
 TOOL_UNSUPPORTED_RULES: List[Tuple[str, str]] = []
 
-# 支持图片输入的 (provider, model_id 子串) 白名单
-# 子串匹配大小写不敏感；如果以后想用别的视觉模型，需在这里加白。
+# 按完整 ID 匹配，避免把语音、绘图或其他专用接口当作对话接口。
+_GPT6 = r"6(?:\.\d+)?-(?:astra|sol|terra|luna)"
+_SNAPSHOT = r"(?:-\d{4}-\d{2}-\d{2})?"
+_GPT_VISION = re.compile(
+    rf"gpt-(?:{_GPT6}|5(?:\.\d+)?(?:-mini|-nano)?|5\.6-(?:sol|terra|luna)"
+    rf"|4o(?:-mini)?|4\.1(?:-mini|-nano)?){_SNAPSHOT}"
+)
+_GPT_SEARCH = re.compile(rf"gpt-(?:{_GPT6}|5\.6-(?:sol|terra|luna)|5\.5){_SNAPSHOT}")
+
+# 保留兼容网关已有的子串匹配规则（包括带渠道前缀的别名）。
 VISION_RULES: List[Tuple[str, str]] = [
     ("cliproxyapi", "gpt-5."),
     ("cliproxyapi", "gpt-6-luna"),
@@ -169,6 +177,8 @@ def supports_vision(spec: str) -> bool:
     for p, sub in VISION_EXCLUDES:
         if provider == p and (not sub or sub.lower() in model_id_lower):
             return False
+    if provider in {"openai", "cliproxyapi"} and _GPT_VISION.fullmatch(model_id_lower):
+        return True
     for p, sub in VISION_RULES:
         if provider == p and (not sub or sub.lower() in model_id_lower):
             return True
@@ -215,10 +225,7 @@ def web_search_backend(spec: str) -> Optional[str]:
         return None
     if provider == "dashscope":
         return "dashscope"
-    if provider in {"openai", "cliproxyapi"} and re.fullmatch(
-        r"gpt-(?:6-(?:astra|luna)|5\.6-(?:sol|terra|luna)|5\.5)(?:-\d{4}-\d{2}-\d{2})?",
-        model_id.lower(),
-    ):
+    if provider in {"openai", "cliproxyapi"} and _GPT_SEARCH.fullmatch(model_id.lower()):
         return "openai_responses"
     return None
 
