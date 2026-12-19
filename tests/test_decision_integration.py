@@ -52,12 +52,29 @@ class DecisionIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((decision.action, decision.parts), ("silent", []))
         self.choose.assert_awaited_once()
         args = self.choose.await_args.kwargs
-        self.assertEqual(args["options"], ("silent", "plan"))
+        self.assertEqual(set(args["options"]), {"silent", "tiny", "reply", "plan"})
+        self.assertIn("表情", args["options"]["plan"])
         self.assertEqual(args["session_id"], "group_7")
         self.assertIn("触发前的讨论", args["context"])
         self.assertIn("本轮触发原话", args["context"])
         self.chat.assert_not_awaited()
         self.advance.assert_awaited_once_with("group_7", 41)
+
+    async def test_text_decisions_only_authorize_an_optional_planning_turn(self):
+        from src.plugins.llm_chat.reply_policy import select_reply_policy
+
+        for choice, mode in (("tiny", "tiny"), ("reply", "sentence")):
+            self.choose.return_value = (choice, .64)
+            decision = await self.proactive_message()
+            self.assertEqual((decision.action, decision.reply_mode), ("reply", mode))
+            self.assertEqual([p.type for p in decision.parts], ["text"])
+            self.assertEqual(decision.required_tool, "")
+            self.assertIsNone(decision.addressing.reply_to)
+            policy = select_reply_policy(scene="proactive", decision=decision)
+            self.assertTrue(policy.optional_participation)
+            self.assertEqual(policy.tiny, choice == "tiny")
+        self.assertEqual(self.advance.await_count, 2)
+        self.chat.assert_not_awaited()
 
     async def test_plan_or_uncertain_silence_preserves_the_full_wait_decision(self):
         async def full_planner(*args, **kwargs):
@@ -65,7 +82,7 @@ class DecisionIntegrationTests(unittest.IsolatedAsyncioTestCase):
             return '{"action":"wait","wait_seconds":7,"reason":"还在输入"}'
 
         self.chat.side_effect = full_planner
-        for answer in (("plan", .99), ("silent", .1)):
+        for answer in (("plan", .99), ("silent", .25), ("reply", .49), ("tiny", .08)):
             with self.subTest(answer=answer):
                 self.choose.return_value = answer
                 self.choose.reset_mock()
@@ -84,13 +101,14 @@ class DecisionIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_repeat_only_uses_the_binary_gate_and_supplied_context(self):
         for action in ("repeat", "silent"):
             with self.subTest(action=action):
-                self.choose.return_value = (action, .99)
+                self.choose.return_value = (action, .68)
                 self.choose.reset_mock()
                 decision = await planner.plan_repeat(group_id=7, text="原文", recent_context="最近的梗")
                 self.assertEqual((decision.action, decision.parts), (action, []))
                 self.choose.assert_awaited_once()
                 args = self.choose.await_args.kwargs
-                self.assertEqual(args["options"], ("repeat", "silent"))
+                self.assertEqual(set(args["options"]), {"repeat", "silent"})
+                self.assertIn("队形", args["options"]["repeat"])
                 self.assertIn("原文", args["context"])
                 self.assertIn("最近的梗", args["context"])
         for other in (self.chat, self.window, self.advance, self.history, self.own):

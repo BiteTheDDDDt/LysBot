@@ -199,9 +199,12 @@ async def _handle_poke_chat(bot: Bot, user_id: int, group_id: int = None):
             allow_addressing=bool(group_id) and not (image_was_sent_this_round() or voice_was_sent_this_round()),
         )
         cleaned_response = sent_turn.text_for_memory
-        if group_id and cleaned_response and reply_policy.reply_format != "text":
+        if group_id and cleaned_response:
             from . import followups
-            followups.answered(group_id, cleaned_response, direct=True, message_ids=sent_ids)
+            run = getattr(response_text, "agent_run", None)
+            followups.answered(group_id, cleaned_response, direct=True, closed=decision.action == "close",
+                               requested_image_from=getattr(run, "requested_image_from", None) if sent_turn.all_text_sent else None,
+                               message_ids=sent_ids)
         history_text = cleaned_response
         if meme_was_sent_this_round():
             sent = (_meme_context.get() or {}).get("last_sent") or {}

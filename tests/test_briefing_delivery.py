@@ -509,6 +509,26 @@ class BriefingDeliveryTests(unittest.IsolatedAsyncioTestCase):
             reason="recovery",
         )
 
+    async def test_delayed_cron_after_midnight_uses_the_same_window_as_recovery(self):
+        async def groups(_):
+            yield object(), [{"group_id": 123}]
+
+        now = datetime(2026, 8, 28, 0, 5)
+        with (
+            patch.object(briefing.config, "enable_daily_briefing", True),
+            patch.object(briefing, "hour", 23), patch.object(briefing, "minute", 30),
+            patch.object(briefing, "get_bots", return_value={"bot": object()}),
+            patch.object(briefing, "owned_group_lists", groups),
+            patch.object(briefing, "ensure_send_allowed"),
+            patch.object(briefing.memory_manager, "has_published_briefing_for_date", AsyncMock(return_value=False)) as sent,
+            patch.object(briefing.DeliveryOutbox, "blocked", AsyncMock(return_value=False)),
+            patch.object(briefing.memory_manager, "get_digest_messages", AsyncMock(return_value=([], 0))) as messages,
+        ):
+            await briefing._send_daily_briefing_impl(now=now)
+        sent.assert_awaited_once_with(123, date(2026, 8, 27))
+        end = datetime(2026, 8, 27, 23, 30)
+        messages.assert_awaited_once_with("group_123", end - timedelta(days=1), end)
+
 
 if __name__ == "__main__":
     unittest.main()

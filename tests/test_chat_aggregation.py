@@ -47,16 +47,23 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
             await worker
         self.assertEqual(batches, [["first"],["second"]])
 
-    async def test_hard_deadline_flushes_while_quiet_window_is_still_open(self):
+    async def test_direct_and_implicit_use_the_same_quiet_and_hard_deadlines(self):
         now = asyncio.get_running_loop().time()
-        chat.aggregation_buffers[918] = chat.AggregationBuffer(
-            messages=[self._pending_message(42,"甲","still typing")],
-            first_received_at=now-30,last_received_at=now,
-        )
-        handle = AsyncMock()
-        with patch.object(chat.config,"aggregation_window",60), patch.object(chat.config,"aggregation_max_wait_seconds",15), patch.object(chat,"handle_merged_chat",handle):
-            await asyncio.wait_for(chat.delayed_process(object(),918), timeout=0.5)
-        handle.assert_awaited_once()
+        with (
+            patch.object(chat.config, "aggregation_window", 10),
+            patch.object(chat.config, "aggregation_max_wait_seconds", 15),
+            patch.object(chat, "handle_merged_chat", AsyncMock()) as handle,
+        ):
+            for direct in (True, False):
+                for first_age, last_age in ((30, 0), (12, 12)):
+                    item = self._pending_message(42, "甲", "still typing")
+                    item.event.to_me = direct
+                    chat.aggregation_buffers[918] = chat.AggregationBuffer(
+                        messages=[item], first_received_at=now - first_age, last_received_at=now - last_age,
+                    )
+                    await asyncio.wait_for(chat.delayed_process(object(), 918), timeout=0.5)
+                    handle.assert_awaited_once()
+                    handle.reset_mock()
 
     async def test_busy_implicit_window_uses_one_decision_and_requested_turns_keep_their_budget(self):
         items = [self._pending_message(42, "甲", str(i)) for i in range(9)]

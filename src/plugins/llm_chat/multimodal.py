@@ -56,7 +56,7 @@ async def _download_image_uncached(url: str) -> Optional[bytes]:
     def timings() -> str:
         set_stage(stage)
         return " ".join(f"{key}_ms={elapsed.get(key, 0) * 1000:.0f}" for key in ("queue", "dns", "doh")) + (
-            f" total_ms={(changed - started) * 1000:.0f}")
+            f" doh_cached={int('doh_cache' in elapsed)} total_ms={(changed - started) * 1000:.0f}")
 
     try:
         # Incoming image URLs are user-controlled: resolve and pin a public

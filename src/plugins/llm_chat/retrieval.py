@@ -148,11 +148,49 @@ def cursor_offset(cursor, key):
     return data["offset"]
 
 
+def _read_key(sid, gen, ids, anchor, before, after):
+    return digest(encode([sid, gen, ids, anchor, before, after]))
+
+
+def read_cursor(sid, gen, source_id, char_offset):
+    """Continue one verified original using read_history's default bounds."""
+    key = _read_key(sid, gen, [source_id], None, 3, 3)
+    return cursor_encode(key, 0, state={"char_offset": char_offset})
+
+
 def _source_revisions(db, sid):
     revision_key = "memory_revision:" + sid
     mutation_key = "memory_mutation:" + sid
     rows = dict(db.execute("SELECT key,value FROM kv_meta WHERE key IN (?,?)", (revision_key, mutation_key)))
     return int(rows.get(revision_key, 0)), int(rows.get(mutation_key, 0))
+
+
+def _link_replacements(db, sid, gen, items):
+    """Annotate this page from live facts, even before the background index catches up."""
+    from .memory_changes import supported_sql
+
+    prefix = f"h:{gen}:important_info:"
+    facts = {int(ref[len(prefix):]): item for item in items if item["kind"] == "important_info"
+             for ref in item["source_ids"] if ref.startswith(prefix)}
+    if not facts:
+        return
+    rows = db.execute(f"""
+        WITH page AS (SELECT value FROM json_each(?))
+        SELECT DISTINCT old.id, new.id FROM important_info new
+        JOIN json_each(new.provenance_json,'$.supersedes') link
+        JOIN important_info old ON old.id=link.value AND old.id<new.id
+             AND old.session_id=new.session_id AND old.user_id=new.user_id
+        WHERE new.session_id=? AND json_array_length(new.provenance_json,'$.supersedes')>0
+          AND (new.id IN page OR old.id IN page)
+          AND {supported_sql("new")} AND {supported_sql("old")}
+        ORDER BY new.id DESC
+    """, (encode(list(facts)), sid))
+    for old, new in rows:
+        if old in facts:
+            facts[old]["memory_state"] = "superseded"
+            facts[old].setdefault("superseded_by", []).append(prefix + str(new))
+        if new in facts:
+            facts[new].setdefault("supersedes", []).append(prefix + str(old))
 
 
 class HistorySearch:
@@ -447,7 +485,7 @@ class HistorySearch:
         data = dict(row)
         metadata = json.loads(data.get("provenance_json") or "{}")
         content = data["content"]
-        return {
+        item = {
             "id": f"h:{gen}:{kind}:{data['id']}",
             "kind": kind,
             "source": kind,
@@ -471,6 +509,9 @@ class HistorySearch:
             "correction": metadata.get("correction"),
             "truncated": not full and len(content) > 500,
         }
+        if kind == "important_info" or (full and kind == "summaries"):
+            item["supporting_source_ids"] = [f"h:{gen}:messages:{i}" for i in metadata.get("source_ids", [])]
+        return item
 
     def _projection_where(self, sid, gen, filters, query=""):
         """Apply the same canonical scope before either backend chooses top K."""
@@ -662,21 +703,28 @@ class HistorySearch:
                             self._append_unique(item, seen, unique, metrics)
                 if not temporal and len(unique) > offset + limit:
                     break
-        if temporal:
-            known = [item for item in unique if item.get("event_time")]
-            unknown = [item for item in unique if not item.get("event_time")]
-            known.sort(key=lambda item: item["event_time"], reverse=filters["sort"] != "oldest")
-            unique = []
-            for item in known + unknown:
-                self._append_unique(item, seen, unique, metrics)
+            if temporal:
+                known = [item for item in unique if item.get("event_time")]
+                unknown = [item for item in unique if not item.get("event_time")]
+                known.sort(key=lambda item: item["event_time"], reverse=filters["sort"] != "oldest")
+                unique = []
+                for item in known + unknown:
+                    self._append_unique(item, seen, unique, metrics)
+            page = unique[offset : min(300, offset + limit)]
+            with _stage(metrics, "verification", warnings):
+                _link_replacements(db, sid, gen, page)
         incomplete = any(w.endswith("_query_budget_exhausted") for w in warnings)
         if capped or len(unique) > 300:
             warnings.append("candidate_budget_limited_refine_query_for_exhaustive_results")
-        return unique[offset : min(300, offset + limit)], incomplete or len(unique) > offset + limit or capped, warnings
+        return page, incomplete or len(unique) > offset + limit or capped, warnings
 
     @staticmethod
     def _append_unique(item, seen, unique, metrics):
         refs = set(item["source_ids"])
+        if item["kind"] == "important_info":
+            # The indexed copy carries message IDs in addition to the fact itself.
+            # Its supporting messages remain independent original evidence.
+            refs = {ref for ref in refs if ":important_info:" in ref} or refs
         if refs and refs <= seen:
             metrics["overlap_removed"] += 1
             return
@@ -874,7 +922,7 @@ class HistorySearch:
     def _read(self, sid, ids, anchor, before, after, cursor, limit):
         with self._connect() as db:
             gen = generation(db, sid)
-            key = digest(encode([sid, gen, ids, anchor, before, after]))
+            key = _read_key(sid, gen, ids, anchor, before, after)
             offset = cursor_offset(cursor, key)
             requested = list(ids) + ([anchor] if anchor else [])
             if not requested or len(requested) > 30:
@@ -958,14 +1006,12 @@ class HistorySearch:
                     location={"start": start_char, "end": start_char + len(excerpt)},
                     truncated=start_char + len(excerpt) < len(row["content"]),
                 )
-                if kind != "messages":
-                    meta = json.loads(row["provenance_json"] or "{}")
-                    item["supporting_source_ids"] = [f"h:{gen}:messages:{i}" for i in meta.get("source_ids", [])]
                 items.append(item)
                 next_offset = index if item["truncated"] else index + 1
                 next_char = start_char + len(excerpt) if item["truncated"] else 0
                 if used >= 12000:
                     break
+            _link_replacements(db, sid, gen, items)
             more = next_offset < len(refs)
             return result(
                 "ok" if items else "empty",

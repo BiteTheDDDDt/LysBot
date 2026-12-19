@@ -43,7 +43,32 @@ def version(row):
     return digest(encode(dict(row)))
 
 
-def _invalidate(db, sid):
+def _independent_job(db, sid, job, owners, affected):
+    """Keep only batches of other members' unchanged, attributable originals."""
+    if not owners or 0 in owners or job["user_id"] in owners:
+        return False
+    try:
+        batch = json.loads(job["messages_json"])
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(batch, list) or not batch:
+        return False
+    for msg in batch:
+        if not isinstance(msg, dict) or msg.get("role") != "user" or msg.get("is_thinking"):
+            return False
+        mid, author = msg.get("source_id"), msg.get("sender_id")
+        if type(mid) is not int or mid in affected or type(author) is not int or author <= 0 or author in owners:
+            return False
+        row = db.execute(
+            """SELECT sender_id,content,timestamp FROM messages_detail
+               WHERE session_id=? AND id=? AND role='user' AND is_thinking=0""", (sid, mid)
+        ).fetchone()
+        if not row or tuple(row) != (author, msg.get("content"), msg.get("timestamp")):
+            return False
+    return True
+
+
+def _invalidate(db, sid, *facts):
     # Summaries may contain indirect conclusions with incomplete dependency metadata.
     # Quarantine existing summaries rather than launch a background LLM rewrite.
     db.execute(
@@ -59,8 +84,15 @@ def _invalidate(db, sid):
         "INSERT INTO kv_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         ("memory_corrected_through:" + sid, str(cutoff)),
     )
-    # In-flight extraction already checks the job still exists before committing.
-    db.execute("DELETE FROM important_info_jobs WHERE session_id=?", (sid,))
+    # The worker checks job existence again before committing an in-flight result.
+    # Neither requeue old jobs nor change the backoff of independent work.
+    owners = {fact["user_id"] for fact in facts}
+    affected = {mid for fact in facts for mid in json.loads(fact["provenance_json"]).get("source_ids", [])}
+    jobs = db.execute(
+        "SELECT id,user_id,messages_json FROM important_info_jobs WHERE session_id=? AND dead_letter_at IS NULL", (sid,)
+    )
+    obsolete = [(job["id"],) for job in jobs if not _independent_job(db, sid, job, owners, affected)]
+    db.executemany("DELETE FROM important_info_jobs WHERE id=?", obsolete)
 
 
 def change(
@@ -82,7 +114,7 @@ def change(
     """One fact per preview. Execute/undo require the exact user-visible receipt."""
     if not actor:
         raise ValueError("missing_actor")
-    with connect(path) as db:
+    with connect(path, operation="memory_changes.change") as db:
         db.execute("BEGIN IMMEDIATE")
         gen = generation(db, sid)
         if action == "preview":
@@ -195,7 +227,7 @@ def change(
         db.execute(
             "UPDATE memory_changes SET status=?,changed_at=? WHERE id=?", (target_status, time.time(), operation_id)
         )
-        _invalidate(db, sid)
+        _invalidate(db, sid, expected, replacement)
         return {
             "status": target_status,
             "operation_id": operation_id,

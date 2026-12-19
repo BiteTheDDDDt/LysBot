@@ -14,6 +14,7 @@ from src.onebot_accounts import group_mute_context
 
 from .models import Message, model_manager
 from .memory_queries import MemoryQueries
+from .memory_changes import supported_sql
 from .digest_repository import DigestRepository
 from .memory_schema import initialize_schema
 from .sqlite_utils import measured_write_lock, SQLITE_WRITE_RETRIES, SQLITE_WRITE_RETRY_BASE_DELAY
@@ -872,9 +873,13 @@ class MemoryManager:
                     message.source_id=row[0]
             if row:
                 valid_sources[row[0]]=message
-        previous={}
+        previous = {}
         for owner in sorted(allowed_user_ids):
-            async with db.execute("SELECT id,user_id,info_type,content FROM important_info WHERE session_id=? AND user_id=? ORDER BY id DESC LIMIT 2",(session_id,owner)) as cursor:
+            async with db.execute(
+                f"""SELECT id,user_id,info_type,content FROM important_info
+                    WHERE session_id=? AND user_id=? AND {supported_sql("important_info")}
+                    ORDER BY id DESC LIMIT 2""", (session_id, owner),
+            ) as cursor:
                 for row in await cursor.fetchall():
                     previous[row[0]]={"id":row[0],"user_id":row[1],"type":row[2],"content":row[3][:180]}
         previous = dict(sorted(previous.items(), reverse=True)[:12])

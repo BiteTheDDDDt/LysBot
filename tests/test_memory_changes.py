@@ -3,13 +3,14 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import nonebot
 from memory_fixtures import queued_fact_job
 
 nonebot.init()
 
-from src.plugins.llm_chat.memory import MemoryManager
+from src.plugins.llm_chat.memory import MemoryManager, config, model_manager
 from src.plugins.llm_chat.memory_changes import change, inspect
 from src.plugins.llm_chat.memory_index import connect, MemoryIndex
 from src.plugins.llm_chat.history_sql import query_history_sql
@@ -158,6 +159,61 @@ class MemoryChangesTests(unittest.IsolatedAsyncioTestCase):
         for table in ("facts", "summaries"):
             self.assertEqual((await query_history_sql(self.path, "group_7", f"SELECT * FROM {table}"))["rows"], [])
         self.assertTrue(inspect(self.path, "group_7", owner_id=101)["memories"])
+
+        legacy = await self.manager.recall_memory(
+            session_id="group_7", query="咖啡", sources=["summaries", "important_info"],
+        )
+        self.assertEqual(legacy["hits"], [])
+        new = await self.manager.add_message(101, "user", "我喜欢坐地铁", 7, sender_id=101)
+        with patch.object(config, "enable_important_info", True), patch.object(
+            model_manager, "chat", AsyncMock(return_value="[]")
+        ) as llm:
+            await self.manager._extract_important_info("group_7", [new])
+        self.assertNotIn("喜欢咖啡", llm.await_args.args[0][0].content)
+
+    async def test_replacement_is_visible_from_either_fact_even_during_index_lag(self):
+        sid = "group_7"
+        db = await self.manager._get_db()
+        new = await self.manager.add_message(101, "user", "我现在只喝茶", 7, sender_id=101)
+        for group, owner in [(sid, 101), (sid, 202), ("group_8", 101)]:
+            await db.execute(
+                "INSERT INTO important_info(session_id,user_id,info_type,content,created_at,provenance_json) "
+                "VALUES(?,?,'user_preference','现在只喝茶','2026-12-19',?)",
+                (group, owner, json.dumps({"supersedes": [1], "source_ids": [new.source_id] if group == sid else []})),
+            )
+        await db.commit()
+        search, index = HistorySearch(self.path), MemoryIndex(self.path)
+        old_id, new_id = "h:0:important_info:1", "h:0:important_info:2"
+        for indexed in (False, True):
+            if indexed:
+                while await asyncio.to_thread(index._project_one):
+                    pass
+            found = await search.search(sid, query="咖啡", mode="keyword", sources=["important_info"])
+            self.assertEqual(len(found["items"]), 1)
+            self.assertEqual(found["items"][0]["superseded_by"], [new_id])
+            old, replacement = (await search.read(sid, ids=[old_id, new_id]))["items"]
+            self.assertEqual(old["superseded_by"], [new_id])
+            self.assertEqual(replacement["supersedes"], [old_id])
+        await db.execute("UPDATE messages_detail SET is_thinking=1 WHERE id=?", (new.source_id,))
+        await db.commit()
+        old = (await search.read(sid, ids=[old_id]))["items"][0]
+        self.assertNotIn("superseded_by", old)
+
+    async def test_correction_and_undo_keep_only_independent_verified_pending_work(self):
+        sid = "group_7"
+        db = await self.manager._get_db()
+        other = await self.manager.add_message(202, "user", "我在学德语", 7, sender_id=202)
+        stale = await self.manager.add_message(202, "user", "等待图片", 7, sender_id=202)
+        affected = await self.manager.add_message(101, "user", "我的偏好", 7, sender_id=101)
+        for index, batch in enumerate(([other], [stale], [other, affected]), 1):
+            await self.manager._insert_important_info_job(db, sid, batch, 0, index, index, "2026-12-19")
+        await db.execute("UPDATE important_info_jobs SET attempts=2, next_retry_at='2027-01-01'")
+        await db.commit()
+        await self.manager.enrich_message(202, stale, "已收到图片", 7)
+        applied = self.apply(self.preview(content="喜欢茶"))
+        change(self.path, sid, 101, action="undo", operation_id=applied["operation_id"], confirmation=applied["undo_text"])
+        rows = await db.execute_fetchall("SELECT job_key,attempts,next_retry_at FROM important_info_jobs")
+        self.assertEqual(rows, [("group_7:1-1", 2, "2027-01-01")])
 
     async def test_trace_survives_checkpoint_and_correction_blocks_old_working_context(self):
         messages = [

@@ -453,7 +453,7 @@ class ModelManager:
         return await self._get_image_analysis(
             image_base64,
             session_id=session_id,
-            caller="vision:analyze_image_for_meme",
+            caller="vision:background" if background else "vision:analyze_image_for_meme",
             background=background,
         )
 

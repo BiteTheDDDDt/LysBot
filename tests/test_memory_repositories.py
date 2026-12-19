@@ -172,6 +172,39 @@ class MemoryRepositoryTests(unittest.IsolatedAsyncioTestCase):
         members = briefing.parse_briefing_payload(payload, source_messages=sampled)["active_members"]
         self.assertEqual([m["source_ids"] for m in members], [[ids[-1]]])
 
+    async def test_digest_reserves_captions_and_never_attributes_observations_or_placeholders(self):
+        db = await self.manager._get_db()
+        start = datetime(2026, 12, 18)
+        images = "[甲] " + "\n".join(
+            f"图片{n}（自动识别，仅作背景）: [图片引用:img_{n}] " + "说明" * 145 for n in range(1, 5)
+        )
+        cases = [
+            (images + "\n\n用户消息: [仅分享图片，未提出问题]", None, ""),
+            (images + "\n\n用户消息: 我周末才去", True, "我周末才去"),
+            ("【群员-甲】 [合并转发]\n" + "原文" * 800 + "\n\n[当前消息]\n我看法不同", True, "我看法不同"),
+            ("【群员-甲】 [图片下载失败]", None, ""),
+            ("【群员-甲】 [未附文字]", None, ""),
+            ("【群员-甲】 [收到图片，等待识别]", None, ""),
+            ("【群员-甲】 其他自动生成的背景", False, ""),
+        ]
+        await db.executemany(
+            "INSERT INTO messages_detail(session_id,role,name,sender_id,content,timestamp,interaction_json) "
+            "VALUES('group_71','user','甲',101,?,?,?)",
+            [(content, start.isoformat(), json.dumps({"has_authored_text": flag}) if flag is not None else None)
+             for content, flag, _ in cases],
+        )
+        await db.commit()
+        messages, _ = await self.manager.get_digest_messages("group_71", start, start + timedelta(days=1))
+        self.assertEqual([briefing._member_own_text(msg) for msg in messages], [case[2] for case in cases])
+        for msg, (_, _, text) in zip(messages, cases, strict=True):
+            self.assertLessEqual(len(msg.content), 1200)
+            self.assertIn(text, briefing.digest_line(msg))
+            members = briefing._parse_members(
+                [{"user_id": 101, "personality_tag": "体验派", "comment": "自己走一趟", "source_ids": [msg.source_id]}],
+                messages,
+            )
+            self.assertEqual(bool(members), bool(text))
+
     async def test_schema_migrates_legacy_rows_and_is_repeatable(self):
         async with aiosqlite.connect(self.manager._db_path) as db:
             await db.execute("""CREATE TABLE messages_detail (

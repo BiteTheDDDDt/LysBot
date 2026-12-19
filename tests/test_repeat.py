@@ -25,6 +25,7 @@ class RepeatDetectionTests(unittest.TestCase):
         self.assertFalse(self.say(3, group=8))
         self.assertFalse(self.say(3, "好耶！"))
         self.assertTrue(self.say(3, " 好耶 "))
+        self.manager.mark_checked(7, " 好耶 ")
         self.assertFalse(self.say(4))
 
     def test_speaker_window_slides_and_includes_exactly_sixty_seconds(self):
@@ -41,6 +42,7 @@ class RepeatDetectionTests(unittest.TestCase):
 
     def test_wave_persists_across_sliding_windows_until_a_gap(self):
         self.assertEqual([self.say(uid) for uid in (1, 2, 3)], [False, False, True])
+        self.manager.mark_checked(7, "好耶")
         self.assertFalse(self.say(4, after=60))
         self.assertFalse(self.say(5, after=10))
         self.assertFalse(self.say(6, after=10))

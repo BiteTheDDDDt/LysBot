@@ -18,11 +18,11 @@ from .providers import planner_decision_spec
 
 @dataclass(frozen=True)
 class ChoiceQuestion:
-    """Bounded classification. Options outside the allowed actions mean defer."""
+    """Descriptions belong to the question. The caller still limits executable actions."""
 
     instructions: str
     context: str
-    options: tuple[str, ...]
+    options: dict[str, str]
 
 
 @dataclass(frozen=True)
@@ -66,7 +66,7 @@ class LLMBackend:
 
 
 class DecisionsBackend:
-    """A narrow choice cannot authorize rich replies, addressing or tool use."""
+    """Resolve ordinary participation. Only the existing repeat path can send verbatim."""
 
     def __init__(self, spec: str, timeout: float):
         self.spec = spec
@@ -82,13 +82,20 @@ class DecisionsBackend:
             self.spec, instructions=question.instructions, context=question.context, options=question.options,
             caller=request.caller, session_id=request.session_id, timeout=self.timeout,
         )
-        accepted = (choice in question.options and choice in request.actions
-                    and choice in {"silent", "repeat"} and 0.85 <= confidence <= 1)
+        # A text choice only enters the optional execution planner. It can still
+        # abstain, and the classifier supplies no text, targets or tool arguments.
+        action = "reply" if choice == "tiny" else choice
+        accepted = (choice in question.options and action in request.actions
+                    and action in {"silent", "repeat", "reply"} and 0.5 <= confidence <= 1)
         logger.info(f"[participation] caller={request.caller} choice={choice} "
                     f"confidence={confidence:.3f} route={'decision' if accepted else 'llm'}")
         if not accepted:
             return None
-        return {"action": choice, "reason": f"分类判断 {choice} ({confidence:.2f})", "parts": []}
+        return {
+            "action": action, "reason": f"分类判断 {choice} ({confidence:.2f})",
+            "parts": ["text"] if action == "reply" else [],
+            "reply_mode": "tiny" if choice == "tiny" else "sentence",
+        }
 
 
 def configured_shortcut(timeout: float) -> tuple[str, ActionBackend] | None:

@@ -348,6 +348,86 @@ class SearchIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["items"], [])
         self.assertFalse(self.run.sources)
 
+    async def test_filter_does_not_attribute_excluded_citation_to_consulted_page(self):
+        forum, official = "https://forum.test/rumor", "https://official.test/notice"
+        for cited, visited in ((forum, official), (official, forum)):
+            payload = completed()
+            payload["output"][0]["action"]["sources"] = [{"url": visited}, {"url": cited}]
+            answer = payload["output"][1]["content"][0]
+            answer["annotations"][0]["url"] = cited
+            answer["text"] = "A report from " + cited
+            parsed = native.parse_search_response(payload)
+            for reverse in (False, True):
+                if reverse:
+                    parsed["sources"].reverse()
+                with self.subTest(cited=cited, reverse=reverse), patch.object(native, "native_search", return_value=parsed):
+                    result = await web_search.search("notice", domains=["official.test"], limit=1)
+                    page, = result["items"]
+                    self.assertEqual(page["url"], official)
+                    self.assertEqual(page["cited"], cited == official)
+                    self.assertNotIn(forum, str(result))
+                    if cited == official:
+                        self.assertEqual(result["status"], "ok")
+                        self.assertEqual(result["search_summary"]["related_source_ids"], [page["id"]])
+                    else:
+                        self.assertEqual(result["status"], "partial")
+                        self.assertIn("summary_withheld_missing_citations", result["warnings"])
+                        self.assertNotIn("search_summary", result)
+
+    async def test_filter_withholds_unannotated_answer_if_a_consulted_page_was_excluded(self):
+        raw = completed()
+        forum, official = "https://forum.test/rumor", "https://official.test/notice"
+        raw["output"][1]["content"][0].update(annotations=[], text="A report from " + forum)
+        for pages in ((forum, official), (official, forum)):
+            raw["output"][0]["action"]["sources"] = [{"url": url} for url in pages]
+            payload = native.parse_search_response(raw)
+            with self.subTest(pages=pages), patch.object(native, "native_search", return_value=payload):
+                result = await web_search.search("query", domains=["official.test"], limit=1)
+                self.assertEqual([item["url"] for item in result["items"]], [official])
+                self.assertEqual(result["status"], "partial")
+                self.assertIn("summary_withheld_missing_citations", result["warnings"])
+                self.assertNotIn("search_summary", result)
+                self.assertNotIn(forum, str(result))
+
+    async def test_display_limit_keeps_all_citations_but_not_consulted_pages(self):
+        from src.plugins.llm_chat import tools
+
+        raw = completed()
+        second = URL + "/another"
+        raw["output"][0]["action"]["sources"] = [{"url": URL + "/unrelated"}]
+        raw["output"][1]["content"][0]["annotations"].append({"type": "url_citation", "url": second})
+        payload = native.parse_search_response(raw)
+        payload["sources"].reverse()
+        with patch.object(native, "native_search", return_value=payload):
+            result = json.loads(await self.run.execute(
+                "search_web", '{"query":"query","limit":1}', tools.execute_tool,
+            ))
+        self.assertEqual(len(result["items"]), 1)
+        self.assertTrue(result["items"][0]["cited"])
+        self.assertTrue(result["truncated"])
+        refs = result["search_summary"]["related_source_ids"]
+        self.assertEqual({self.run.sources[k]["url"] for k in refs}, {URL, second})
+        self.assertEqual(set(self.run.sources), set(refs))
+        extra, = result["search_summary"]["additional_citations"]
+        self.assertEqual(extra, {"id": refs[1], "url": URL})
+        self.assertNotEqual(extra["id"], result["items"][0]["id"])
+        self.assertEqual((await web_search.read(extra["id"]))["error"]["code"],
+                         "read_web_requires_user_provided_link")
+
+    async def test_missing_metadata_is_not_a_backend_outage_or_an_empty_search(self):
+        raw = completed()
+        raw["output"][1]["content"][0]["annotations"] = []
+        with self.assertRaises(native.MissingSearchSources) as caught:
+            native.parse_search_response(raw)
+        with patch.object(native, "native_search", side_effect=[caught.exception, {"sources": []}]):
+            result = await web_search.search("query")
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["error"]["code"], "no_verifiable_sources")
+        self.assertFalse(result["error"]["retryable"])
+        self.assertEqual([e["code"] for e in self.run.api_errors], ["no_verifiable_sources"] * 2)
+        self.assertFalse(self.run.search_retry_at)
+        self.assertNotIn("search_summary", result)
+
     async def test_search_backoff_is_per_model_and_turn_and_recovers(self):
         payload = native.parse_search_response(completed())
         search = AsyncMock(side_effect=[TimeoutError(), payload, payload, payload])

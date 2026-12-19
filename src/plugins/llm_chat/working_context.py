@@ -8,7 +8,7 @@ import time
 from .config import config
 from .memory_index import connect, generation
 from .research_context import compact_answer
-from .retrieval import HistorySearch
+from .retrieval import HistorySearch, read_cursor
 
 
 def _json(value):
@@ -126,7 +126,11 @@ async def _history_sources(run, ref, old, checked, updated, limit):
     ids = [key for key in ids if key not in checked]
     if not ids:
         return [], False
-    result = await HistorySearch(run.memory_path).read(run.session_id, ids=ids, limit=limit)
+    # Reopen a paginated original where the previous reader actually stopped,
+    # then verify the hash of the entire current message before using any text.
+    start = 0 if window else (old.get("location") or {}).get("start", 0)
+    cursor = read_cursor(run.session_id, run.memory_generation, ref, start) if start else None
+    result = await HistorySearch(run.memory_path).read(run.session_id, ids=ids, cursor=cursor, limit=limit)
     sources = []
     for fresh in result.get("items", []):
         key = fresh["id"]
@@ -134,10 +138,15 @@ async def _history_sources(run, ref, old, checked, updated, limit):
         if key not in ids or (expected and expected != fresh.get("content_hash")):
             continue
         excerpt = fresh["excerpt"][:900]
-        item = {k: fresh[k] for k in ("id", "kind", "sender_id", "name", "role", "event_time")
+        item = {k: fresh[k] for k in ("id", "kind", "sender_id", "name", "role", "event_time",
+                                      "supersedes", "superseded_by")
                 if fresh.get(k) is not None}
-        item.update(excerpt=excerpt, truncated=fresh["truncated"] or len(fresh["excerpt"]) > len(excerpt),
+        end = start + len(excerpt)
+        item.update(excerpt=excerpt, location={"start": start, "end": end},
+                    truncated=fresh["truncated"] or len(fresh["excerpt"]) > len(excerpt),
                     relation="window_member" if window else old.get("relation", "hit"))
+        if item["truncated"]:
+            item["next_cursor"] = read_cursor(run.session_id, run.memory_generation, key, end)
         if window or old.get("window_id"):
             item["window_id"] = ref if window else old["window_id"]
         checked[key] = {**fresh, **item, "content": excerpt, "context_origin_at": old.get("context_origin_at", updated)}
@@ -157,7 +166,12 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
                  and value.get("read_state") in {"original", "community_summary"}]
     # A direct hit takes precedence over the same message in a wider window.
     direct = [ref for ref in evidence if ref.startswith("h:")]
-    keys = dict.fromkeys([*verdict.get("evidence_ids", []), *answers, *community, *direct, *evidence])
+    # Checkpoint keys are sorted for storage, not by relevance. Native answers
+    # have their own IDs, but the final reply cites the underlying page IDs.
+    cited = (state.get("final_answer") or {}).get("evidence_ids", [])
+    cited_answers = [ref for ref in answers if any(key in cited for key in evidence[ref].get("source_ids", []))]
+    keys = dict.fromkeys([*verdict.get("evidence_ids", []), *cited_answers, *cited,
+                          *answers, *community, *direct, *evidence])
     linked = {key for ref in answers for key in evidence[ref].get("source_ids", [])}
     incomplete = False
     for ref in keys:
@@ -184,6 +198,7 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
                             related_sources=[{"id": key, "url": available[key].get("url")} for key in refs])
             else:
                 item["url"] = available[ref].get("url")
+                item["retrieved_at"] = available[ref].get("fetched_at") or available[ref]["created_at"]
                 if old.get("provenance") in {"zhihu", "xhs"}:
                     item.update({k: old[k] for k in ("title", "author", "published_at", "provenance") if k in old})
                     item.update(query=available[ref].get("query") or old.get("title"), read_state="recovered_lead")
@@ -231,14 +246,28 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
         note["sources_truncated"] = True
     # Keep the conclusions and citations of several searches together when
     # their full text would crowd out a later query.
-    if len(answers) > 1 and len(_json(note)) > budget:
+    if answers and len(_json(note)) > budget:
         for source in sources:
             if source["id"] in answers:
                 compact_answer(source, "excerpt")
     # Keep references whole. Only inject evidence actually shown to the model.
     while sources and len(_json(note)) > budget:
-        sources.pop()
         note["sources_truncated"] = True
+        source = sources[-1]
+        if source["id"] in cited_answers:
+            # Keep URLs actually used in the reply ahead of supplementary links.
+            source["related_sources"] = [s for s in source["related_sources"] if s["id"] in cited]
+            source["citations_truncated"] = True
+            if len(_json(note)) <= budget:
+                break
+        if source["id"] in cited_answers or (source["id"] in cited and source["id"].startswith("w:")):
+            # A locator is still useful if the text won't fit.
+            sources[-1] = {k: source[k] for k in ("id", "kind", "url", "related_sources", "freshness")
+                           if k in source}
+            sources[-1]["truncated"] = True
+            if len(_json(note)) <= budget:
+                break
+        sources.pop()
     if len(_json(note)) > budget:
         return None
     included = {item["id"] for item in sources}

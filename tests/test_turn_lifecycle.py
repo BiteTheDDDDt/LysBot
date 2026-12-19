@@ -151,10 +151,11 @@ class TurnLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         chat._schedule_planner_wait(bot=object(), event=incoming,
                             message="继续这个请求", images_base64=[], faces=[],
                             decision=PlannerDecision(action="wait"))
-                    worker = chat.planner_wait_tasks[9702]
+                    key = (9702, frozenset({42}))
+                    worker = chat.planner_wait_tasks[key]
                     try:
                         await asyncio.wait_for(entered.wait(), 2)
-                        self.assertNotIn(9702, chat.planner_wait_tasks)
+                        self.assertNotIn(key, chat.planner_wait_tasks)
                         self.assertIn(worker, conversation._active_tasks)
                         chat._cancel_planner_wait(9702)
                         self.assertFalse(worker.cancelling())
@@ -165,6 +166,91 @@ class TurnLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         if not worker.done():
                             worker.cancel()
                         await asyncio.gather(worker, return_exceptions=True)
+
+    async def test_wait_does_not_let_another_speaker_cancel_or_replace_the_request(self):
+        key = (9702, frozenset({42}))
+        other_key = (9702, frozenset({84}))
+        first = event("等我补一下条件", group_id=9702)
+        other = event("另一件事", group_id=9702, user_id=84, message_id=2)
+
+        async def wait_for(incoming):
+            pending = chat.PendingMessage(incoming.user_id, "成员", incoming.get_plaintext(), incoming)
+            await chat.handle_merged_chat(object(), 9702, [pending])
+            await asyncio.sleep(0)
+
+        with (
+            patch.object(chat.config, "enable_reply_judge", True),
+            patch.object(chat, "plan_chat_action", AsyncMock(return_value=PlannerDecision(action="wait", wait_seconds=30))),
+            patch.object(chat, "resolve_incoming_message", AsyncMock(return_value=chat.ResolvedIncomingMessage(plain_text="新请求"))),
+            patch.object(chat, "add_to_aggregation_buffer", AsyncMock()),
+        ):
+            await wait_for(first)
+            old = chat.planner_wait_tasks[key]
+            await chat._handle_chat(object(), other)
+            await wait_for(other)
+            second = chat.planner_wait_tasks[other_key]
+            self.assertFalse(old.cancelling())
+            await chat._handle_chat(object(), first)
+            await wait_for(first)
+            replacement = chat.planner_wait_tasks[key]
+            await asyncio.gather(old, return_exceptions=True)
+            self.assertTrue(old.cancelled())
+            self.assertIs(chat.planner_wait_tasks[key], replacement)
+            self.assertFalse(second.cancelling())
+            chat._cancel_planner_wait(9702)
+            await asyncio.gather(replacement, second, return_exceptions=True)
+            self.assertTrue(replacement.cancelled() and second.cancelled())
+
+    async def test_unresolved_implicit_thread_can_still_be_declined(self):
+        from src.plugins.llm_chat import followups
+
+        group = 9784
+        self.addCleanup(followups.windows.pop, group, None)
+        for text in ("第一条", "第二条"):
+            followups.answered(group, text, direct=True)
+        incoming = event("这段已经讲过了", group_id=group)
+        incoming.to_me = False
+        pending = chat.PendingMessage(42, "甲", incoming.get_plaintext(), incoming)
+        bot = SimpleNamespace(send=AsyncMock(return_value={"message_id": 551}))
+
+        async def model_call(messages, **kwargs):
+            if kwargs["role"] == "planner":
+                agent_runner.current_run.get().should_reply = False
+            return models.ChatResponse("上次已经解释过了")
+
+        with (
+            chat_dependencies(),
+            patch.object(chat, "GroupMessageEvent", SimpleNamespace),
+            patch.object(chat, "plan_chat_action", AsyncMock(return_value=PlannerDecision())),
+            patch.object(chat.model_manager, "_chat_impl", side_effect=model_call) as generate,
+        ):
+            await chat.handle_merged_chat(bot, group, [pending])
+            await chat.handle_single_chat(bot, incoming, pending.message, [], [])
+        self.assertEqual([call.kwargs["role"] for call in generate.await_args_list], ["planner", "planner"])
+        bot.send.assert_not_awaited()
+        self.assertEqual(len(followups.snapshot(group)), 2)
+
+    async def test_poke_only_request_finishes_after_confirmed_poke(self):
+        for merged in (False, True):
+            incoming = event("只戳一下", group_id=9703)
+            decision = PlannerDecision(action="poke", poke_target_id="sender", parts=[])
+            bot = SimpleNamespace(call_api=AsyncMock(return_value={"ok": True}), send=AsyncMock())
+            with (
+                self.subTest(merged=merged),
+                chat_dependencies(),
+                patch.object(chat, "GroupMessageEvent", SimpleNamespace),
+                patch.object(chat, "plan_chat_action", AsyncMock(return_value=decision)),
+                patch.object(chat.model_manager, "run_turn", AsyncMock(return_value="多余的话")) as generate,
+            ):
+                if merged:
+                    pending = chat.PendingMessage(42, "甲", incoming.get_plaintext(), incoming)
+                    await chat.handle_merged_chat(bot, 9703, [pending])
+                else:
+                    await chat.handle_single_chat(bot, incoming, incoming.get_plaintext(), [], [])
+                bot.call_api.assert_awaited_once_with("send_poke", group_id=9703, user_id=42)
+                chat.memory_manager.add_message.assert_awaited_once_with(0, "assistant", "[已戳一戳 QQ:42]", 9703)
+                generate.assert_not_awaited()
+                bot.send.assert_not_awaited()
 
     async def test_multiuser_poke_is_replanned_for_the_actual_request_author(self):
         first = chat.PendingMessage(101, "甲", "普通问题", event("普通问题", user_id=101, group_id=9703))

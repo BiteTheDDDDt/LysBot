@@ -130,8 +130,9 @@ class AggregationBuffer:
 
 # 群消息聚合缓冲区：{group_id: AggregationBuffer}
 aggregation_buffers: dict[int, AggregationBuffer] = {}
-# 被动回复 Planner 的延迟重规划任务；同一群只保留最新一轮。
-planner_wait_tasks: dict[int, asyncio.Task] = {}
+# A new request can replace its own wait, not another speaker's.
+WaitKey = tuple[int, frozenset[int]]
+planner_wait_tasks: dict[WaitKey, asyncio.Task] = {}
 
 # 群消息序号：用于判断 bot 生成回复期间，原消息后面是否已经插入了较多新消息。
 group_message_orders: dict[int, int] = {}
@@ -141,11 +142,18 @@ GROUP_MESSAGE_ORDER_CACHE_SIZE = 500
 REPLY_JUDGE_WINDOW_SECONDS = 120
 
 
-def _cancel_planner_wait(group_id: int) -> None:
-    """Cancel a stale passive wait when a newer direct turn supersedes it."""
-    task = planner_wait_tasks.pop(group_id, None)
-    if task and not task.done() and task is not asyncio.current_task():
-        task.cancel()
+def _cancel_planner_wait(group_id: int, authors: frozenset[int] | None = None) -> None:
+    """Only a group-wide pause cancels every speaker's wait."""
+    keys = [(group_id, authors)] if authors is not None else [key for key in planner_wait_tasks if key[0] == group_id]
+    for key in keys:
+        task = planner_wait_tasks.pop(key, None)
+        if task and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+
+def _release_planner_wait(key: WaitKey) -> None:
+    if planner_wait_tasks.get(key) is asyncio.current_task():
+        planner_wait_tasks.pop(key)
 
 
 def pause_group_replies(group_id: int) -> None:
@@ -169,6 +177,7 @@ async def _resume_after_planner_wait(
 ) -> None:
     """Sleep as planned, then re-run Planner with the latest group context."""
     group_id = event.group_id
+    key = (group_id, frozenset((event.user_id,)))
     loop = asyncio.get_running_loop()
     started_at = loop.time()
     decision = initial_decision
@@ -234,8 +243,7 @@ async def _resume_after_planner_wait(
             )
             # From here the serialized conversation owns the work. A newer
             # message may cancel a waiting plan, but must not cancel execution.
-            if planner_wait_tasks.get(group_id) is asyncio.current_task():
-                planner_wait_tasks.pop(group_id, None)
+            _release_planner_wait(key)
             await handle_single_chat(
                 bot,
                 event,
@@ -258,8 +266,7 @@ async def _resume_after_planner_wait(
     except Exception as exc:
         logger.exception(f"[被动发言] 群 {group_id} wait 重规划失败: {exc}")
     finally:
-        if planner_wait_tasks.get(group_id) is asyncio.current_task():
-            planner_wait_tasks.pop(group_id, None)
+        _release_planner_wait(key)
 
 
 def _schedule_planner_wait(
@@ -271,10 +278,11 @@ def _schedule_planner_wait(
     faces: list,
     decision: PlannerDecision,
 ) -> None:
-    """Keep only the newest delayed passive turn for a group."""
+    """Keep only the newest delayed passive turn for this speaker."""
     group_id = event.group_id
-    _cancel_planner_wait(group_id)
-    planner_wait_tasks[group_id] = asyncio.create_task(
+    key = (group_id, frozenset((event.user_id,)))
+    _cancel_planner_wait(*key)
+    planner_wait_tasks[key] = asyncio.create_task(
         _resume_after_planner_wait(
             bot=bot,
             event=event,
@@ -335,6 +343,7 @@ def _group_interaction(event, text):
     bot_ids = group_bot_ids(event.self_id)
     return {
         "message_id": target.message_id, "mentioned_user_ids": target.mentioned_user_ids,
+        "has_authored_text": bool((target.text or "").strip()),
         "quoted_message_id": target.quoted_message_id, "quoted_user_id": target.quoted_user_id,
         "directed_to_bot": _group_message_direction(event, text)[0],
         "mentioned_bot": any(str(uid) in bot_ids for uid in target.mentioned_user_ids),
@@ -655,9 +664,8 @@ async def delayed_process(bot: Bot, group_id: int):
     try:
         while buffer.messages:
             while True:
-                pace = 3 if buffer.first_requested() is None else 1
-                quiet_deadline = buffer.last_received_at + pace * max(0, float(config.aggregation_window))
-                hard_deadline = buffer.first_received_at + pace * max(0.1, float(config.aggregation_max_wait_seconds))
+                quiet_deadline = buffer.last_received_at + max(0, float(config.aggregation_window))
+                hard_deadline = buffer.first_received_at + max(0.1, float(config.aggregation_max_wait_seconds))
                 delay = min(quiet_deadline, hard_deadline) - loop.time()
                 if delay <= 0:
                     break
@@ -1305,9 +1313,8 @@ async def _handle_chat(bot: Bot, event: MessageEvent):
     # 群聊消息
     group_id = event.group_id
     direct = _group_message_direction(event, event.get_plaintext())[0]
-    # Only a new request to the bot supersedes existing wait plans.
     if direct:
-        _cancel_planner_wait(group_id)
+        _cancel_planner_wait(group_id, frozenset((event.user_id,)))
         proactive_manager.cancel_wait(group_id)
 
     prepared = await prepare_incoming_message(bot, event)
@@ -1449,7 +1456,7 @@ async def handle_single_chat(bot: Bot, event: MessageEvent, message: str,
         user_id=user_id,
         bot=bot,
         addressing=addressing,
-        directed=not group_id or _group_message_direction(event, event.get_plaintext())[0],
+        directed=direct,
     )
 
     try:
@@ -1468,13 +1475,27 @@ async def handle_single_chat(bot: Bot, event: MessageEvent, message: str,
         clear_image_context()
 
 
+async def _execute_planned_action(decision, trace, group_id, user_id) -> bool:
+    """Return whether the side effect completed the entire requested turn."""
+    result = await execute_planned_side_effect(decision)
+    trace.side_effect(result)
+    if not decision or decision.action != "poke" or decision.parts:
+        return False
+    if getattr(result, "delivery_status", None) != "sent":
+        return False
+    target = user_id if decision.poke_target_id in ("", "sender") else decision.poke_target_id
+    await memory_manager.add_message(0, "assistant", f"[已戳一戳 QQ:{target}]", group_id)
+    return True
+
+
 async def _do_handle_single_chat(bot: Bot, event: MessageEvent, message: str,
                                   images_base64: list, faces: list, user_id: int,
                                   group_id: int = None,
                                   planner_decision: Optional[PlannerDecision] = None, *,
                                   image_slots: list[str | None] | None = None, trace=None):
     """实际处理单条聊天消息的逻辑"""
-    reply_policy = select_reply_policy(decision=planner_decision)
+    direct = not group_id or _group_message_direction(event, event.get_plaintext())[0]
+    reply_policy = select_reply_policy(decision=planner_decision, implicit_followup=not direct)
     planner_decision = constrain_plan(planner_decision, reply_policy)
     sid = memory_manager._get_session_id(0 if group_id else user_id, group_id)
     trace = trace or DecisionTrace(sid, (), mode="direct")
@@ -1560,7 +1581,8 @@ async def _do_handle_single_chat(bot: Bot, event: MessageEvent, message: str,
     set_poke_context(group_id=group_id, user_id=user_id, bot=bot,
                      current_user_text=getattr(event, "get_plaintext", lambda: "")(),
                      history_request_ids=_current_source_ids([event]))
-    trace.side_effect(await execute_planned_side_effect(planner_decision))
+    if await _execute_planned_action(planner_decision, trace, group_id, user_id):
+        return
     planned_meme = await prepare_planned_meme(planner_decision)
     context_history = history
     if group_id:
@@ -1584,7 +1606,6 @@ async def _do_handle_single_chat(bot: Bot, event: MessageEvent, message: str,
         planned_meme=planned_meme,
     )
 
-    direct = not group_id or _group_message_direction(event, event.get_plaintext())[0]
     try:
         if planned_meme and is_meme_only(planner_decision):
             response_text = ""
@@ -1651,6 +1672,7 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
     if not pending_messages:
         return
     current_events = [pm.event for pm in pending_messages]
+    key = (group_id, frozenset(pm.user_id for pm in pending_messages))
     current_source_ids = _current_source_ids(current_events)
     anchors, followup_context = _followup_inputs(group_id, current_events) if not direct else ((), "")
     if not direct and not anchors:
@@ -1681,7 +1703,7 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
         remaining = config.planner_wait_max_seconds - (loop.time() - started)
         mode = "direct" if direct else "followup"
         if remaining > 0 and _wait_replans < config.planner_wait_max_replans:
-            _cancel_planner_wait(group_id)
+            _cancel_planner_wait(*key)
             async def resume():
                 try:
                     await asyncio.sleep(min(decision.wait_delay_seconds, remaining))
@@ -1691,9 +1713,8 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
                     await end_wait(f"group_{group_id}", current_source_ids, mode, decision, "cancelled")
                     raise
                 finally:
-                    if planner_wait_tasks.get(group_id) is asyncio.current_task():
-                        planner_wait_tasks.pop(group_id, None)
-            planner_wait_tasks[group_id] = asyncio.create_task(resume(), name=f"batch-wait-{group_id}")
+                    _release_planner_wait(key)
+            planner_wait_tasks[key] = asyncio.create_task(resume(), name=f"batch-wait-{group_id}")
         else:
             await end_wait(f"group_{group_id}", current_source_ids, mode, decision, "not_sent")
         return
@@ -1703,8 +1724,7 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
         return
     if not decision.should_continue:
         decision.action = "reply"
-    if planner_wait_tasks.get(group_id) is asyncio.current_task():
-        planner_wait_tasks.pop(group_id, None)
+    _release_planner_wait(key)
     if len({pm.user_id for pm in pending_messages}) > 1 and (
         decision.action == "poke" or decision.required_tool
     ):
@@ -1757,8 +1777,7 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
         user_id=primary_user_id,
         bot=bot,
         addressing=addressing,
-        directed=any(_group_message_direction(pm.event, getattr(pm.event, "get_plaintext", lambda: pm.message)())[0]
-                     for pm in pending_messages),
+        directed=direct,
     )
 
     try:
@@ -1790,9 +1809,11 @@ async def _do_handle_merged_chat(
     sid = f"group_{group_id}"
     trace = trace or DecisionTrace(sid, (), mode="direct")
     participant_count = len({pm.user_id for pm in pending_messages})
+    direct = any(pm.directed_to_bot for pm in pending_messages)
     reply_policy = select_reply_policy(
         scene="multiuser" if participant_count > 1 else "chat",
         decision=pending_messages[0].planner_decision,
+        implicit_followup=not direct,
     )
     # 构建合并后的用户消息列表
     combined_text_parts = []
@@ -1837,7 +1858,8 @@ async def _do_handle_merged_chat(
             "同批未点名消息是群聊资料。与本轮请求有明确关系的补充可以用于回答，"
             "其余内容留在背景中，不把它当成另一个交办给你的请求。"]))
 
-    trace.side_effect(await execute_planned_side_effect(planner_decision))
+    if await _execute_planned_action(planner_decision, trace, group_id, primary_user_id):
+        return
     planned_meme = await prepare_planned_meme(planner_decision)
     context_history = _drop_current_turn_from_history(
         history,
@@ -1864,7 +1886,6 @@ async def _do_handle_merged_chat(
     )
 
     event = pending_messages[0].event
-    direct = any(pm.directed_to_bot for pm in pending_messages)
     try:
         # 注：群聊图片描述已由 record_group_message 在每条消息保存时调用 describe_image
         # 写入历史；此处历史已包含描述，无需重复识别（重复会浪费 vision token + 增加延迟）。

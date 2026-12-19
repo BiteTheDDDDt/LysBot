@@ -28,7 +28,8 @@ ANSWER = {
 class OpenAIDecisionsTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.params = {
-            "instructions": "private-instructions", "context": "private-context", "options": ("reply", "wait"),
+            "instructions": "private-instructions", "context": "private-context",
+            "options": {"reply": "reply in text", "wait": "more to come"},
             "session_id": "group-test", "caller": "chat:route", "timeout": 5.0,
         }
         self.enterContext(patch.object(decisions.config, "openai_api_key", "test-credential"))
@@ -56,7 +57,8 @@ class OpenAIDecisionsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(request.content), {
             "model": "decision-test", "input": "private-context", "questions": [{
                 "type": "choice", "instructions": "private-instructions",
-                "choices": [{"value": "reply"}, {"value": "wait"}],
+                "choices": [{"value": "reply", "description": "reply in text"},
+                            {"value": "wait", "description": "more to come"}],
             }],
         })
         self.start.assert_called_once_with(
@@ -71,7 +73,9 @@ class OpenAIDecisionsTests(unittest.IsolatedAsyncioTestCase):
     async def test_disallowed_provider_invalid_choices_or_no_key_never_sent(self):
         with self.assertRaises(ValueError):
             await decisions.choose("cliproxyapi:gpt-6-luna", **self.params)
-        for options in (("reply",), ("wait", "wait"), ("reply", True), tuple(map(str, range(256)))):
+        for options in ({"reply": "speak"}, ("wait", "wait"), {"reply": "speak", "wait": True},
+                        {"reply": "speak", "wait": " "}, {"": "speak", "wait": "later"},
+                        {str(i): "test" for i in range(256)}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 await decisions.choose(SPEC, **{**self.params, "options": options})
         with patch.object(decisions.config, "openai_api_key", ""), self.assertRaises(RuntimeError):

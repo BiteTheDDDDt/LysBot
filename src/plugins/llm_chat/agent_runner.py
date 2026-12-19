@@ -323,23 +323,37 @@ class AgentRunner:
                     return True
                 url = self.sources.get(ref, {}).get("url") or value.get("url")
                 # A question link is a prefix of every answer link below it.
-                return url and url in str(answer) and re.search(re.escape(url) + r"(?![a-zA-Z0-9_/-])", str(answer))
+                return url and url in str(answer) and re.search(
+                    re.escape(url) + r"(?![a-zA-Z0-9_/%#?=&+-]|\.[a-zA-Z0-9])", str(answer)
+                )
 
             verdict = self.identity_verdict or {}
             if verdict.get("status") == "verified":
                 cited_tokens.update(verdict["evidence_ids"])
+            cutoff = time.time() - config.agent_context_ttl_seconds
+
+            def attributable(key, item):
+                # A previous page may be cited again without being fetched again.
+                if key.startswith("w:") and "context_origin_at" in item:
+                    refs = item.get("source_ids") or [key]
+                    return item["context_origin_at"] >= cutoff and all(
+                        self.sources.get(ref, {}).get("created_at", 0) >= cutoff for ref in refs
+                    )
+                return item.get("read_state") in READ_STATES
+
             self.final_answer = {
                 "answer": str(answer),
                 "model_path": self.model_path,
                 "evidence_ids": list(dict.fromkeys(
                     ref for key, value in self.evidence.items()
-                    if value.get("read_state") in READ_STATES
+                    if attributable(key, value)
                     for ref in (value.get("source_ids", [key]) if value.get("read_state") == "native_search" else [key])
                     if cited(ref, value)
                 )),
                 "read_evidence_ids": [
                     key for key, value in self.evidence.items()
                     if value.get("read_state") in READ_STATES
+                    and not (key.startswith("w:") and "context_origin_at" in value)
                 ],
                 "tool_limitations": [
                     value for value in self.outcomes.values() if value.get("status") in {"partial", "unavailable"}

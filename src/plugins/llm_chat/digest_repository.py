@@ -13,6 +13,8 @@ from .sqlite_utils import measured_write_lock, SQLITE_WRITE_RETRIES, SQLITE_WRIT
 from .model_types import Message
 from .config import config
 
+_LINE_CONTENT_LIMIT = 1200
+
 
 def authored_text(content: str) -> str:
     """Read the user's own words without quoted, forwarded or image descriptions."""
@@ -24,13 +26,31 @@ def authored_text(content: str) -> str:
     text = re.sub(r"^【群员-[^】]+】\s*", "", text)
     if text.startswith(("[引用回复]", "[合并转发]", "[合并转发预览]", "[仅分享图片", "[图片识别失败]", "[图片引用:")):
         return ""
-    return text.split("\n[图片引用:", 1)[0].strip()
+    text = text.split("\n[图片引用:", 1)[0].strip()
+    # Older rows predate the explicit has_authored_text flag.
+    if text in {"[未附文字]", "[图片下载失败]", "[收到图片，等待识别]", "[图片暂未识别：后台繁忙]",
+                "[收到合并转发，等待展开]", "[引用消息，等待展开]", "[收到提及消息]", "[收到QQ表情]"}:
+        return ""
+    return text
+
+
+def _digest_content(role, content, has_text):
+    """Reserve room for the speaker's caption before trimming quotes or observations."""
+    own = authored_text(content) if role == "user" and has_text != 0 else ""
+    if own and len(content) > _LINE_CONTENT_LIMIT:
+        marker = "…\n[当前消息]\n"
+        room = _LINE_CONTENT_LIMIT - len(marker) - len(own)
+        if room > 0 and content.rfind(own) > room:
+            return content[:room] + marker + own, False
+        return own[:_LINE_CONTENT_LIMIT], False
+    return content[:_LINE_CONTENT_LIMIT], role == "user" and not own
 
 
 def digest_line(message: Message) -> str:
     """The exact line counted by the sampler and presented to the briefing model."""
+    role = "背景（无本人正文）" if getattr(message, "is_reference", False) else message.role
     return (f"#{getattr(message, 'source_id', None) or '-'} [{message.timestamp}] "
-            f"{message.role}[user_id={message.sender_id or '-'}, name={message.name or '-'}]: {message.content}")
+            f"{role}[user_id={message.sender_id or '-'}, name={message.name or '-'}]: {message.content}")
 
 
 class DigestRepository:
@@ -55,15 +75,17 @@ class DigestRepository:
         buckets = defaultdict(deque)
         buffered = defaultdict(int)
         async with db.execute(
-            f"SELECT id,role,name,sender_id,substr(content,1,1200),timestamp FROM messages_detail "
+            f"SELECT id,role,name,sender_id,content,timestamp,json_extract(interaction_json,'$.has_authored_text') "
+            f"FROM messages_detail "
             f"WHERE {where} ORDER BY timestamp,id", params
         ) as cursor:
-            async for source_id, role, name, sender_id, content, timestamp in cursor:
+            async for source_id, role, name, sender_id, content, timestamp, has_text in cursor:
                 hour = (datetime.fromisoformat(timestamp) - start) // timedelta(hours=1)
                 if buffered[hour] >= remaining:
                     continue
+                content, background = _digest_content(role, content, has_text)
                 msg = Message(role=role, name=name, sender_id=sender_id, content=content,
-                              timestamp=timestamp, source_id=source_id)
+                              timestamp=timestamp, source_id=source_id, is_reference=background)
                 size = len(digest_line(msg)) + 1
                 if size <= remaining:
                     buckets[hour].append((size, msg))

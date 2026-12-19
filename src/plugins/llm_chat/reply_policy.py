@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 
 REPLY_MODE_GUIDANCE = """reply_mode 为 tiny（极短反应）、sentence（简短，默认）或 detailed（展开），按用户本轮实际需要选择，可修正前面的参与规划。
 惊讶、接梗、轻微吐槽、确认或收尾，只需一个反应时选 tiny：一个词或两个短词组合即可，不必组成完整句子，不带标点符号，说完就停，不补解释；避免无意义地高频附和。
-日常接梗、感想、确认、简单事实问答和局部追问选 sentence，通常一句自然短话。简单问题只回答问到的那一点，追问只补缺口。
+有新观点、具体笑点或事实要说再用 sentence，通常一句自然短话。简单问题只回答问到的那一点，追问只补缺口。
 用户需要调查、比较、介绍、操作步骤或深入解释，确实需要展开时选 detailed；问“为什么”不自动意味着长文，能简短解释就简短。检索多、输入长、之前回答长不意味着这轮也要长。
 详细回复尽量在500个字符内，复杂调查可超过。按 parts 发一到两条，分条不增加总篇幅。"""
 
@@ -97,6 +97,7 @@ def current_request_text(event, fallback: str = "") -> str:
 
 def select_reply_policy(
     *, scene: str = "chat", decision: Optional["PlannerDecision"] = None,
+    implicit_followup: bool = False,
 ) -> ReplyPolicy:
     tiny = bool(decision and decision.reply_mode == "tiny")
     if scene in {"proactive", "poke", "media_followup"}:
@@ -109,11 +110,12 @@ def select_reply_policy(
         base = DETAILED_REPLY if decision and decision.reply_mode == "detailed" else SHORT_REPLY
         policy = replace(base, scene=scene, tiny=tiny)
     if not decision:
-        return policy
+        return replace(policy, implicit_followup=implicit_followup)
     return replace(
         policy,
         addressing=decision.addressing,
-        implicit_followup=decision.followup_anchor is not None,
+        # Several eligible threads may exist before a specific one is identified.
+        implicit_followup=implicit_followup or decision.followup_anchor is not None,
         followup_anchor=decision.followup_anchor,
         text_before_media=bool(decision.required_tool and decision.parts[0].type == "text"),
         text_only=bool(decision.parts) and decision.text_part_count == len(decision.parts) and not decision.media_unavailable,

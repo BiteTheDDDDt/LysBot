@@ -11,7 +11,7 @@ from .network_retry import ResponseError
 from .providers import PROVIDERS, get_provider_proxy, parse_spec
 
 
-def _read_choice(payload: dict, options: tuple[str, ...]) -> tuple[str, float]:
+def _read_choice(payload: dict, options: dict[str, str]) -> tuple[str, float]:
     answers = payload.get("answers")
     if payload.get("error") or not isinstance(answers, list) or len(answers) != 1 or not isinstance(answers[0], dict):
         raise RuntimeError("Decisions returned invalid answers")
@@ -29,7 +29,7 @@ def _read_choice(payload: dict, options: tuple[str, ...]) -> tuple[str, float]:
 
 
 async def choose(
-    spec: str, *, instructions: str, context: str, options: tuple[str, ...],
+    spec: str, *, instructions: str, context: str, options: dict[str, str],
     session_id: str, caller: str, timeout: float,
 ) -> tuple[str, float]:
     """Ask exactly one question. The planner owns cooldown and fallback."""
@@ -37,10 +37,10 @@ async def choose(
     if provider != "openai":
         raise ValueError("Decisions requires the openai provider")
     if (
-        not 2 <= len(options) <= 255 or not all(isinstance(o, str) and o for o in options)
-        or len(set(options)) != len(options)
+        not isinstance(options, dict) or not 2 <= len(options) <= 255
+        or not all(isinstance(s, str) and s.strip() for pair in options.items() for s in pair)
     ):
-        raise ValueError("Decisions requires 2 to 255 distinct nonempty string choices")
+        raise ValueError("Decisions requires 2 to 255 distinct choices with descriptions")
     if not math.isfinite(timeout) or timeout <= 0:
         raise TimeoutError("No time left for Decisions")
     settings = PROVIDERS[provider]
@@ -55,7 +55,7 @@ async def choose(
         "questions": [{
             "type": "choice",
             "instructions": instructions,
-            "choices": [{"value": option} for option in options],
+            "choices": [{"value": key, "description": meaning} for key, meaning in options.items()],
         }],
     }
     call = start_call(role="planner", model=spec, messages=[], caller=f"{caller}:decision", session_id=session_id)

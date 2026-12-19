@@ -348,7 +348,7 @@ class TurnReliabilityTests(unittest.IsolatedAsyncioTestCase):
         from src.plugins.llm_chat import chat
         group = 72408
         waiting = asyncio.create_task(asyncio.sleep(30))
-        chat.planner_wait_tasks[group] = waiting
+        chat.planner_wait_tasks[group, frozenset({42})] = waiting
         with conversation.session_scope(f"group_{group}"):
             chat.pause_group_replies(group)
             with self.assertRaises(conversation.TurnSuperseded):

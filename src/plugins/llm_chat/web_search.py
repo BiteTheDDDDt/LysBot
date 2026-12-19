@@ -13,6 +13,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlparse
 
+from .diagnostics import MissingSearchSources, api_failure
 from .memory_index import digest, encode
 from .retrieval import cursor_encode, cursor_offset, failure, result
 
@@ -110,6 +111,34 @@ def register_user_links(run, text):
             register_url(run, url.rstrip("。，；！？、”’》】"), input_url=True)
         except ValueError:
             pass
+
+
+def _source_items(run, payload, domains, limit):
+    """Limit the displayed catalog, not the citations of a complete answer."""
+    items, cited = [], []
+    incomplete = payload.get("incomplete_citations", False)
+    has_citations = any(row.get("cited") for row in payload["sources"])
+    count = 0
+    for raw in sorted(payload["sources"], key=lambda row: not row.get("cited")):
+        host = (urlparse(raw["url"]).hostname or "").lower()
+        if domains and not any(host == d.lower() or host.endswith("." + d.lower()) for d in domains):
+            # A provider that gives no citation metadata cannot disambiguate a mixed result.
+            incomplete |= not has_citations or raw.get("cited") is not False
+            continue
+        count += 1
+        if count > limit and not raw.get("cited"):
+            continue
+        key = register_url(run, raw["url"], title=raw["title"], published_at=raw.get("published_at") or None)
+        if raw.get("cited"):
+            cited.append(key)
+        if count <= limit:
+            items.append({
+                "id": key, "kind": "web", "url": raw["url"], "title": raw["title"],
+                "excerpt": raw.get("excerpt") or raw["title"], "published_at": raw.get("published_at") or None,
+                "source_ids": [key], "provenance": "search_provider", "read_state": "search_snippet",
+                "cited": raw.get("cited"),
+            })
+    return items, cited, incomplete, count > limit
 
 
 async def search(query: str, *, domains=None, freshness_days=None, limit=8, image_refs=None, find_images=False):
@@ -213,37 +242,22 @@ async def search(query: str, *, domains=None, freshness_days=None, limit=8, imag
             )
             run.search_retry_at.pop(spec, None)
             if not payload["sources"]:
-                raise RuntimeError("provider_returned_no_verifiable_sources")
-            items = []
-            for raw in payload["sources"]:
-                host = (urlparse(raw["url"]).hostname or "").lower()
-                if domains and not any(host == d.lower() or host.endswith("." + d.lower()) for d in domains):
-                    continue
-                source_id = register_url(
-                    run, raw["url"], title=raw["title"], published_at=raw.get("published_at") or None
-                )
-                items.append(
-                    {
-                        "id": source_id,
-                        "kind": "web",
-                        "url": raw["url"],
-                        "title": raw["title"],
-                        "excerpt": raw.get("excerpt") or raw["title"],
-                        "published_at": raw.get("published_at") or None,
-                        "source_ids": [source_id],
-                        "provenance": "search_provider",
-                        "read_state": "search_snippet",
-                    }
-                )
-                if len(items) >= limit:
-                    break
-            # Preserve the native search answer with its source references.
+                raise MissingSearchSources("provider_returned_no_verifiable_sources")
+            items, refs, incomplete, truncated = _source_items(run, payload, domains, limit)
             warnings = ["publication_dates_not_independently_verified"] if freshness_days else []
             if freshness_days and payload.get("effective_freshness_days") is None:
                 warnings.append("freshness_is_prompt_only")
+            summary = payload.get("content")
+            if incomplete:
+                # An answer may use several citations for one claim. A remaining page
+                # cannot vouch for the claims whose actual citations were removed.
+                warnings.append("summary_withheld_missing_citations")
+            elif summary and not refs and not find_images:
+                warnings.append("summary_has_no_explicit_citations")
             response = result(
                 "partial" if warnings else ("ok" if items else "empty"),
                 items,
+                truncated=truncated,
                 effective_scope={"session_id": run.session_id, "run_id": run.id},
                 effective_filters={
                     "domains": domains,
@@ -255,24 +269,27 @@ async def search(query: str, *, domains=None, freshness_days=None, limit=8, imag
             response["searched_at"] = datetime.now(timezone(timedelta(hours=8))).isoformat()
             if image_refs:
                 response["input_image_refs"] = image_refs
-            summary = payload.get("content")
-            if items and isinstance(summary, str) and summary.strip():
+            if not incomplete and items and isinstance(summary, str) and summary.strip():
                 response["search_summary"] = {
                     "content": summary.strip()[:4000],
                     "provenance": "native_search_answer",
-                    "read_state": "search_summary",
-                    "related_source_ids": [item["id"] for item in items],
+                    "read_state": "search_summary" if refs else "unverified_summary",
+                    "related_source_ids": refs,
                     "query": query,
                     "searched_at": response["searched_at"],
                     "truncated": len(summary.strip()) > 4000,
                 }
+                if len(refs) > limit:
+                    # The planner may quote these links, but they are not user-supplied read_web inputs.
+                    response["search_summary"]["additional_citations"] = [
+                        {"id": key, "url": run.sources[key]["url"]} for key in refs[limit:]
+                    ]
                 if image_refs:
                     response["search_summary"]["input_image_refs"] = image_refs
             return response
         except asyncio.CancelledError:
             raise
         except Exception as error:  # noqa: BLE001 -- isolated external search backend with explicit failure output.
-            from .diagnostics import api_failure
             detail = api_failure(error, operation=spec)
             # native_search has already applied the common network retry policy.
             delay = retry_delay(error)
@@ -286,6 +303,10 @@ async def search(query: str, *, domains=None, freshness_days=None, limit=8, imag
             ):
                 # Credentials failing on GPT must not disable a healthy Qwen fallback.
                 _search_pause_until[provider] = time.monotonic() + 600
+    missing = next((e for e in errors if e["code"] == "no_verifiable_sources"), None)
+    if missing:
+        return result("partial", error={k: missing[k] for k in ("code", "message", "retryable")},
+                      backend_errors=errors)
     payload = failure("search_backends_unavailable", retryable=any(e["retryable"] for e in errors))
     payload["backend_errors"] = errors
     if any(e.get("retry_after_seconds") for e in errors):

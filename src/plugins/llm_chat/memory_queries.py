@@ -2,6 +2,8 @@
 from typing import Awaitable, Callable, List, Optional
 import aiosqlite
 
+from .memory_changes import supported_sql
+
 
 class MemoryQueries:
     def __init__(self, get_db: Callable[[], Awaitable[aiosqlite.Connection]]):
@@ -165,6 +167,7 @@ class MemoryQueries:
             if until:
                 sql.append("AND created_at <= ?")
                 params.append(until)
+            sql.append("AND " + supported_sql("summaries"))
             order = "ASC" if normalized_sort == "oldest" else "DESC"
             sql.append(f"ORDER BY created_at {order}, id {order} LIMIT ?")
             params.append(max(safe_limit * 3, 30) if normalized_sort == "relevance" else safe_limit)
@@ -200,6 +203,7 @@ class MemoryQueries:
             if until:
                 sql.append("AND created_at <= ?")
                 params.append(until)
+            sql.append("AND " + supported_sql("important_info"))
             order = "ASC" if normalized_sort == "oldest" else "DESC"
             sql.append(f"ORDER BY created_at {order}, id {order} LIMIT ?")
             params.append(max(safe_limit * 3, 30) if normalized_sort == "relevance" else safe_limit)

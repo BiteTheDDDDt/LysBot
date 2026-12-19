@@ -349,7 +349,7 @@ class MemoryIndex:
             db.execute("UPDATE memory_index_jobs SET lease_until=0")
 
     def _prepare_vectors(self):
-        with connect(self.path, vectors=True) as db:
+        with connect(self.path, vectors=True, operation="memory_index._prepare_vectors") as db:
             db.execute(f"""CREATE VIRTUAL TABLE IF NOT EXISTS memory_vec_{self.version} USING vec0(
                 item_id INTEGER PRIMARY KEY, embedding float[{int(self.settings["dimension"])}] distance_metric=cosine,
                 session_id TEXT PARTITION KEY, +content_hash TEXT)""")
@@ -585,7 +585,7 @@ class MemoryIndex:
             ]
 
     def _commit_vectors(self, rows: list[dict], vectors: list[bytes]):
-        with connect(self.path, vectors=True) as db:
+        with connect(self.path, vectors=True, operation="memory_index._commit_vectors") as db:
             db.execute("BEGIN IMMEDIATE")
             for row, vector in zip(rows, vectors):
                 current = db.execute(
@@ -670,7 +670,7 @@ class MemoryIndex:
             self._last_cache_sweep = time.time()
         if not pending or not self.vector_available:
             return
-        with connect(self.path, vectors=True) as db:
+        with connect(self.path, vectors=True, operation="memory_index._purge_vectors") as db:
             tables = _vector_tables(db)
             for row in pending:
                 sid = row[0].split(":", 1)[1]

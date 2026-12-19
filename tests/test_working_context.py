@@ -565,6 +565,72 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r.evidence["w:old"]["read_state"], "recovered_lead")
         self.assertNotIn("body", r.sources["w:old"])
         self.assertEqual(note["sources"][0]["freshness"], "previous_turn_not_refetched")
+        self.assertEqual(note["sources"][0]["retrieved_at"], state["sources"]["w:old"]["created_at"])
+        await r.finish("complete", "https://example.org/article.pdf")
+        self.assertFalse(r.final_answer["evidence_ids"])
+        await r.finish("complete", "https://example.org/article")
+        self.assertEqual(r.final_answer["evidence_ids"], ["w:old"])
+        self.assertFalse(r.final_answer["read_evidence_ids"])
+        r.sources["w:old"]["created_at"] -= config.agent_context_ttl_seconds + 1
+        await r.finish("complete", "https://example.org/article")
+        self.assertFalse(r.final_answer["evidence_ids"])
+
+    async def test_reopen_last_read_page_and_continue_from_visible_boundary(self):
+        from src.plugins.llm_chat import memory, tools
+        from src.plugins.llm_chat.model_types import current_session_id
+
+        self.enterContext(patch.object(memory, "memory_manager", self.manager))
+        self.addCleanup(current_session_id.reset, current_session_id.set("group_7"))
+        text = "原约周日" + "甲" * 11996 + "最后改周五" + "乙" * 895 + "记得带伞"
+        msg = await self.manager.add_message(101, "user", text, 7)
+        ref = f"h:0:messages:{msg.source_id}"
+        run = self.runner()
+        self.addCleanup(agent_runner.current_run.reset, agent_runner.current_run.set(run))
+        args = {"ids": [ref]}
+        page = json.loads(await run.execute("read_history", json.dumps(args), tools.execute_tool))
+        args["cursor"] = page["next_cursor"]
+        await run.execute("read_history", json.dumps(args), tools.execute_tool)
+        await run.finish("complete", "周五 " + ref)
+        fresh = self.runner()
+        await restore_context(fresh)
+        note = await expand_context(fresh, run.id)
+        source, = note["sources"]
+        self.assertTrue(source["excerpt"].startswith("最后改周五"))
+        self.assertEqual(source["location"], {"start": 12000, "end": 12900})
+        self.assertEqual(fresh.evidence[ref]["location"], source["location"])
+        self.assertTrue(source["truncated"])
+        more = json.loads(await tools.read_history(ids=[ref], cursor=source["next_cursor"]))
+        self.assertEqual(more["items"][0]["excerpt"], "记得带伞")
+        await self.db.execute("UPDATE messages_detail SET content=? WHERE id=?", ("改" + text[1:], msg.source_id))
+        await self.db.commit()
+        after = self.runner()
+        await restore_context(after)
+        self.assertFalse((await expand_context(after, run.id))["sources"])
+
+    async def test_inspect_prioritizes_the_one_cited_result_across_ten_answers(self):
+        from src.plugins.llm_chat import tools
+        from src.plugins.llm_chat.web_search import register_url
+
+        run = self.runner()
+        for i in range(10):
+            ref = register_url(run, f"https://www.zhihu.com/question/1/answer/{i}")
+            run.evidence[ref] = {"id": ref, "provenance": "zhihu", "read_state": "community_summary",
+                                 "excerpt": "观点" + str(i) + "证" * 500}
+        cited = max(run.evidence)
+        url = run.sources[cited]["url"]
+        await run.finish("complete", url)
+        fresh = self.runner()
+        self.addCleanup(agent_runner.current_run.reset, agent_runner.current_run.set(fresh))
+        await restore_context(fresh)
+        payload = json.loads(await tools.inspect_memory(run_id=run.id))
+        self.assertEqual(payload["cited_evidence_ids"], [cited])
+        self.assertEqual(payload["research"]["sources"][0]["url"], url)
+        self.assertTrue(payload["research"]["sources_truncated"])
+        self.assertEqual(len(payload["research"]["sources"]), 8)
+        with patch.object(config, "agent_context_carry_chars", 540):
+            compact = await expand_context(fresh, run.id)
+            self.assertEqual(compact["sources"][0]["url"], url)
+            self.assertTrue(compact["sources"][0]["truncated"])
 
     async def test_community_detail_survives_but_note_token_never_leaves_the_run(self):
         import os
@@ -596,6 +662,9 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(note["sources"][0]["excerpt"], "带两把伞")
             self.assertEqual(note["sources"][0]["author"], "舟")
             self.assertNotIn("expand", note["sources"][0])
+            await fresh.finish("complete", item["url"])
+            self.assertEqual(fresh.final_answer["evidence_ids"], [sid])
+            self.assertFalse(fresh.final_answer["read_evidence_ids"])
             denied = await fresh.execute("read_community", args, tools.execute_tool)
             self.assertEqual(json.loads(denied)["status"], "invalid_arguments")
             read.assert_awaited_once_with("http://xhs:18060", handle, True)
@@ -696,6 +765,32 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         await expand_context(expired, run.id)
         self.assertNotIn(first, expired.evidence)
         self.assertNotIn(answer_id, expired.evidence)
+
+    async def test_followup_prioritizes_native_answer_for_url_beyond_display_limit(self):
+        from src.plugins.llm_chat import native_search, tools
+
+        run = self.runner()
+        self.addCleanup(agent_runner.current_run.reset, agent_runner.current_run.set(run))
+        for i in range(9):
+            payload = {"content": f"答案{i}", "sources": [
+                {"url": f"https://example.org/{i}/{k}", "title": f"页{k}", "cited": k < 2} for k in range(3)
+            ]}
+            with patch.object(native_search, "native_search", return_value=payload):
+                await run.execute("search_web", json.dumps({"query": str(i), "limit": 1}), tools.execute_tool)
+        answer = max(k for k in run.evidence if k.startswith("w:answer:"))
+        first, second = run.evidence[answer]["source_ids"]
+        self.assertNotIn(second, run.evidence)
+        url = run.sources[second]["url"]
+        await run.finish("complete", url)
+        self.assertEqual(run.final_answer["evidence_ids"], [second])
+        fresh = self.runner()
+        await restore_context(fresh)
+        note = await expand_context(fresh, run.id)
+        self.assertEqual(note["sources"][0]["id"], answer)
+        self.assertEqual([s["id"] for s in note["sources"][0]["related_sources"]], [first, second])
+        await fresh.finish("complete", url)
+        self.assertEqual(fresh.final_answer["evidence_ids"], [second])
+        self.assertFalse(fresh.final_answer["read_evidence_ids"])
 
     async def test_two_searches_share_url_without_overwriting_answers_or_citations(self):
         from unittest.mock import AsyncMock

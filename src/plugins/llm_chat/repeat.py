@@ -48,9 +48,15 @@ class RepeatManager:
         if len(wave.speakers) < MIN_SPEAKERS:
             return False
 
-        # Consume the wave even during cooldown or if the planner stays silent.
-        wave.checked = True
-        return now >= self._group_cooldown_until.get(group_id, 0)
+        if now < self._group_cooldown_until.get(group_id, 0):
+            wave.checked = True
+            return False
+        return True
+
+    def mark_checked(self, group_id: int, text: str) -> None:
+        """Commit only after the background turn has acquired the group lock."""
+        if wave := self._waves.get((group_id, text.strip())):
+            wave.checked = True
 
     def mark_attempted(self, group_id: int) -> None:
         self._group_cooldown_until[group_id] = monotonic() + COOLDOWN_SECONDS

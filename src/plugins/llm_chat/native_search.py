@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 import httpx
 
 from .config import config
-from .diagnostics import provider_error_code
+from .diagnostics import MissingSearchSources, provider_error_code
 from .execution import ExecutionPolicy, execution_scope
 from .llm_logger import finish_call, native_usage, start_call
 from .news_sources import publication_date
@@ -59,8 +59,12 @@ def parse_search_response(response: dict) -> dict:
         raise RuntimeError("Responses returned no completed web_search_call")
     by_url = {}
 
-    def add(raw):
+    incomplete_citations = False
+
+    def add(raw, *, cited=False):
+        nonlocal incomplete_citations
         if not isinstance(raw, dict) or not (url := _public_url(raw.get("url"))):
+            incomplete_citations |= cited
             return
         host = urlparse(url).hostname
         title = str(raw.get("title") or "").strip()[:500]
@@ -79,12 +83,15 @@ def parse_search_response(response: dict) -> dict:
             by_url[url] = {
                 "index": len(by_url) + 1,
                 "url": url,
+                "cited": cited,
                 "title": title or host,
                 "site_name": host,
                 "published_at": published,
                 "date_evidence": "search_provider" if published else "",
                 "excerpt": excerpt,  # Only provider fields, never dates inferred from generated prose.
             }
+        elif cited:
+            incomplete_citations = True
 
     # Prefer the answer's actual citations to the (often much larger) list of
     # consulted pages, before applying either the catalog or caller's limit.
@@ -100,15 +107,16 @@ def parse_search_response(response: dict) -> dict:
             texts.append(str(part.get("text") or ""))
             for annotation in part.get("annotations") or []:
                 if isinstance(annotation, dict) and annotation.get("type") == "url_citation":
-                    add(annotation)
+                    add(annotation, cited=True)
     for item in searches:
         for raw in (item.get("action") or {}).get("sources") or []:
             add(raw)
     if not by_url:
-        raise RuntimeError("Responses search returned no verifiable sources")
+        raise MissingSearchSources("Responses search returned no verifiable sources")
     return {
         "content": "\n".join(texts),
         "sources": list(by_url.values()),
+        "incomplete_citations": incomplete_citations,
         "usage": native_usage(response.get("usage")),
         # Responses has domain filtering, but no hard publication-date filter.
         "effective_freshness_days": None,

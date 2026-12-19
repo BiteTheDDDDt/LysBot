@@ -96,6 +96,20 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         ) as cursor:
             return json.loads((await cursor.fetchone())[0])
 
+    async def test_authored_text_survives_image_enrichment_and_decision_updates(self):
+        image = MessageSegment.image(self.image_url)
+        for mid, (content, authored) in enumerate((
+            (MessageSegment.at(999) + "  ", False),
+            (image, False),
+            (image + "这张是什么", True),
+            (MessageSegment.at(999) + "问个问题", True),
+        ), 1):
+            event = self.event(content, message_id=mid)
+            await self.spawn_record(event)
+            await self.manager.record_decision(self.session_id, [event._llm_memory_source_id],
+                                               {"mode": "direct", "delivery": "silent"})
+            self.assertEqual((await self.interaction_for(event))["has_authored_text"], authored)
+
     async def test_repeat_counter_only_sees_ordinary_plain_text(self):
         with patch.object(chat.repeat_manager, "is_candidate", return_value=False) as candidate:
             for i, (content, direct) in enumerate((
@@ -143,6 +157,42 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
                          ("repeat", "sent", [-77]))
         self.assertEqual(sum(row[1] == "好耶" for row in await self.rows()), 1)
 
+    async def test_busy_session_does_not_consume_unjudged_repeat(self):
+        from src.plugins.llm_chat import planner, proactive, repeat
+
+        manager, detector = proactive.ProactiveManager(), repeat.RepeatManager()
+        self.bot.self_id = "999"
+        self.bot.send_group_msg = AsyncMock(return_value={"message_id": -77})
+
+        def say(uid):
+            event = self.event("好耶", message_id=uid, direct=False)
+            event.user_id = event.sender.user_id = uid
+            return self.spawn_record(event)
+
+        @conversation.serialized_turn(lambda: self.session_id)
+        async def busy_turn():
+            await say(102)
+            await say(103)
+
+        with (
+            patch.object(chat.config, "enable_group_repeat", True),
+            patch.object(chat.config, "enable_proactive", True),
+            patch.object(chat, "proactive_manager", manager),
+            patch.object(chat, "repeat_manager", detector),
+            patch.object(proactive, "repeat_manager", detector),
+            patch.object(proactive, "memory_manager", self.manager),
+            patch.object(proactive, "plan_chat_action", AsyncMock(return_value=planner.PlannerDecision(action="silent"))) as normal,
+            patch.object(proactive, "plan_repeat", AsyncMock(return_value=planner.PlannerDecision(action="repeat"))) as plan,
+        ):
+            await say(101)
+            await busy_turn()
+            plan.assert_not_awaited()
+            await say(104)
+            await say(105)
+        normal.assert_awaited_once()
+        plan.assert_awaited_once()
+        self.bot.send_group_msg.assert_awaited_once()
+
     def adapted_group_event(self, mid, content):
         event = GroupMessageEvent(
             time=1792202400 + mid, self_id=int(self.bot.self_id), post_type="message", message_type="group",
@@ -182,6 +232,7 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("未附文字", plan.await_args.args[0][0].content)
                     meta = await self.interaction_for(event)
                     self.assertTrue(meta["directed_to_bot"] and meta["mentioned_bot"])
+                    self.assertFalse(meta["has_authored_text"])
                     self.assertEqual(meta["mentioned_user_ids"], mentions)
                     self.assertEqual((meta["decision"]["mode"], meta["decision"]["delivery"]), ("direct", "silent"))
         self.bot.send.assert_not_awaited()
@@ -264,7 +315,7 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
             await self.spawn_record(event)
             batch = [chat.PendingMessage(123, "成员", "等一下", event)]
             await chat.handle_merged_chat(self.bot, self.group_id, batch)
-            worker = chat.planner_wait_tasks[self.group_id]
+            worker = chat.planner_wait_tasks[self.group_id, frozenset({event.user_id})]
             self.assertEqual((await self.interaction_for(event))["decision"]["delivery"], "waiting")
             chat._cancel_planner_wait(self.group_id)
             await asyncio.gather(worker, return_exceptions=True)

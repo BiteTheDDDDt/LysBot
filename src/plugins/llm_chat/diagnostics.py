@@ -18,6 +18,10 @@ _REQUEST_PARAMS = {
 _SECRET = re.compile(r"(?i)\b(?:sk-[\w-]{12,}|bearer\s+[a-z0-9._~+/=-]+)", re.ASCII)
 
 
+class MissingSearchSources(RuntimeError):
+    """The search completed but supplied no usable source metadata."""
+
+
 def redact_credentials(text: str) -> str:
     return _SECRET.sub("[REDACTED]", text)
 
@@ -55,6 +59,10 @@ def api_failure(error, *, operation):
         match = re.search(r"(?:error code:|http)\s*(\d{3})", text)
         status = int(match[1]) if match else None
     code, reason, retryable = "request_failed", "请求失败，未取得有效结果", False
+    if any(isinstance(item, MissingSearchSources) for item in chain):
+        return {"operation": operation, "code": "no_verifiable_sources",
+                "message": "搜索已返回，但缺少可核实来源。可调整查询或换个来源。",
+                "http_status": status, "retryable": False, "observed_at": time.time()}
     if any(getattr(item, "code", None) == "tts_content_filtered" for item in chain):
         return {"operation": operation, "code": "tts_content_filtered", "message": "语音服务拦截了这段音频生成",
                 "http_status": status, "retryable": False, "observed_at": time.time()}

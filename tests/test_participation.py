@@ -31,11 +31,17 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
         self.router = ParticipationRouter()
         self.request = ActionRequest(
             "full prompt", ("silent", "reply"), "group_7", "planner:proactive",
-            ChoiceQuestion("instructions", "sample text", ("silent", "plan")),
+            ChoiceQuestion("instructions", "sample text", {"silent": "listen", "plan": "defer"}),
         )
 
     async def route(self):
         return await self.router.decide(self.request, self.planner)
+
+    async def test_disallowed_action_cannot_skip_full_planning(self):
+        for choice in ("reply", "tiny", "repeat", "poke", "silent "):
+            self.native.return_value = (choice, 1.0)
+            self.assertEqual((await self.route())["reply_mode"], "detailed")
+        self.assertEqual(self.full.await_count, 5)
 
     async def test_ordinary_llm_can_serve_the_same_contract_without_decisions(self):
         alternative = SimpleNamespace(chat=AsyncMock(return_value='{"action":"silent"}'))

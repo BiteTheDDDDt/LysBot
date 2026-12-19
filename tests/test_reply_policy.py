@@ -8,7 +8,7 @@ import nonebot
 
 nonebot.init()
 
-from src.plugins.llm_chat import chat, context_builder, events, proactive, tools
+from src.plugins.llm_chat import chat, context_builder, events, followups, proactive, tools
 from src.plugins.llm_chat.config import PERSONA_PROMPT, SYSTEM_PROMPT
 from src.plugins.llm_chat.models import Message
 from src.plugins.llm_chat.planner import PlannerDecision, ReplyPart
@@ -354,8 +354,11 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
             await events._handle_poke_chat(bot, 42, 99)
         payload = bot.send_group_msg.await_args.kwargs["message"]
         self.assertEqual(payload, "痒啦")
+        self.assertEqual(followups.active(99).answer, "痒啦")
+        self.assertIsNotNone(followups.quoted_anchor(99, 101))
 
     def tearDown(self):
+        followups.windows.pop(99, None)
         tools.clear_poke_context()
         tools.clear_meme_context()
         tools.clear_voice_context()

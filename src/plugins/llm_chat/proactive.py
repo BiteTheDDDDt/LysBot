@@ -365,6 +365,7 @@ class ProactiveManager:
         # A wave lasts a minute. Never spend or reset the ordinary 30-minute
         # planning interval or advance the unread cursor for a repeat decision.
         if repeat_candidate:
+            repeat_manager.mark_checked(group_id, repeat_candidate)
             return await self._try_repeat(bot, group_id, repeat_candidate, trace)
         if not _deferred and self.is_on_planner_cooldown(group_id):
             trace.skip("主动判断冷却中")

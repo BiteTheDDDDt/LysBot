@@ -141,6 +141,7 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_daily_briefings_group_time "
         "ON daily_briefings(group_id, published_at DESC)"
     )
-    from .memory_index import install_schema
+    from .memory_index import digest, install_schema
+    await db.create_function("memory_digest", 1, digest, deterministic=True)
     await install_schema(db)
     await db.commit()

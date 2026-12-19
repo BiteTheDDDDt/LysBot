@@ -86,7 +86,7 @@ def _claim_briefing_attempt(db_path: Path, group_id: int, target_date: date, now
 
 def _member_own_text(message) -> str:
     """Only authored text can support a daily member card, not quoted/image observations."""
-    if message.role != "user" or getattr(message, "is_thinking", False):
+    if message.role != "user" or getattr(message, "is_thinking", False) or getattr(message, "is_reference", False):
         return ""
     return authored_text(message.content)
 
@@ -542,7 +542,8 @@ async def _send_daily_briefing_impl(
         return
 
     effective_now = now or datetime.now()
-    target_date = run_for_date or effective_now.date()
+    # A late cron tick can still be inside its grace period after midnight.
+    target_date = run_for_date or latest_briefing_schedule_slot(effective_now).date()
     logger.info(f"[每日简报] 开始生成每日简报: date={target_date}, reason={reason}")
     bots = get_bots()
     if not bots:

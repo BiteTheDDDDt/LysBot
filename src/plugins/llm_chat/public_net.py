@@ -11,6 +11,7 @@ import asyncio
 import ipaddress
 import socket
 from contextlib import AsyncExitStack
+from time import monotonic
 from typing import Callable
 from urllib.parse import urlparse
 
@@ -19,6 +20,7 @@ import httpx
 FAKE_IP_RANGE = ipaddress.ip_network("198.18.0.0/15")
 DOH_ENDPOINT = "https://dns.google/resolve"
 ALLOWED_PORTS = {None, 80, 443}
+_doh_answers: dict[str, tuple[float, tuple[str, ...]]] = {}
 
 
 def _check_url(url: str) -> tuple[str, str, int]:
@@ -42,6 +44,11 @@ async def _resolve_host(host, port, client, on_stage):
         raise ValueError("non_public_address")
     # Only the known Fake-IP range takes this path. Never allow that range as a
     # destination: resolve the hostname independently and connect to the real IP.
+    shared = client is None
+    if shared and (cached := _doh_answers.get(host)) and cached[0] > monotonic():
+        if on_stage:
+            on_stage("doh_cache")
+        return list(cached[1])
     if on_stage:
         on_stage("doh")
     async with AsyncExitStack() as stack:
@@ -53,10 +60,18 @@ async def _resolve_host(host, port, client, on_stage):
         response = await client.get(DOH_ENDPOINT, params={"name": host, "type": "A"}, follow_redirects=False)
     response.raise_for_status()
     data = response.json()
-    addresses = [ipaddress.ip_address(item["data"]) for item in data.get("Answer", []) if item.get("type") == 1]
+    answers = data.get("Answer", [])
+    addresses = [ipaddress.ip_address(item["data"]) for item in answers if item.get("type") == 1]
     if data.get("Status") != 0 or not addresses or not all(address.is_global for address in addresses):
         raise ValueError("no_public_dns_answer")
-    return list(dict.fromkeys(map(str, addresses)))
+    result = list(dict.fromkeys(map(str, addresses)))
+    # Include aliases when deciding expiry. Never cache errors or missing TTLs.
+    ttls = [item.get("TTL") for item in answers]
+    if shared and all(type(ttl) is int and ttl > 0 for ttl in ttls):
+        if len(_doh_answers) >= 128 and host not in _doh_answers:
+            _doh_answers.pop(next(iter(_doh_answers)))
+        _doh_answers[host] = monotonic() + min(60, min(ttls)), tuple(result)
+    return result
 
 
 class _Lookup:
@@ -79,7 +94,7 @@ _lookups: dict[tuple, _Lookup] = {}
 
 
 async def _public_addresses(url: str, client=None, *, on_stage=None) -> list[str]:
-    """Validate every URL. Share only concurrent downloads, never a cached answer."""
+    """Validate every URL and always recheck system DNS before reusing a public DoH answer."""
     _, host, port = _check_url(url)
     try:
         literal = ipaddress.ip_address(host)

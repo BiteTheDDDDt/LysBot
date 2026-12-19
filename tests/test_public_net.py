@@ -126,6 +126,38 @@ class PublicAddressTests(unittest.IsolatedAsyncioTestCase):
                                                     on_stage=stages.append)
         self.assertEqual(stages, ["resolve", "dns", "request", "headers", "body"])
 
+    async def test_only_verified_fake_ip_answers_are_reused_within_alias_ttl(self):
+        resolver = AsyncMock()
+        resolver.__aenter__.return_value = resolver
+        resolver.get.return_value = httpx.Response(
+            200, request=httpx.Request("GET", public_net.DOH_ENDPOINT),
+            json={"Status": 0, "Answer": [
+                {"type": 5, "data": "cdn.example.com.", "TTL": 5},
+                {"type": 1, "data": "93.184.216.34", "TTL": 120},
+            ]},
+        )
+        with (
+            patch.dict(public_net._doh_answers, clear=True),
+            patch.object(public_net, "monotonic", return_value=100) as now,
+            patch.object(public_net.socket, "getaddrinfo",
+                         return_value=[(None, None, None, None, ("198.18.0.8", 443))]) as system,
+            patch.object(public_net.httpx, "AsyncClient", return_value=resolver),
+        ):
+            await public_net._public_addresses("https://example.com/first")
+            now.return_value = 104
+            stages = []
+            result = await public_net._public_addresses("https://example.com/second", on_stage=stages.append)
+            self.assertEqual(result, ["93.184.216.34"])
+            self.assertIn("doh_cache", stages)
+            self.assertEqual(resolver.get.await_count, 1)
+            now.return_value = 105
+            await public_net._public_addresses("https://example.com/third")
+            self.assertEqual(resolver.get.await_count, 2)
+            system.return_value = [(None, None, None, None, ("10.0.0.1", 443))]
+            with self.assertRaisesRegex(ValueError, "non_public_address"):
+                await public_net._public_addresses("https://example.com/private")
+            self.assertEqual(system.call_count, 4)
+
     async def test_same_host_concurrent_downloads_share_dns_and_doh_across_cancellation(self):
         entered, release = asyncio.Event(), asyncio.Event()
         first_stages, second_stages = [], []
