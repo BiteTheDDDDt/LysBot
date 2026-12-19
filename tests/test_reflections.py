@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -28,7 +29,8 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
         self.db = await self.manager._get_db()
         self.addAsyncCleanup(self.manager.close)
         self.chat = self.enterContext(patch.object(reflections.model_manager, "chat", AsyncMock()))
-        self.now = datetime.now()
+        # Publication, reflection and later reads must be distinct even on a coarse clock.
+        self.now = datetime.now() - timedelta(seconds=1)
         self.earlier = (self.now - timedelta(minutes=1)).isoformat()
 
     async def say(self, text, group=7, **kwargs):
@@ -178,7 +180,7 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
                     "_persona_": '{"note":"我想给月亮设计一双鞋。"}'}[session_id]
 
         self.chat.side_effect = respond
-        await reflections.reflect(self.path)
+        await reflections.reflect(self.path, now=self.now)
         with connect(self.path) as db:
             _invalidate(db, "group_7")
         self.assertIn("月亮", await self.manager.self_context("group_7"))
@@ -250,14 +252,20 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_dream_is_local_only_and_can_inspire_new_writing(self):
         card = {"portrait_status": "generated", "dream_motif": "城门上多了尾巴"}
+        published = self.now - timedelta(minutes=1)
+        save = partial(self.manager.save_published_briefing, published_at=published)
+        self.enterContext(patch.object(self.manager, "save_published_briefing", save))
         with patch.object(briefing, "memory_manager", self.manager):
             await briefing.record_briefing_memory(7, card, sent_as="image_unconfirmed")
             self.assertIsNone((await reflections.journal_snapshot(self.db, 7))["dream"])
-            await reflections.reflect(self.path)
+            await reflections.reflect(self.path, now=self.now)
             self.chat.assert_not_awaited()
             await briefing.record_briefing_memory(7, card, sent_as="image")
         self.chat.side_effect = ['{"theme":"建筑的动物性"}', '{"note":"要是房子会跑，我想住在一只蜗牛背上。"}']
-        await reflections.reflect(self.path)
+        await reflections.reflect(self.path, now=published)
+        self.chat.assert_not_awaited()
+        await reflections.reflect(self.path, now=self.now)
+        self.assertEqual(self.chat.await_count, 2)
         self.assertIn("梦中意象", self.chat.await_args_list[0].args[0][-1].content)
         self.assertNotIn("尾巴", self.chat.await_args_list[1].args[0][-1].content)
         self.assertIn("尾巴", await self.manager.self_context("group_7"))
