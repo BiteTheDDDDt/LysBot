@@ -99,23 +99,23 @@ class DecisionIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.advance.assert_awaited_once_with("group_7", 41)
 
     async def test_repeat_only_uses_the_binary_gate_and_supplied_context(self):
-        for action in ("repeat", "silent"):
+        for choice, action in (("玩梗", "repeat"), ("办事", "silent")):
             with self.subTest(action=action):
-                self.choose.return_value = (action, .68)
+                self.choose.return_value = (choice, .68)
                 self.choose.reset_mock()
                 decision = await planner.plan_repeat(group_id=7, text="原文", recent_context="最近的梗")
                 self.assertEqual((decision.action, decision.parts), (action, []))
                 self.choose.assert_awaited_once()
                 args = self.choose.await_args.kwargs
-                self.assertEqual(set(args["options"]), {"repeat", "silent"})
-                self.assertIn("队形", args["options"]["repeat"])
+                self.assertEqual(set(args["options"]), {"玩梗", "办事"})
+                self.assertIn("庆祝", args["options"]["玩梗"])
                 self.assertIn("原文", args["context"])
                 self.assertIn("最近的梗", args["context"])
         for other in (self.chat, self.window, self.advance, self.history, self.own):
             other.assert_not_awaited()
 
     async def test_uncertain_repeat_uses_the_original_repeat_prompt_not_the_general_planner(self):
-        self.choose.return_value = ("repeat", .1)
+        self.choose.return_value = ("玩梗", .1)
         self.chat.return_value = '{"action":"silent","reason":"认真求助"}'
         decision = await planner.plan_repeat(group_id=7, text="原文", recent_context="求助")
         self.assertEqual((decision.action, decision.reason), ("silent", "认真求助"))

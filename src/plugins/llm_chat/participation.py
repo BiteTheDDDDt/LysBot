@@ -4,7 +4,7 @@ import json
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from nonebot import logger
@@ -23,6 +23,7 @@ class ChoiceQuestion:
     instructions: str
     context: str
     options: dict[str, str]
+    action_map: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -84,7 +85,7 @@ class DecisionsBackend:
         )
         # A text choice only enters the optional execution planner. It can still
         # abstain, and the classifier supplies no text, targets or tool arguments.
-        action = "reply" if choice == "tiny" else choice
+        action = question.action_map.get(choice, choice)
         accepted = (choice in question.options and action in request.actions
                     and action in {"silent", "repeat", "reply"} and 0.5 <= confidence <= 1)
         logger.info(f"[participation] caller={request.caller} choice={choice} "

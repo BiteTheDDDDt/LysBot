@@ -41,6 +41,11 @@ def snapshot(source: Path, destination: Path) -> None:
     with destination.open("xb"):
         pass
     with closing(connect_readonly(source)) as original, closing(sqlite3.connect(destination)) as copy:
+        # A live WAL writer can otherwise restart a stepped backup on every commit.
+        # Pin a read snapshot for the copy only, without blocking non-WAL writers.
+        if original.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+            original.execute("BEGIN")
+            original.execute("SELECT count(*) FROM sqlite_schema").fetchone()
         original.backup(copy, pages=256, sleep=0.05)
 
 

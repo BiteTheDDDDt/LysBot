@@ -623,3 +623,29 @@ class OperationalTests(unittest.TestCase):
                 snapshot(source,destination)
             with self.assertRaises(ValueError):
                 snapshot(source,source)
+
+    def test_snapshot_pins_wal_view_while_live_writer_continues(self):
+        from contextlib import closing
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source, destination = Path(tmp) / "history.db", Path(tmp) / "snapshot.db"
+            with closing(sqlite3.connect(source)) as writer:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.execute("CREATE TABLE sample(payload BLOB)")
+                writer.execute("INSERT INTO sample VALUES (zeroblob(2097152))")
+                writer.commit()
+
+                class LiveReader(sqlite3.Connection):
+                    def backup(self, target, **kwargs):
+                        def commit_mid_copy(status, remaining, total):
+                            if remaining and writer.total_changes == 1:
+                                writer.execute("INSERT INTO sample VALUES (NULL)")
+                                writer.commit()
+                        super().backup(target, progress=commit_mid_copy, **kwargs)
+
+                reader = sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, factory=LiveReader)
+                with patch("scripts.database_maintenance.connect_readonly", return_value=reader):
+                    snapshot(source, destination)
+                self.assertEqual(writer.execute("SELECT count(*) FROM sample").fetchone()[0], 2)
+            with closing(sqlite3.connect(destination)) as copy:
+                self.assertEqual(copy.execute("SELECT count(*) FROM sample").fetchone()[0], 1)
