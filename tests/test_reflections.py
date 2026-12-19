@@ -9,10 +9,11 @@ import nonebot
 
 nonebot.init()
 from src.plugins.llm_chat import briefing, card_templates, history_sql, reflections
-from src.plugins.llm_chat.config import config
+from src.plugins.llm_chat.config import PERSONA, PERSONA_PROMPT, config
 from src.plugins.llm_chat.memory import MemoryManager
 from src.plugins.llm_chat.memory_changes import _invalidate
 from src.plugins.llm_chat.memory_index import connect, digest
+from src.plugins.llm_chat.persona import SYSTEM_RULES
 
 
 class ReflectionTests(unittest.IsolatedAsyncioTestCase):
@@ -35,6 +36,7 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_two_local_readers_one_writer_shared_only_by_groups_of_same_persona(self):
+        self.enterContext(patch.object(config, "enable_daily_news_broadcast", True))
         msg = await self.say("给西码头的车站画灯塔")
         await self.say("给北山的船票取个名字", 8)
         await self.say("藏在私人聊天里的事", None)
@@ -66,6 +68,10 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("西码头", payload)
                 return '{"theme":"地名和方向感"}'
             self.assertEqual((role, session_id), ("general", "_persona_"))
+            self.assertIn(PERSONA.prompt, messages[0].content)
+            self.assertNotIn(SYSTEM_RULES, messages[0].content)
+            self.assertNotIn("角色外貌：", messages[0].content)
+            self.assertIn(SYSTEM_RULES, PERSONA_PROMPT)
             self.assertCountEqual(json.loads(payload)["灵感"], ["迷路时最想看见的颜色", "地名和方向感"])
             for word in ("西码头", "北山", "群友私事", "铅笔", "group_"):
                 self.assertNotIn(word, payload)
@@ -147,7 +153,24 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.manager.self_context("group_7"))
         self.assertEqual(self.chat.await_count, 3)
 
-    async def test_correction_during_writing_and_inherited_sources(self):
+    async def test_news_off_and_short_note_kept_without_repeating_it(self):
+        self.enterContext(patch.object(config, "enable_daily_news_broadcast", False))
+        await self.manager.save_news_broadcast(1, 7, {"items": [
+            {"headline": "早上播过的新闻", "url": "https://example.org/morning"}
+        ]}, sent_as="text", broadcast_at=self.now - timedelta(minutes=2))
+        await self.say("这菜单都等得我点第二遍了")
+        self.chat.side_effect = ['{"theme":"嫌菜单动画慢"}', '{"note":"急死我了"}'] * 2
+        await reflections.reflect(self.path, now=self.now)
+        self.assertNotIn("读过的公开新闻标题", json.loads(self.chat.await_args_list[0].args[0][-1].content))
+        self.assertIn("急死我了", await self.manager.self_context("group_7"))
+        await self.manager.add_message(0, "assistant", "小圈还在转", 7, model_spec="test:m",
+                                       interaction={"kind": "reply"})
+        await reflections.reflect(self.path, now=self.now + timedelta(hours=8))
+        self.assertEqual(self.chat.await_count, 4)
+        async with self.db.execute("SELECT note FROM persona_reflections ORDER BY created_at") as cur:
+            self.assertEqual([note for (note,) in await cur.fetchall()], ["急死我了", ""])
+
+    async def test_correction_during_writing_and_no_prose_or_source_inheritance(self):
         await self.say("要给灯取名字")
         def correct():
             with connect(self.path) as db:
@@ -169,10 +192,17 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
         await self.manager.add_message(0, "assistant", "下雨了啊", 8, model_spec="test:m", interaction={"kind": "reply"})
         next_window = self.now + timedelta(hours=8)
         await reflections.reflect(self.path, now=next_window)
-        self.assertIn("会怕黑", self.chat.await_args.args[0][-1].content)
+        for call in self.chat.await_args_list[-2:]:
+            for message in call.args[0]:
+                self.assertNotIn("会怕黑", message.content)
+        self.assertEqual(json.loads(self.chat.await_args.args[0][-1].content), {"灵感": ["天气里的颜色"]})
         before = (next_window + timedelta(minutes=1)).isoformat()
         self.assertIn("一滴", await self.manager.reflection_context("group_8", before=before))
         correct()
+        self.assertFalse(await self.manager.reflection_context("group_8", before=next_window.isoformat()))
+        self.assertIn("一滴", await self.manager.reflection_context("group_8", before=before))
+        with connect(self.path) as db:
+            _invalidate(db, "group_8")
         self.assertFalse(await self.manager.reflection_context("group_8", before=before))
 
     async def test_dream_is_local_only_and_can_inspire_new_writing(self):

@@ -191,9 +191,9 @@ def agentic_enabled():
 
 # 日常人设，保留完整短回复版本供独立命令兼容使用。
 # 聊天入口使用下方 PERSONA_PROMPT，再由 reply_policy 组装本轮长度规则。
-from .persona import load_persona
+from .persona import SYSTEM_RULES, load_persona
 PERSONA = load_persona(config.persona_file)
-SYSTEM_PROMPT = PERSONA.prompt + "\n角色外貌：" + PERSONA.appearance
+SYSTEM_PROMPT = PERSONA.prompt + "\n" + SYSTEM_RULES + "\n角色外貌：" + PERSONA.appearance
 PERSONA_PROMPT = SYSTEM_PROMPT
 
 

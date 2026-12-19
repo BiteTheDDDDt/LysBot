@@ -30,6 +30,6 @@ def load_persona(filename):
     for key in ("appearance", "voice", "image_reference_document"):
         if not isinstance(data.get(key, ""), str):
             raise ValueError(f"Invalid persona field: {key}")
-    return Persona(data["name"], tuple(aliases), data["prompt"].strip() + "\n" + SYSTEM_RULES,
+    return Persona(data["name"], tuple(aliases), data["prompt"].strip(),
                    data.get("appearance", ""), data.get("voice", ""),
                    data.get("image_reference_document", "").strip())
