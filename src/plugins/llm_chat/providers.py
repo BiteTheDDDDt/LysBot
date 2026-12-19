@@ -122,6 +122,24 @@ def parse_chain(raw: str) -> List[str]:
     return [re.sub(r"^codexproxy\s*:", "cliproxyapi:", p.strip()) for p in raw.split("|") if p.strip()]
 
 
+def planner_decision_spec(raw: str, api_key: str) -> str | None:
+    """Validate the optional single-model shortcut without importing bot config."""
+    if not isinstance(raw, str) or not isinstance(api_key, str):
+        return None
+    key = api_key.strip()
+    placeholders = ("your_", "your-", "replace-with", "replace_with", "placeholder", "changeme")
+    if not key or key.lower().startswith((*placeholders, "<", "${")) or any(c.isspace() for c in key):
+        return None
+    match = re.fullmatch(r"openai[ \t]*:[ \t]*([a-zA-Z0-9][a-zA-Z0-9._-]*)", raw.strip())
+    if not match:
+        return None
+    model_id = match[1]
+    # Model IDs are logged. Never accept a misplaced key as the model name.
+    if model_id == key or (len(key) >= 8 and key in model_id) or model_id.lower().startswith((*placeholders, "sk-")):
+        return None
+    return f"openai:{model_id}"
+
+
 def provider_configured(provider: str) -> bool:
     """该 provider 是否在 .env 里配了 API key。"""
     from .config import config

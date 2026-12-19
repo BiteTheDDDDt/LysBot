@@ -1,5 +1,6 @@
 import hashlib
 import json
+import runpy
 import shutil
 import tempfile
 import unittest
@@ -53,6 +54,36 @@ class DoctorTests(unittest.TestCase):
         codes = {item["code"] for item in result["checks"]}
         self.assertIn("news_dependencies_missing", codes)
         self.assertIn("provider_credentials_missing_or_placeholder", codes)
+
+    def test_optional_decision_model_is_normalized_without_leaking_credentials(self):
+        validate = runpy.run_path(str(self.root / "src/plugins/llm_chat/providers.py"))["planner_decision_spec"]
+        self.assertEqual(validate(" openai : decision_v3.2-test ", "valid-key"), "openai:decision_v3.2-test")
+        for spec, key in ((None, "key"), ("", "key"), ("openai:model", None), ("openai:model", " "),
+                          ("openai:model", "your_api_key"), ("openai:your-model", "key"),
+                          ("openai:model |", "key"), ("openai:a|openai:b", "key"), ("openai:a/b", "key"),
+                          ("cliproxyapi:model", "key"), ("openai:sk-proj-test", "key"),
+                          ("openai:misplaced-key", "misplaced-key"), ("openai:.", "key")):
+            with self.subTest(spec=spec):
+                self.assertIsNone(validate(spec, key))
+
+    def test_decision_check_is_nonblocking_and_does_not_print_bad_inputs(self):
+        for raw, key, status, code in (
+            ("", "", "ok", "disabled"),
+            ("openai:decision-test", "private-model-value", "ok", "configured_not_network_verified"),
+            ("openai:decision-test", "", "warning", "planner_decision_unavailable"),
+            ("openai:decision-test", "your_api_key", "warning", "planner_decision_unavailable"),
+            ("openai:sk-secret-test", "private-model-value", "warning", "planner_decision_unavailable"),
+            ("openai:a | openai:b", "private-model-value", "warning", "planner_decision_unavailable"),
+        ):
+            with self.subTest(code=code):
+                result = self.diagnose(MODEL_GENERAL="deepseek:regular", DEEPSEEK_API_KEY="regular-key",
+                                       PLANNER_DECISION_MODEL=raw, OPENAI_API_KEY=key)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["capabilities"]["planner_decision"], code == "configured_not_network_verified")
+                item = next(c for c in result["checks"] if c["name"] == "PLANNER_DECISION_MODEL")
+                self.assertEqual((item["status"], item["code"]), (status, code))
+                self.assertNotIn("private-model-value", json.dumps(result))
+                self.assertNotIn("sk-secret-test", json.dumps(result))
 
 
 class NapCatOperationsTests(unittest.TestCase):

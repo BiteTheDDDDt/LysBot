@@ -61,6 +61,16 @@ def diagnose(root, environment=None, *, runtime=False):
             check(key, "error", "model_id_placeholder", "Replace the example model ID")
         else:
             check(key, "ok", "configured_not_network_verified")
+    decision = str(values.get("PLANNER_DECISION_MODEL") or "").strip()
+    decision_enabled = providers["planner_decision_spec"](decision, values.get("OPENAI_API_KEY")) is not None
+    capabilities["planner_decision"] = decision_enabled
+    if not decision:
+        check("PLANNER_DECISION_MODEL", "ok", "disabled")
+    elif decision_enabled:
+        check("PLANNER_DECISION_MODEL", "ok", "configured_not_network_verified")
+    else:
+        check("PLANNER_DECISION_MODEL", "warning", "planner_decision_unavailable",
+              "Using the regular planner. Set one openai:model_id and OPENAI_API_KEY, or leave the option empty.")
     news = str(values.get("ENABLE_DAILY_NEWS_BROADCAST") or "false").lower() in {"1", "true", "yes"}
     briefing = str(values.get("ENABLE_DAILY_BRIEFING") or "false").lower() in {"1", "true", "yes"}
     if news and (not briefing or not capabilities["search"]):

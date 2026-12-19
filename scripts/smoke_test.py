@@ -34,7 +34,7 @@ async def exercise(root, directory, model_port, requests):
         HTTP_PROXY="", HTTPS_PROXY="", ALL_PROXY="", NO_PROXY="127.0.0.1,localhost",
         MASTER_QQ="42", ACCESS_TOKEN="smoke-token", HOST="127.0.0.1", PORT=str(port),
         ONEBOT_PRIMARY_QQ="", ONEBOT_STANDBY_QQ="",
-        MODEL_GENERAL="openai:smoke-general", OPENAI_API_KEY="smoke-not-a-real-key",
+        MODEL_GENERAL="openai:smoke-general", PLANNER_DECISION_MODEL="", OPENAI_API_KEY="smoke-not-a-real-key",
         OPENAI_BASE_URL=f"http://127.0.0.1:{model_port}/v1", PYTHONUTF8="1",
         LLM_CHAT_DATA_DIR=str(directory / "data"),
         LLM_CHAT_DATABASE_PATH=str(directory / "data/history.db"),

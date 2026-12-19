@@ -57,6 +57,16 @@ master 可用 [`/model provider:model_id`](commands.md) 临时切换当前会话
 - 同系列调用函数和回传工具结果改用 [Responses](https://developers.openai.com/api/docs/guides/function-calling)，预算为 `max_output_tokens`。请求设置 `store: false`，同一模型在本轮内续传加密推理项；持久化和跨渠道回退只保留可见内容及工具记录。自定义地址必须支持所用协议，只测通普通聊天不能证明 planner 可用。
 - `MODEL_SEARCH`、`MODEL_VISION`、`MODEL_IMAGE_GEN` 和 `MODEL_TTS` 不继承文本模型。分别按下表配置；不要把语音切到 GPT 文本模型。
 
+### 可选的参与判断
+
+留空时只用普通 `MODEL_PLANNER`（未指定时继承 `MODEL_GENERAL`）。如要使用 [OpenAI Decisions API](https://developers.openai.com/api/docs/guides/decisions)，另配 `OPENAI_API_KEY` 和 `PLANNER_DECISION_MODEL=openai:gpt-6-luna`。这不是一个工具模型或候选链；只接受单个模型，沿用 `OPENAI_BASE_URL`，该地址须支持 `POST /decisions`。更改后重建 bot 容器。移除这一项即可完全停用，不必修改任何角色。
+
+启用会把符合条件的近期群聊和当前消息作为分类输入，按平台价格收费。复读只传附近对话与复读原文。私聊、点名、被动追问、冷场、戳一戳和等待后重判仍走普通规划。
+
+- 普通主动聊天只在分类器置信度至少 0.85 且选择旁听时结束；其他情况交给完整规划器判断是否接话、等待、交互或使用工具。已识别的复读队形只在跟读、旁听二者之间选择。
+- 低置信度、拒答、请求失败或缺少凭据都走原规划链。单次预判不重试，上限取 3 秒、`PLANNER_TOTAL_TIMEOUT` 的 20% 和 `LLM_REQUEST_TIMEOUT` 中最短者，含回退的总预算仍受 `PLANNER_TOTAL_TIMEOUT` 限制。失败时暂时跳过此分类接口，普通对话不受冷却影响。
+- `doctor` 检查本地设置，不验证服务权限。分类请求按 `planner` 记账，调用来源为 `planner:proactive:decision` 或 `planner:repeat:decision`；转交普通 LLM 时会另有一笔普通 planner 用量。
+
 ## 专用能力究竟能填什么
 
 四项都可留空。填写后，**每个候选**都须通过对应的本地规则，再由部署者验证真实接口。下列 ID 匹配均忽略大小写。

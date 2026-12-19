@@ -70,6 +70,7 @@ class Config(BaseModel):
     chat_turn_timeout: float = 180.0  # 普通聊天整轮上限，包含 fallback 和工具
     chat_media_turn_timeout: float = 600.0  # 已规划图片/语音的回合，含生成、发送与后处理
     planner_total_timeout: float = 75.0  # 含20秒请求、等待及一次重试
+    planner_decision_model: str = ""  # 可选的参与判断快路径；空值仅使用普通 planner
     trigger_words: List[str] = []
     enable_daily_briefing: bool = False
     briefing_time: str = "00:00"  # 触发时间 HH:MM

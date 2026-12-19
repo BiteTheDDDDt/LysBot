@@ -1,6 +1,7 @@
 """Explicit dummy model routes for offline tests; never used by the Bot."""
 
 TEST_MODEL_ENV = {
+    "PLANNER_DECISION_MODEL": "",
     "MODEL_SEARCH": "dashscope:test-search",
     "MODEL_VISION": "google:gemma-test",
     "MODEL_TTS": "google:test-tts",
