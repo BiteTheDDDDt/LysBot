@@ -57,7 +57,7 @@ SEARCH_COMMUNITY_TOOL = {
     "type": "function",
     "function": {
         "name": "search_community",
-        "description": "搜知乎摘要或小红书标题，有 expand 时可用 read_community。",
+        "description": "按平台搜公开讨论，有 expand 的结果可用 read_community 展开。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -74,10 +74,12 @@ READ_COMMUNITY_TOOL = {
     "type": "function",
     "function": {
         "name": "read_community",
-        "description": "用本轮社区搜索结果 ID 看知乎同一问题下多条回答摘要，或读小红书笔记正文。include_comments 仅用于小红书。",
+        "description": "传本轮带 expand 的社区来源 ID，读取同题回答摘要或笔记正文。",
         "parameters": {
             "type": "object",
-            "properties": {"source_id": {"type": "string"}, "include_comments": {"type": "boolean"}},
+            "properties": {"source_id": {"type": "string"}, "include_comments": {
+                "type": "boolean", "description": "仅小红书，附首屏最多 3 条评论"
+            }},
             "required": ["source_id"], "additionalProperties": False,
         },
     },

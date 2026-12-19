@@ -381,8 +381,11 @@ class SearchIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_native_search_answer_retains_source_references(self):
         payload = native.parse_search_response(completed())
         payload["content"] = "2026 年的新价格与旧公告不同，请核对最新调价来源。"
-        with patch.object(native, "native_search", AsyncMock(return_value=payload)):
+        with patch.object(native, "native_search", AsyncMock(return_value=payload)) as search:
             response = await web_search.search("现在 PS5 多少钱")
+        prompt = search.await_args.args[1]
+        self.assertIn("原始数据", prompt)
+        self.assertIn("生效时间", prompt)
         summary = response["search_summary"]
         self.assertEqual(summary["content"], payload["content"])
         self.assertEqual(summary["read_state"], "search_summary")

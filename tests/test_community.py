@@ -28,6 +28,25 @@ class CommunitySearchTests(unittest.IsolatedAsyncioTestCase):
     async def call(self, name, **args):
         return json.loads(await self.run.execute(name, json.dumps(args), tools.execute_tool))
 
+    def test_search_guidance_matches_available_sources(self):
+        for web, zhihu, xhs in ((True, True, True), (False, False, True), (False, True, False),
+                                (True, False, False), (False, False, False)):
+            with self.subTest(web=web, zhihu=zhihu, xhs=xhs), patch.dict(
+                os.environ, MODEL_SEARCH="openai:test" if web else "",
+                ZHIHU_ACCESS_SECRET="dummy" if zhihu else "", XHS_MCP_URL="http://xhs:18060" if xhs else "",
+            ):
+                guide = get_tool_usage_prompt()
+                schemas = {item["function"]["name"]: item["function"] for item in tools.get_chat_tools()}
+                self.assertEqual("search_web" in guide, web)
+                self.assertEqual("search_community" in guide, zhihu or xhs)
+                self.assertEqual("search_web" in schemas, web)
+                self.assertEqual("search_community" in schemas, zhihu or xhs)
+                for label, topic, enabled in (("小红书", "非官方传闻", xhs), ("知乎", "时政", zhihu)):
+                    self.assertEqual(label in guide, enabled)
+                    self.assertEqual(topic in guide, enabled)
+                    if not enabled:
+                        self.assertNotIn(label, str(schemas))
+
     async def test_catalog_allows_both_hops_in_fact_check_only_if_configured(self):
         self.run.reply_policy = SimpleNamespace(scene="fact_check")
         catalog = self.catalog()
