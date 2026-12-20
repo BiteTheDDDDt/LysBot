@@ -14,7 +14,7 @@ nonebot.init()
 from src.plugins.llm_chat.card_templates import build_card, render_card, usage_models
 from src.plugins.llm_chat.briefing_activity import render_activity_chart
 from src.plugins.llm_chat.card_renderer import (
-    CARD_BODY_WIDTH, _clamp_wrapped_lines, render_command_pages, rounded_mask, save_card_image,
+    CARD_BODY_WIDTH, _clamp_wrapped_lines, render_command_card, rounded_mask, save_card_image,
 )
 from src.plugins.llm_chat import commands
 
@@ -62,14 +62,34 @@ class CardTemplateTests(unittest.TestCase):
             self.assertGreater(red, 3000)
             self.assertLess(red, 4000)
 
-    def test_command_report_paginates_and_renders_valid_png(self):
-        pages = render_command_pages("系统状态", "\n".join(f"模型配置 {i}" for i in range(60)))
-        self.assertEqual(len(pages), 3)
-        for page in pages:
-            with Image.open(BytesIO(page)) as image:
-                self.assertEqual(image.format, "PNG")
-                self.assertLess(image.height, 1600)
-                image.verify()
+    def test_command_report_preserves_every_line_in_one_png(self):
+        lines = [f"模型配置 {i}" for i in range(60)]
+        drawn = []
+        original = ImageDraw.ImageDraw.text
+
+        def capture(draw, xy, text, *args, **kwargs):
+            drawn.append((text, draw.textbbox(xy, text, font=kwargs["font"])[3]))
+            return original(draw, xy, text, *args, **kwargs)
+
+        with patch.object(ImageDraw.ImageDraw, "text", capture):
+            png = render_command_card("系统状态", "\n".join(lines))
+        with Image.open(BytesIO(png)) as image:
+            self.assertEqual(image.format, "PNG")
+            self.assertEqual([text for text, _ in drawn], ["系统状态", *lines])
+            self.assertLess(drawn[-1][1], image.height)
+            image.verify()
+
+    def test_command_history_continuation_is_on_demand_and_lossless(self):
+        lines = [f"条目 {i}" for i in range(82)]
+        with (
+            patch("src.plugins.llm_chat.card_renderer.MAX_CARD_HEIGHT", 1600),
+            patch.object(ImageDraw.ImageDraw, "text") as draw,
+        ):
+            for page in range(1, 4):
+                render_command_card("记忆详情", "\n".join(lines), page=page, more=f"看第 {page+1} 页")
+        drawn = [call.args[1] for call in draw.call_args_list]
+        self.assertEqual([s for s in drawn if s.startswith("条目")], lines)
+        self.assertEqual([s for s in drawn if s.startswith("看第")], ["看第 2 页", "看第 3 页"])
 
     def test_briefing_and_news_expose_actual_platform_labels(self):
         label = "CLIProxyAPI/Antigravity:claude-sonnet-4-6"

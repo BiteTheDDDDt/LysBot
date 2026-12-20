@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 from nonebot import logger
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
 
-from .markdown_card import MarkdownCardUnsupported, render_markdown_cards
+from .markdown_card import MarkdownCardUnsupported, render_markdown_card
 from .qq_addressing import MENTION_SLOT, QQAddressing
 from .reply_policy import SHORT_REPLY, finalize_reply_text
 from .response_safety import INVALID_REPLY, is_tool_call_text
@@ -113,15 +113,14 @@ async def prepare_document(text: str, reply_format: str, addressing: QQAddressin
 
     if reply_format == "markdown_card":
         try:
-            page, sources = _card_sources(body)
-            images = await asyncio.to_thread(render_markdown_cards, page)
+            content, sources = _card_sources(body)
+            png = await asyncio.to_thread(render_markdown_card, content)
         except MarkdownCardUnsupported as exc:
             logger.info(f"[turn] 报告改用可复制的合并转发 reason={exc}")
         except Exception as exc:
             logger.warning(f"[turn] 本地卡片排版失败，保留原文转发 type={type(exc).__name__}")
         else:
-            for png in images:
-                outer.append(MessageSegment.image(png))
+            outer.append(MessageSegment.image(png))
             if sources:
                 outer.append(MessageSegment.text("\n" + "\n".join(sources)))
             return [PreparedText(f"{lead}\n\n{body}", outer)]

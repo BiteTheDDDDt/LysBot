@@ -64,7 +64,7 @@ class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
     async def test_card_preserves_markdown_and_records_text_instead_of_image(self):
         body = "# 线路对比\n\n- **A 线** 快十分钟"
         answer = "赶时间就走 A 线\n\n" + body
-        with patch.object(reply_documents, "render_markdown_cards", return_value=[b"png"]) as render:
+        with patch.object(reply_documents, "render_markdown_card", return_value=b"png") as render:
             await self.finish(answer, "markdown_card")
         render.assert_called_once_with(body)
         self.bot.send.assert_awaited_once()
@@ -75,18 +75,18 @@ class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.window.call_args.kwargs["message_ids"], [61])
         self.history.assert_awaited_once_with(0, "assistant", answer, 7, model_spec="openai:test", interaction={"kind": "reply"})
 
-    async def test_report_pages_share_one_receipt_with_clickable_sources_outside(self):
+    async def test_card_has_one_receipt_with_clickable_sources_outside(self):
         first = "https://example.test/a_(b)?a=1&b=2"
         second = "https://example.test/b"
         lead = "A 线更快"
         body = f"# 比较\n\n|线路|依据|\n|---|---|\n|A|[时刻表]({first})|\n\n另见 {second}。\n\n<{first}>\n{second}"
         answer = f"{lead}\n\n{body}"
-        with patch.object(reply_documents, "render_markdown_cards", return_value=[b"first", b"second"]) as render:
+        with patch.object(reply_documents, "render_markdown_card", return_value=b"png") as render:
             await self.finish(answer, "markdown_card")
         render.assert_called_once_with("# 比较\n\n|线路|依据|\n|---|---|\n|A|时刻表〔1〕|\n\n另见 〔2〕。")
         self.bot.send.assert_awaited_once()
         outer = self.bot.send.await_args.args[1]
-        self.assertEqual([s.type for s in outer if s.type != "text"], ["reply", "at", "image", "image"])
+        self.assertEqual([s.type for s in outer if s.type != "text"], ["reply", "at", "image"])
         self.assertEqual(outer[-1].data["text"], f"\n〔1〕 {first}\n〔2〕 {second}")
         self.assertEqual(outer.extract_plain_text().strip(), lead + outer[-1].data["text"])
         self.bot.send_group_forward_msg.assert_not_awaited()
@@ -113,7 +113,7 @@ class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
     async def test_unconfirmed_card_does_not_resend_as_forward_or_record_success(self):
         self.bot.send.return_value = {}
         with (
-            patch.object(reply_documents, "render_markdown_cards", return_value=[b"first", b"second"]),
+            patch.object(reply_documents, "render_markdown_card", return_value=b"png"),
             self.assertRaises(DeliveryUncertain),
         ):
             await self.finish("A 线更快\n\n# 比较\n\n- 约 5 分钟\n\nhttps://example.test", "markdown_card")
@@ -121,9 +121,19 @@ class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
         self.bot.send_group_forward_msg.assert_not_awaited()
         self.history.assert_not_awaited()
 
-    async def test_oversized_paragraph_preserves_copyable_body(self):
-        # One indivisible paragraph taller than a page, regardless of glyph widths.
-        body = "来源 https://example.test\n\n" + "\n".join(f"完整段落第 {i} 行" for i in range(1, 73))
+    async def test_long_report_sends_one_image_with_sources_and_full_history(self):
+        body = "# 记录\n\n" + "\n".join(f"完整段落第 {i} 行" for i in range(1, 73))
+        answer = f"结果如下\n\n{body}\n\nhttps://example.test"
+        await self.finish(answer, "markdown_card")
+        self.bot.send.assert_awaited_once()
+        outer = self.bot.send.await_args.args[1]
+        self.assertEqual([s.type for s in outer if s.type != "text"], ["reply", "at", "image"])
+        self.assertEqual(outer[-1].data["text"], "\n〔1〕 https://example.test")
+        self.bot.send_group_forward_msg.assert_not_awaited()
+        self.assertEqual(self.history.await_args.args[2], answer)
+
+    async def test_oversized_report_preserves_copyable_body(self):
+        body = "# 记录\n\n" + "## 进展\n原文\n" * 94 + "最后一项\n\nhttps://example.test"
         await self.finish("原文里还有限制条件\n\n" + body, "markdown_card")
         self.bot.send.assert_awaited_once()
         self.bot.send_group_forward_msg.assert_awaited_once()

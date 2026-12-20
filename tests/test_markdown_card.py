@@ -7,7 +7,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 nonebot.init()
 
-from src.plugins.llm_chat.markdown_card import MarkdownCardUnsupported, render_markdown_card, render_markdown_cards
+from src.plugins.llm_chat.markdown_card import MarkdownCardUnsupported, render_markdown_card
 
 
 def _ranking(count):
@@ -72,8 +72,8 @@ class MarkdownCardTests(unittest.TestCase):
             return original(draw, xy, text, *args, **kwargs)
 
         with patch.object(ImageDraw.ImageDraw, "text", capture):
-            cards = render_markdown_cards(source)
-        return cards, drawn
+            data = render_markdown_card(source)
+        return data, drawn
 
     def test_report_without_heading_keeps_lines_and_does_not_crop_after_sixteen(self):
         source = "\r\n".join(f"记录 {item}" for item in range(1, 21))
@@ -94,39 +94,34 @@ class MarkdownCardTests(unittest.TestCase):
             + "\n".join(f"| 第{i}组 | {i} |" for i in range(1, 6))
             + "\n\n> " + "仅统计当日已完成测试的队伍。" * 9
         )
-        cards, drawn = self._render_with_text(source)
-        self.assertEqual(len(cards), 1)
+        _, drawn = self._render_with_text(source)
         self.assertIn(long_name, drawn)
         self.assertIn("team025", drawn)
         self.assertIn("第5组", drawn)
         self.assertEqual("".join(drawn).count("仅统计当日已完成测试的队伍。"), 9)
 
-    def test_single_page_does_not_reserve_space_for_an_unused_page_number(self):
+    def test_short_report_retains_natural_height(self):
         with Image.open(BytesIO(render_markdown_card(_ranking(42)))) as card:
             self.assertEqual(card.height, 2676)
 
-    def test_long_table_pages_repeat_headers_without_losing_or_duplicating_rows(self):
-        for count, total in ((60, 2), (100, 3)):
-            with self.subTest(rows=count):
-                cards, drawn = self._render_with_text(_ranking(count))
-                self.assertEqual(len(cards), total)
-                start = 0
-                for number in range(1, total + 1):
-                    end = drawn.index(f"{number} / {total}", start)
-                    page = drawn[start:end]
-                    for header in ("今日排名", "详细名单", "名次", "参赛队"):
-                        self.assertEqual(page.count(header), 1)
-                    self.assertTrue(any(t.startswith("team") for t in page))
-                    start = end + 1
-                self.assertEqual(start, len(drawn))
-                self.assertEqual([t for t in drawn if t.startswith("team")],
-                                 [f"team{i:03}" for i in range(1, count + 1)])
+    def test_long_table_is_one_png_with_one_header_and_all_rows_in_order(self):
+        count = 150
+        data, drawn = self._render_with_text(_ranking(count) + "\n\n## 小结\n\n最后一行")
+        with Image.open(BytesIO(data)) as card:
+            self.assertEqual((card.format, card.width, card.n_frames), ("PNG", 1080, 1))
+            self.assertGreater(card.height, 8000)
+            card.verify()
+        for header in ("今日排名", "详细名单", "名次", "参赛队"):
+            self.assertEqual(drawn.count(header), 1)
+        self.assertEqual([t for t in drawn if t.startswith("team")],
+                         [f"team{i:03}" for i in range(1, count + 1)])
+        self.assertEqual(drawn[-1], "最后一行")
 
-    def test_page_limits_reject_the_whole_report(self):
-        with self.assertRaises(MarkdownCardUnsupported):
-            render_markdown_card(_ranking(60))
-        with self.assertRaises(MarkdownCardUnsupported):
-            render_markdown_cards(_ranking(150))
+    def test_too_tall_report_is_rejected_before_allocating_a_canvas(self):
+        with patch("src.plugins.llm_chat.markdown_card._paint_editorial_background") as paint:
+            with self.assertRaisesRegex(MarkdownCardUnsupported, "card_too_tall"):
+                render_markdown_card("# 报告\n\n" + "## 段落\n文字\n" * 94)
+            paint.assert_not_called()
 
     def test_code_links_math_and_raw_html_require_copyable_delivery(self):
         for fragment in (
@@ -145,7 +140,7 @@ class MarkdownCardTests(unittest.TestCase):
 
     def test_no_partial_output_for_oversize_or_unsupported_structure(self):
         for text in (
-            "", "#", "标题\n\n>", "字" * 9000, "行\n" * 72, "x" * 400,
+            "", "#", "标题\n\n>", "字" * 9000, "行\n" * 210, "x" * 400,
             "1. 一\n   - 嵌套", "A|B\n---|---\n1|2|不可丢失的列", "|".join("ABCDEF") + "\n" + "|".join(["---"] * 6),
         ):
             with self.subTest(text=text[:40]), self.assertRaises(MarkdownCardUnsupported):

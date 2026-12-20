@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from datetime import datetime
 from io import BytesIO
+from itertools import islice
 from pathlib import Path
 import re
 import uuid
@@ -22,6 +23,7 @@ class CardBlock:
     image_max_height: int = 600
     body_size: int = 26
     entry_lines: int = 16
+    wrapped_body: list[str] | None = None
 
 
 @dataclass
@@ -59,7 +61,7 @@ def render_document(document: CardDocument) -> Image.Image:
     prepared = []
     for block in document.blocks:
         headings = lines(block.heading, 30, text_width - 76, 3, True)
-        body = [
+        body = block.wrapped_body if block.wrapped_body is not None else [
             line for entry in block.entries for line in lines(entry, block.body_size, text_width, block.entry_lines)
         ]
         meta = [line for entry in block.metadata for line in lines(entry, 19, text_width, 3)]
@@ -83,7 +85,7 @@ def render_document(document: CardDocument) -> Image.Image:
         + SVG_BOTTOM_PADDING
         + footer_gap + len(footer) * 26
     )
-    if height > 16000:
+    if height > MAX_CARD_HEIGHT:
         raise ValueError("card_too_tall")
     image = _paint_editorial_background(height)
     draw = ImageDraw.Draw(image)
@@ -150,19 +152,21 @@ def card_png(image: Image.Image) -> bytes:
     return output.getvalue()
 
 
-def render_command_pages(title: str, text: str) -> list[bytes]:
-    """Paginate at measured line boundaries so command details stay readable in QQ."""
-    body_size, page_lines = 24, 28
+def render_command_card(title: str, text: str, *, page: int = 1, more: str = "") -> bytes | None:
+    """Render one image. Only an explicitly browsable history may have a continuation."""
+    body_size = 24
     draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-    lines = wrap_card_text(text.strip(), _get_font(body_size), CARD_BODY_WIDTH, draw)
-    pages = [lines[i:i + page_lines] for i in range(0, len(lines), page_lines)] or [[]]
-    return [
-        card_png(render_document(CardDocument(
-            title, f"{index + 1} / {len(pages)}" if len(pages) > 1 else "",
-            [CardBlock("", ["\n".join(page)], body_size=body_size, entry_lines=page_lines)],
-        )))
-        for index, page in enumerate(pages)
-    ]
+    font = _get_font(body_size)
+    # A single-line heading, optional continuation, and all padding take 238 px.
+    capacity = (MAX_CARD_HEIGHT - 238) // (body_size + 10)
+    rows = (line for paragraph in text.strip().split("\n")
+            for line in (wrap_card_text(paragraph, font, CARD_BODY_WIDTH, draw) or [""]))
+    # Stop measuring a long archive once the requested card and one extra line are known.
+    body = list(islice(rows, (page - 1) * capacity, page * capacity + 1))
+    if len(body) > capacity and not more:
+        return None
+    block = CardBlock("", body_size=body_size, wrapped_body=body[:capacity] or ["没有更多记录"])
+    return card_png(render_document(CardDocument(title, "", [block], footer=more if len(body) > capacity else "")))
 
 
 def save_card_image(image: Image.Image, directory: Path, prefix: str, group_id: int) -> Path:
@@ -173,6 +177,7 @@ def save_card_image(image: Image.Image, directory: Path, prefix: str, group_id: 
 
 
 SVG_WIDTH = 1080
+MAX_CARD_HEIGHT = 16000
 SVG_HORIZONTAL_PADDING = 36
 SVG_TOP_PADDING = 36
 SVG_BOTTOM_PADDING = 36
@@ -344,7 +349,9 @@ def _draw_translucent_panel(image, box, *, accent, radius=24):
     width, height = right - left, bottom - top
     shadow = Image.new("RGBA", (width + 32, height + 32))
     ImageDraw.Draw(shadow).rounded_rectangle((16, 16, width + 16, height + 16), radius=radius, fill=(*accent, 38))
-    image.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(9)), (left - 16, top - 8))
+    shadow = shadow.filter(ImageFilter.GaussianBlur(9))
+    image.alpha_composite(shadow, (left - 16, top - 8))
+    shadow.close()
     glass = image.crop((left + 2, top + 2, right - 2, bottom - 2)).filter(ImageFilter.GaussianBlur(14))
     glass.alpha_composite(Image.new("RGBA", glass.size, (255, 255, 255, 182)))
     rounded_box(image, box, radius, glass, outline="white", width=2)

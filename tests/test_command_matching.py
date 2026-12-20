@@ -65,6 +65,38 @@ class CommandMatchingTests(unittest.IsolatedAsyncioTestCase):
             await commands.handle_help(message_event("/help", user_id=42, private=True))
             self.assertNotIn("小助手", finish.await_args.args[2])
 
+    async def test_command_card_has_one_delivery_even_when_text_is_long(self):
+        matcher = SimpleNamespace(send=AsyncMock(), finish=AsyncMock())
+        text = "\n".join(f"[CQ:at,qq={i}]" for i in range(60))
+        await commands._finish_card(matcher, "使用帮助", text)
+        matcher.send.assert_not_awaited()
+        matcher.finish.assert_awaited_once()
+        segment, = matcher.finish.await_args.args[0]
+        self.assertEqual(segment.type, "image")
+        with patch("src.plugins.llm_chat.card_renderer.MAX_CARD_HEIGHT", 1000):
+            segment, = await commands._command_card("调查真相", text)
+        self.assertEqual(segment, MessageSegment.text(text))
+
+    async def test_group_summary_sends_only_requested_card_in_private(self):
+        sender = SimpleNamespace(send_private_msg=AsyncMock())
+        event = message_event("/summary detail 2", user_id=42)
+        with (
+            patch.object(commands.memory_manager, "get_all_summaries", AsyncMock(
+                return_value=[{"time_range": "今天", "content": "私人详情"}] * 42)),
+            patch.object(commands.memory_manager, "get_all_important_info", AsyncMock(return_value=[])),
+            patch.object(commands.memory_manager, "get_history", AsyncMock(return_value=[])),
+            patch("src.plugins.llm_chat.card_renderer.MAX_CARD_HEIGHT", 1000),
+            patch.object(commands, "_finish_card", AsyncMock()) as notice,
+        ):
+            await commands.handle_summary(event, Message("detail 2"), sender)
+        sender.send_private_msg.assert_awaited_once()
+        sent = sender.send_private_msg.await_args.kwargs
+        self.assertEqual(sent["user_id"], 42)
+        segment, = sent["message"]
+        self.assertEqual(segment.type, "image")
+        notice.assert_awaited_once()
+        self.assertNotIn("私人详情", str(notice.await_args))
+
     async def test_command_boundaries_and_aliases(self):
         for matcher, name in (
             (commands.status_cmd, "/status"), (commands.status_cmd, "/状态"),
@@ -162,6 +194,8 @@ class CommandMatchingTests(unittest.IsolatedAsyncioTestCase):
         ):
             await commands.handle_usage(event, Message("7d extra"))
             await commands.handle_summary(event, Message("detail extra"))
+            await commands.handle_summary(event, Message("detail 0"))
+            await commands.handle_summary(event, Message("detail 2 extra"))
             await commands.handle_model(event, Message("openai:a extra"))
             with patch.object(commands.memory_manager, "_get_db", AsyncMock()) as db:
                 for arg in ("0", "01", "-1", "2 3", "其他群", "123456"):

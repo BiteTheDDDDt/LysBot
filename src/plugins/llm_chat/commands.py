@@ -24,18 +24,15 @@ from .daily_luck import daily_luck_score
 from .qq_addressing import QQAddressing
 
 
-async def _command_card(title: str, text: str) -> Message:
-    from .card_renderer import render_command_pages
+async def _command_card(title: str, text: str, *, page: int = 1, more: str = "") -> Message:
+    from .card_renderer import render_command_card
 
-    pages = await asyncio.to_thread(render_command_pages, title, text)
-    return Message([MessageSegment.image(page) for page in pages])
+    png = await asyncio.to_thread(render_command_card, title, text, page=page, more=more)
+    return Message(MessageSegment.image(png) if png else MessageSegment.text(text))
 
 
 async def _finish_card(matcher, title: str, text: str):
-    pages = await _command_card(title, text)
-    for page in pages[:-1]:
-        await matcher.send(page)
-    await matcher.finish(pages[-1])
+    await matcher.finish(await _command_card(title, text))
 
 
 def _command(name, aliases=None, *, public=False, takes_args=False):
@@ -261,7 +258,7 @@ async def handle_help(event: MessageEvent):
 【仅管理员可用】
 /help　查看这份帮助
 /model [provider:model_id]　查看或切换本会话聊天模型
-/summary [detail]　查看统计，详细内容私聊发送
+/summary [detail [页码]]　查看统计，详细内容私聊发送
 /self [页码]　查看角色随笔，卡片仅私聊发送
 /usage [24h|7d|30d|all] [global]　查看用量
 /meme　查看表情包统计
@@ -299,10 +296,11 @@ async def handle_summary(event: MessageEvent, cmd_arg: Message = CommandArg(), b
 
     用法：
     /summary - 只显示数据量
-    /summary detail - 详细版（私聊发送）
+    /summary detail [页码] - 详细版（私聊发送）
     """
     arg_text = cmd_arg.extract_plain_text().strip().lower()
-    if arg_text and arg_text not in ("detail", "详细", "full", "完整"):
+    detail = re.fullmatch(r"(?:detail|详细|full|完整)(?:\s+([1-9][0-9]{0,5}))?", arg_text)
+    if arg_text and not detail:
         return
     user_id = event.user_id
     group_id = event.group_id if isinstance(event, GroupMessageEvent) else None
@@ -321,7 +319,7 @@ async def handle_summary(event: MessageEvent, cmd_arg: Message = CommandArg(), b
 """
 
     # 详细模式私聊发送
-    if arg_text:
+    if detail:
         # 摘要
         if summaries:
             result_text += "\n【历史摘要】\n"
@@ -353,16 +351,16 @@ async def handle_summary(event: MessageEvent, cmd_arg: Message = CommandArg(), b
         else:
             result_text += "\n【重要信息】暂无\n"
 
+        page = int(detail.group(1) or 1)
+        card = await _command_card("记忆详情", result_text, page=page, more=f"继续查看    /summary detail {page + 1}")
         if group_id:
-            pages = await _command_card("记忆详情", result_text)
             try:
-                for page in pages:
-                    await bot.send_private_msg(user_id=user_id, message=page)
+                await bot.send_private_msg(user_id=user_id, message=card)
             except Exception:
                 logger.exception("[summary] 私聊发送失败")
-                await _finish_card(summary_cmd, "记忆详情", "私聊发送失败，请检查好友或临时会话设置。")
-            return await _finish_card(summary_cmd, "记忆详情", f"已通过私聊发送 {len(pages)} 页。")
-        await _finish_card(summary_cmd, "记忆详情", result_text)
+                return await _finish_card(summary_cmd, "记忆详情", "私聊发送失败，请检查好友或临时会话设置。")
+            return await _finish_card(summary_cmd, "记忆详情", "已通过私聊发送。")
+        return await summary_cmd.finish(card)
     else:
         result_text += "\n💡 使用 /summary detail 私聊查看完整内容"
         await _finish_card(summary_cmd, "记忆存储", result_text)
