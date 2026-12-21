@@ -13,8 +13,8 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
-from .memory_index import CHUNK_VERSION, FTS_CURSOR, SOURCE_TABLES, connect, digest, embed, encode, generation, tokens
 from .logging_setup import memory_logger as log
+from .memory_index import CHUNK_VERSION, FTS_CURSOR, SOURCE_TABLES, connect, digest, embed, encode, generation, tokens
 
 _CURSOR_SECRET = secrets.token_bytes(32)
 _QUERY_STOP_WORDS = frozenset(
@@ -429,9 +429,9 @@ class HistorySearch:
         clauses, params = ["session_id=?"], [sid]
         from .memory_changes import active_sql
         column = "timestamp" if kind == "messages" else "json_extract(provenance_json,'$.event_start')"
+        excluded = filters.get("exclude_message_ids", [])
         if kind == "messages":
             clauses.append("COALESCE(is_thinking,0)=0")
-            excluded = filters.get("exclude_message_ids", [])
             if excluded:
                 clauses.append("id NOT IN (" + ",".join("?" for _ in excluded) + ")")
                 params.extend(excluded)
@@ -439,6 +439,10 @@ class HistorySearch:
             if filters[bound]:
                 clauses.append(f"{column}{operator}?")
                 params.append(filters[bound])
+        if kind == "summaries" and filters["until"]:
+            # A summary spans a batch and cannot omit just the later messages.
+            clauses.append("COALESCE(json_extract(provenance_json,'$.event_end'), '')<=?")
+            params.append(filters["until"])
         if filters["author_ids"]:
             if kind != "messages":
                 clauses.append("0")
@@ -477,7 +481,14 @@ class HistorySearch:
             clauses.append(
                 "role='assistant' AND (content LIKE '%【生成图片%' OR content LIKE '%【语音%' OR content LIKE '%【表情包%')"
             )
-        # Cheap substring filters can discard rows before decoding provenance.
+        # A derived record cannot be redacted one sentence at a time. Exclude
+        # it only when one of its own sources is excluded from this search.
+        if kind != "messages" and excluded:
+            clauses.append(
+                f"NOT EXISTS (SELECT 1 FROM json_each({kind}.provenance_json,'$.source_ids')"
+                " WHERE value IN (" + ",".join("?" for _ in excluded) + "))"
+            )
+            params.extend(excluded)
         clauses.append(active_sql(kind))
         return " AND ".join(clauses), params
 
@@ -509,7 +520,7 @@ class HistorySearch:
             "correction": metadata.get("correction"),
             "truncated": not full and len(content) > 500,
         }
-        if kind == "important_info" or (full and kind == "summaries"):
+        if kind != "messages":
             item["supporting_source_ids"] = [f"h:{gen}:messages:{i}" for i in metadata.get("source_ids", [])]
         return item
 
@@ -538,6 +549,24 @@ class HistorySearch:
             " AND j.source_id=m.source_id AND j.generation=m.generation AND j.priority=0)"
         ), params
 
+    @staticmethod
+    def _author_candidates(sid, filters, *, fts=False):
+        """Seed with the sender index. The full projection scope still verifies each hit."""
+        authors = filters["author_ids"]
+        if not authors:
+            return "", []
+        # Unary + keeps FTS5 on its MATCH cursor instead of opening one per rowid.
+        key = "(+f.rowid)" if fts else "m.id"
+        marks = ",".join("?" for _ in authors)
+        return (
+            f"""{key} IN (
+                SELECT l.item_id FROM messages_detail s INDEXED BY idx_md_session_sender
+                CROSS JOIN memory_links l ON l.source_kind='messages' AND l.source_id=s.id
+                WHERE s.session_id=? AND s.sender_id IN ({marks}) AND l.relation='derived_from'
+            ) AND """,
+            [sid, *authors],
+        )
+
     def _lexical(self, db, sid, gen, query, mode, filters, metrics, warnings, limit, deadline):
         """Search indexed terms first. Preserve substring lookup for exact/keyword,
         unindexed sources and queries without a usable lexical hit.
@@ -546,28 +575,30 @@ class HistorySearch:
 
         counts = metrics["candidate_counts"]
         indexed = []
-        # Stop candidate discovery early enough to read the matched originals.
-        db.set_progress_handler(lambda: time.monotonic() >= deadline, 10000)
+        # Leave a second inside the lexical budget for the independent original scan.
+        db.set_progress_handler(lambda: time.monotonic() >= deadline - 1, 10000)
         if "fts" in self.lexical_sources and query and mode != "timeline" and not filters["exact_phrase"]:
             words = [t for t in tokens(query) if t not in _QUERY_STOP_WORDS][:24]
             op = " AND " if filters["match_mode"] == "all" else " OR "
             match = op.join('"' + t.replace('"', '""') + '"' for t in words)
             if match:
                 scoped, args = self._projection_where(sid, gen, filters, " ".join(words))
+                prefix, authors = self._author_candidates(sid, filters, fts=True)
                 try:
                     with _stage(metrics, "fts", warnings):
                         for (item_id,) in db.execute(
                             f"""SELECT m.id FROM memory_fts f CROSS JOIN memory_items m ON m.id=f.rowid
-                            WHERE memory_fts MATCH ? AND {scoped}
-                            ORDER BY bm25(memory_fts,1.0,0.4),m.id LIMIT 301""", (match, *args)):
+                            WHERE memory_fts MATCH ? AND {prefix}{scoped}
+                            ORDER BY bm25(memory_fts,1.0,0.4),m.id LIMIT 301""", (match, *authors, *args)):
                             indexed.append(item_id)
                     counts["fts"] = len(indexed)
                 except sqlite3.OperationalError:
                     warnings.append("fts_backend_unavailable")
+        db.set_progress_handler(lambda: time.monotonic() >= deadline, 10000)
         channels = []
         # When the hybrid keyword channel has enough candidates, verify substrings
         # directly against their sources. Keep explicit keyword search exhaustive.
-        narrow = mode == "hybrid" and len(indexed) >= limit and filters["sort"] == "relevance"
+        narrow = mode == "hybrid" and len(indexed) >= limit and filters["sort"] == "relevance" and not warnings
         if narrow and (
             db.execute("SELECT 1 FROM memory_index_jobs WHERE session_id=? AND generation=? LIMIT 1",
                        (sid, gen)).fetchone()
@@ -603,7 +634,7 @@ class HistorySearch:
                 rows.extend(db.execute(f"SELECT * FROM {table} WHERE {where} ORDER BY {order} LIMIT 301", args))
             counts["original_" + kind] = len(rows)
             channels.append([self._original_item(row, kind, gen) for row in rows[:300]])
-            if warnings and warnings[-1].endswith("_query_budget_exhausted"):
+            if f"original_{kind}_query_budget_exhausted" in warnings:
                 break
         if indexed:
             channels.append(indexed[:300])
@@ -617,11 +648,15 @@ class HistorySearch:
         broad = set(filters["sources"]) == set(SOURCE_TABLES) and not any(
             filters[k] for k in ("author_ids", "subject_ids", "sender_names", "roles", "since", "until")
         )
-        clause = "" if broad else f"AND item_id IN (SELECT m.id FROM memory_items m WHERE {scoped})"
+        prefix, authors = self._author_candidates(sid, filters)
+        # For a selective ID set, seek by rowid rather than scanning every item
+        # in the session index. Ordinary full-group searches keep their plan.
+        table = "memory_items m NOT INDEXED" if prefix else "memory_items m"
+        clause = "" if broad else f"AND item_id IN (SELECT m.id FROM {table} WHERE {prefix}{scoped})"
         matches = db.execute(
             f"""SELECT item_id,content_hash,distance FROM memory_vec_{version}
                 WHERE embedding MATCH ? AND k=301 AND session_id=? {clause} ORDER BY distance""",
-            (vector, sid, *([] if broad else args)),
+            (vector, sid, *authors, *([] if broad else args)),
         ).fetchall()
         metrics["candidate_counts"]["vector"] = len(matches)
         if not matches:
@@ -721,10 +756,6 @@ class HistorySearch:
     @staticmethod
     def _append_unique(item, seen, unique, metrics):
         refs = set(item["source_ids"])
-        if item["kind"] == "important_info":
-            # The indexed copy carries message IDs in addition to the fact itself.
-            # Its supporting messages remain independent original evidence.
-            refs = {ref for ref in refs if ":important_info:" in ref} or refs
         if refs and refs <= seen:
             metrics["overlap_removed"] += 1
             return
@@ -749,20 +780,30 @@ class HistorySearch:
             f"SELECT * FROM memory_items NOT INDEXED WHERE id IN ({marks}) AND session_id=? AND generation=?"
             " AND chunk_version=?", (*ids, sid, gen, filters["chunk_version"])
         ).fetchall()
+        # Only message windows expand into multiple originals. A summary or a
+        # fact represents its own canonical record, not every message behind it.
         linked, sources = {}, {}
-        for window, kind, source_id in db.execute(
-            f"SELECT item_id,source_kind,source_id FROM memory_links WHERE item_id IN ({marks})"
-            " AND relation='derived_from' ORDER BY item_id,source_kind,source_id", ids
-        ):
-            if kind in SOURCE_TABLES:
-                linked.setdefault(window, []).append((kind, source_id))
-                sources.setdefault(kind, set()).add(source_id)
+        windows = []
+        for row in rows:
+            if row["kind"] == "messages":
+                windows.append(row["id"])
+            elif row["kind"] in SOURCE_TABLES:
+                sources.setdefault(row["kind"], set()).add(row["source_id"])
+        if windows:
+            for window, source_id in db.execute(
+                "SELECT item_id,source_id FROM memory_links WHERE item_id IN (SELECT value FROM json_each(?))"
+                " AND source_kind='messages' AND relation='derived_from' ORDER BY item_id,source_id", (encode(windows),)
+            ):
+                linked.setdefault(window, []).append(source_id)
+                sources.setdefault("messages", set()).add(source_id)
         live = {}
         for kind, keys in sources.items():
-            support = "1" if kind == "messages" else supported_sql(kind)
+            where, args = self._canonical_where(sid, kind, "", filters, include_names=True)
+            if kind != "messages":
+                where += " AND " + supported_sql(kind)
             for source in db.execute(
-                f"SELECT * FROM {SOURCE_TABLES[kind]} NOT INDEXED WHERE session_id=? "
-                f"AND id IN (SELECT value FROM json_each(?)) AND {support}", (sid, encode(sorted(keys)))
+                f"SELECT * FROM {SOURCE_TABLES[kind]} NOT INDEXED "
+                f"WHERE id IN (SELECT value FROM json_each(?)) AND {where}", (encode(sorted(keys)), *args)
             ):
                 live[kind, source["id"]] = source
         items = {}
@@ -772,70 +813,30 @@ class HistorySearch:
                 row["kind"] == "messages" and "generated_media" in filters["sources"]
             ):
                 continue
+            if row["kind"] != "messages":
+                source = live.get((row["kind"], row["source_id"]))
+                if source:
+                    item = self._original_item(source, row["kind"], gen)
+                    # A long record may have matched a later indexed chunk.
+                    item["content"] = item["excerpt"] = row["content"][:500]
+                    items[row["id"]] = [item]
+                continue
             meta = json.loads(row["metadata_json"])
-            if filters["subject_ids"] and not set(filters["subject_ids"]) & set(meta.get("subjects", [])):
-                continue
-            if (
-                row["kind"] != "messages"
-                and filters["since"]
-                and (not row["event_start"] or row["event_start"] < filters["since"])
-            ):
-                continue
-            if (
-                row["kind"] != "messages"
-                and filters["until"]
-                and (not row["event_start"] or row["event_start"] > filters["until"])
-            ):
-                continue
             links = linked.get(row["id"], ())
             originals = []
             stale = False
-            for kind, source_id in links:
-                source = live.get((kind, source_id))
+            for source_id in links:
+                source = live.get(("messages", source_id))
                 if not source:
-                    stale = True
-                    break
-                if kind == "messages" and source["is_thinking"]:
-                    stale = True
-                    break
+                    continue
                 source_hashes = meta.get("source_hashes", {})
-                if (
-                    kind == "messages"
-                    and str(source_id) in source_hashes
-                    and digest(source["content"]) != source_hashes[str(source_id)]
-                ):
+                if str(source_id) in source_hashes and digest(source["content"]) != source_hashes[str(source_id)]:
                     stale = True
                     break
-                if kind == "messages":
-                    if source_id in filters.get("exclude_message_ids", []):
-                        continue
-                    if filters["since"] and source["timestamp"] < filters["since"]:
-                        continue
-                    if filters["until"] and source["timestamp"] > filters["until"]:
-                        continue
-                    if (
-                        "generated_media" in filters["sources"]
-                        and "messages" not in filters["sources"]
-                        and not (
-                            source["role"] == "assistant"
-                            and any(marker in source["content"] for marker in ("【生成图片", "【语音", "【表情包"))
-                        )
-                    ):
-                        continue
-                    if filters["author_ids"] and str(source["sender_id"]) not in filters["author_ids"]:
-                        continue
-                    if filters["roles"] and source["role"] not in filters["roles"]:
-                        continue
-                    if filters["sender_names"] and not any(
-                        n in (source["name"] or "") for n in filters["sender_names"]
-                    ):
-                        continue
-                    originals.append(self._original_item(source, kind, gen))
-                elif not filters["author_ids"] and not filters["roles"] and not filters["sender_names"]:
-                    originals.append(self._original_item(source, kind, gen))
+                originals.append(self._original_item(source, "messages", gen))
             if stale or not originals:
                 continue
-            if row["kind"] == "messages" and len(originals) < len(links):
+            if len(originals) < len(links):
                 # A window ID expands to every linked message. Return the matching
                 # originals so their IDs, timestamps and subsequent reads agree.
                 items[row["id"]] = originals
@@ -862,7 +863,7 @@ class HistorySearch:
                     "event_time": row["event_start"],
                     "recorded_at": row["recorded_at"],
                     "provenance": meta.get("provenance"),
-                    "evidence_kind": "message_window" if row["kind"] == "messages" else "derived_assertion",
+                    "evidence_kind": "message_window",
                     "assertion": meta.get("assertion"),
                     "read_state": "excerpt",
                     "truncated": len(content) > 500,

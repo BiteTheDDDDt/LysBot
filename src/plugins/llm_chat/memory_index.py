@@ -78,6 +78,8 @@ SCHEMA = [
         item_id INTEGER NOT NULL, source_kind TEXT NOT NULL, source_id INTEGER NOT NULL,
         relation TEXT NOT NULL DEFAULT 'derived_from', PRIMARY KEY(item_id,source_kind,source_id,relation))""",
     "CREATE INDEX IF NOT EXISTS idx_memory_links_source ON memory_links(source_kind,source_id)",
+    # IDs are globally unique AUTOINCREMENT keys shared by every vector version.
+    "CREATE TABLE IF NOT EXISTS memory_vector_deletes (item_id INTEGER PRIMARY KEY)",
     """CREATE TABLE IF NOT EXISTS memory_index_jobs (
         id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, kind TEXT NOT NULL,
         source_id INTEGER NOT NULL, generation INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
@@ -552,10 +554,12 @@ class MemoryIndex:
                         db.execute("DELETE FROM memory_fts WHERE rowid=?", (prior["id"],))
                     db.execute("DELETE FROM memory_links WHERE item_id=?", (prior["id"],))
                     db.execute("DELETE FROM memory_items WHERE id=?", (prior["id"],))
-                if old:
-                    db.execute(
-                        "INSERT OR REPLACE INTO kv_meta(key,value) VALUES(?,'pending')",
-                        ("memory_purge:" + job["session_id"],),
+                if old and _vector_tables(db):
+                    # Durable in the same transaction as window replacement. The
+                    # worker can drain these after a restart or extension outage.
+                    db.executemany(
+                        "INSERT OR IGNORE INTO memory_vector_deletes(item_id) VALUES(?)",
+                        [(prior["id"],) for prior in old.values()],
                     )
                 db.execute("DELETE FROM memory_index_jobs WHERE id=? AND revision=?", (job["id"], job["revision"]))
             return True
@@ -662,16 +666,28 @@ class MemoryIndex:
 
         with connect(self.path, operation="memory_index._purge") as db:
             pending = db.execute("SELECT key FROM kv_meta WHERE key LIKE 'memory_purge:%' AND value='pending'").fetchall()
+            deletes = db.execute("SELECT item_id FROM memory_vector_deletes ORDER BY item_id LIMIT 128").fetchall()
             for row in pending:
                 sid = row[0].split(":", 1)[1]
                 purge_cache(self.path, sid, generation(db, sid))
         if time.time() - self._last_cache_sweep > 300:
             expire_cache(self.path)
             self._last_cache_sweep = time.time()
-        if not pending or not self.vector_available:
+        if not (pending or deletes) or not self.vector_available:
             return
         with connect(self.path, vectors=True, operation="memory_index._purge_vectors") as db:
             tables = _vector_tables(db)
+            if deletes:
+                db.execute("BEGIN IMMEDIATE")
+                dead = [row for row in deletes if not db.execute(
+                    "SELECT 1 FROM memory_items WHERE id=?", row
+                ).fetchone()]
+                for table in tables:
+                    db.executemany(f"DELETE FROM {table} WHERE item_id=?", dead)
+                db.executemany("DELETE FROM memory_vector_deletes WHERE item_id=?", deletes)
+                db.commit()
+            # Older deployments queued the entire session. Honor the remaining
+            # markers without creating any more for ordinary window changes.
             for row in pending:
                 sid = row[0].split(":", 1)[1]
                 for table in tables:

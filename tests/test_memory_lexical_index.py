@@ -1,9 +1,10 @@
 """Exercise the real FTS5 migration, including writes between its batches."""
+import sqlite3
 import struct
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import aiosqlite
 import nonebot
@@ -13,6 +14,8 @@ nonebot.init()
 from src.plugins.llm_chat import memory_index as index
 from src.plugins.llm_chat.memory_schema import initialize_schema
 from src.plugins.llm_chat.retrieval import HistorySearch
+
+VECTOR = struct.pack("<512f", 1.0, *([0.0] * 511))
 
 
 class LexicalIndexTests(unittest.IsolatedAsyncioTestCase):
@@ -209,3 +212,137 @@ class LexicalIndexTests(unittest.IsolatedAsyncioTestCase):
             plan = " ".join(row[3] for row in db.execute("EXPLAIN QUERY PLAN " + statements[0]))
             self.assertIn("INTEGER PRIMARY KEY (rowid>? AND rowid<?)", plan)
             self.assertNotIn("TEMP B-TREE", plan)
+
+    async def test_derived_hits_keep_their_body_and_do_not_consume_the_last_correction(self):
+        sid = "group_7"
+        first = "2026-10-01T10:00:00"
+        correction = "Correction: quartz replaces jade"
+        summary = "quartz quartz quartz"
+        with index.connect(self.path) as db:
+            db.executemany("""INSERT INTO messages_detail(session_id,role,sender_id,content,timestamp)
+                VALUES ('group_7','user',42,?,?)""",
+                [("earlier discussion", first)] * 49 + [(correction, "2026-10-01T11:00:00")])
+            meta = dict(source_ids=list(range(1, 51)), event_start=first, event_end="2026-10-01T11:00:00",
+                        source_hashes={"50": index.digest(correction)}, provenance="derived")
+            db.execute("INSERT INTO summaries(session_id,content,created_at,provenance_json) VALUES(?,?,?,?)",
+                       (sid, summary, first, index.encode(meta)))
+            db.execute("""INSERT INTO important_info(session_id,user_id,info_type,content,created_at,provenance_json)
+                VALUES(?,42,'user_preference','quartz preference',?,?)""",
+                (sid, first, index.encode(dict(meta, source_ids=[50]))))
+        while self.worker._project_one():
+            pass
+        search = HistorySearch(self.path)
+        opts = dict(query="quartz", mode="keyword", since=first)
+        for channels in ({"fts"}, {"original"}, {"fts", "original"}):
+            search.lexical_sources = channels
+            found = await search.search(sid, **opts, exclude_message_ids=[999])
+            self.assertEqual(len(found["items"]), 3, found)
+            hits = {item["kind"]: item for item in found["items"]}
+            for kind, text, size in (("summaries", summary, 50), ("important_info", "quartz preference", 1)):
+                hit = hits[kind]
+                self.assertEqual(hit["excerpt"], text)
+                self.assertEqual(hit["source_ids"], [f"h:0:{kind}:1"])
+                self.assertEqual(len(hit["supporting_source_ids"]), size)
+                self.assertEqual(hit["supporting_source_ids"][-1], "h:0:messages:50")
+                opened = await search.read(sid, ids=[hit["id"], hits["messages"]["id"]])
+                self.assertEqual([row["content"] for row in opened["items"]], [text, correction])
+            hidden = await search.search(sid, **opts, exclude_message_ids=[50])
+            self.assertEqual(hidden["status"], "empty", hidden)
+            earlier = await search.search(sid, **opts, sources=["summaries"], until="2026-10-01T10:15:00")
+            self.assertEqual(earlier["status"], "empty", earlier)
+        with index.connect(self.path) as db:
+            db.execute("UPDATE messages_detail SET content='revoked' WHERE id=50")
+        invalid = await search.search(sid, **opts)
+        self.assertEqual(invalid["items"], [])
+
+    async def test_author_preselection_preserves_scoped_fts_and_vector_hits(self):
+        with index.connect(self.path) as db:
+            db.executemany("""INSERT INTO messages_detail(session_id,role,sender_id,name,content,timestamp)
+                VALUES (?,'user',?,'Finch',?,?)""", [
+                (f"group_{group}", author, f"quartz {i}", f"2026-10-01T{hour:02d}:00:00")
+                for i, (group, author, hour) in enumerate([
+                    (7, 42, 8), (7, 42, 9), (7, 55, 9), (7, 43, 10), (7, 42, 11), (8, 42, 9),
+                ])
+            ])
+        self.worker._prepare_vectors()
+        while self.worker._project_one():
+            pass
+        rows = self.worker._pending_vectors()
+        self.worker._commit_vectors(rows, [VECTOR] * len(rows))
+        search = HistorySearch(self.path)
+        search.lexical_sources = {"fts"}
+        with patch("src.plugins.llm_chat.retrieval.embed", AsyncMock(return_value=[VECTOR])):
+            for authors, expected in [([42, "43"], [2, 4]), ([42], [2]), ([999], [])]:
+                opts = dict(query="quartz", author_ids=authors, since="2026-10-01T09:00:00",
+                            sender_names=["Finch"], exclude_message_ids=[5])
+                found = await search.search("group_7", **opts)
+                with patch.object(search, "_author_candidates", return_value=("", [])):
+                    reference = await search.search("group_7", **opts)
+                self.assertEqual(found["items"], reference["items"])
+                self.assertEqual(found["warnings"], [], found)
+                for key in ("fts", "vector"):
+                    self.assertEqual(found["metrics"]["candidate_counts"][key], len(expected))
+                self.assertCountEqual([ref for item in found["items"] for ref in item["source_ids"]],
+                                      [f"h:0:messages:{mid}" for mid in expected])
+
+    async def test_fts_deadline_leaves_time_for_original_scan(self):
+        self.seed()
+        search = HistorySearch(self.path)
+        found = await search.search("group_7", query="second", mode="keyword", author_ids=[7654321])
+        metrics, warnings = {"candidate_counts": {}}, []
+        with index.connect(self.path) as db, patch("src.plugins.llm_chat.retrieval.time") as clock:
+            db.execute("SELECT 1 FROM memory_fts LIMIT 1").fetchone()
+            # Run SQLite's actual interrupt callback on every VM step, already
+            # inside the last second of the keyword budget.
+            clock.monotonic.return_value = 6.5
+            connection = Mock(wraps=db)
+            connection.set_progress_handler.side_effect = lambda handler, _: db.set_progress_handler(handler, 1)
+            channels = search._lexical(connection, "group_7", 0, "second", "keyword", found["effective_filters"],
+                                       metrics, warnings, limit=8, deadline=7)
+        self.assertEqual(warnings, ["fts_query_budget_exhausted"])
+        self.assertEqual(channels[0][0]["id"], "h:0:messages:2")
+        self.assertIn("original_important_info", metrics["candidate_counts"])
+
+    async def test_vector_delete_queue_is_atomic_and_survives_restart_and_version_changes(self):
+        self.seed()
+        self.worker._prepare_vectors()
+        rows = self.worker._pending_vectors()
+        self.worker._commit_vectors(rows, [VECTOR] * len(rows))
+        table = f"memory_vec_{self.worker.version}"
+        previous = "memory_vec_aaaaaaaaaaaaaaaa"
+        with index.connect(self.path, vectors=True) as db:
+            db.execute(f"""CREATE VIRTUAL TABLE {previous} USING vec0(
+                item_id INTEGER PRIMARY KEY, embedding float[512], session_id TEXT PARTITION KEY)""")
+            db.execute(f"INSERT INTO {previous}(item_id,embedding,session_id) VALUES(1,?,'group_7')", (VECTOR,))
+            db.execute("DELETE FROM messages_detail WHERE id=1")
+        self.assertTrue(self.worker._project_one())
+        self.worker._purge()  # extension unavailable
+        with index.connect(self.path) as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT item_id FROM memory_vector_deletes")], [1])
+            self.assertFalse(db.execute("SELECT 1 FROM kv_meta WHERE key LIKE 'memory_purge:%'").fetchone())
+            db.execute("""CREATE TRIGGER break_delete BEFORE DELETE ON memory_vector_deletes
+                BEGIN SELECT RAISE(ABORT,'interrupted purge'); END""")
+        self.worker.vector_available = True
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "interrupted purge"):
+            self.worker._purge()
+        with index.connect(self.path, vectors=True) as db:
+            db.execute("DROP TRIGGER break_delete")
+            for name in (table, previous):
+                self.assertTrue(db.execute(f"SELECT 1 FROM {name} WHERE item_id=1").fetchone())
+            # A still-live ID cannot be removed even if the queue contains it.
+            db.execute("INSERT INTO memory_vector_deletes VALUES(2)")
+        await self.restart()
+        self.worker.vector_available = True
+        self.worker._purge()
+        with index.connect(self.path, vectors=True) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM memory_vector_deletes").fetchone())
+            self.assertFalse(db.execute(f"SELECT 1 FROM {previous}").fetchone())
+            self.assertCountEqual([r[0] for r in db.execute(f"SELECT item_id FROM {table}")], [2, 3])
+            db.execute(f"""INSERT INTO {table}(item_id,embedding,session_id,content_hash)
+                VALUES(999,?,'group_7','legacy orphan')""", (VECTOR,))
+            db.execute("INSERT INTO kv_meta VALUES('memory_purge:group_7','pending')")
+        self.worker._purge()
+        with index.connect(self.path, vectors=True) as db:
+            self.assertCountEqual([r[0] for r in db.execute(f"SELECT item_id FROM {table}")], [2, 3])
+            self.assertEqual(db.execute("SELECT value FROM kv_meta WHERE key='memory_purge:group_7'").fetchone()[0],
+                             "complete")
