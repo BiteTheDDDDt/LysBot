@@ -61,7 +61,7 @@ class JrrpPlanningTests(unittest.IsolatedAsyncioTestCase):
             return result
         try:
             with patch.object(agent_runner, '_runtime_path', None), \
-                 patch.object(commands, '_build_jrrp_memory_context', AsyncMock(return_value='本人近况尚待查找')), \
+                 patch.object(commands, '_build_jrrp_memory_context', AsyncMock(return_value=('本人近况尚待查找', []))), \
                  patch.object(commands, 'daily_luck_score', return_value=49), \
                  patch.object(commands, '_record_command_interaction', AsyncMock()), \
                  patch.object(commands.jrrp_cmd, 'send', AsyncMock(return_value={'message_id': 9})) as send, \

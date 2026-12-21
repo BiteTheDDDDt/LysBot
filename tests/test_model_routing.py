@@ -211,7 +211,7 @@ class RoutingExecutionTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.dict(os.environ, TEST_MODEL_ENV, clear=True),
             patch.object(commands.memory_manager, 'get_session_model', return_value='openai:chat-override'),
-            patch.object(commands, '_build_jrrp_memory_context', AsyncMock(return_value='')),
+            patch.object(commands, '_build_jrrp_memory_context', AsyncMock(return_value=('', []))),
             patch.object(commands, '_record_command_interaction', AsyncMock()),
             patch.object(commands.jrrp_cmd, 'send', AsyncMock()),
             patch.object(commands.model_manager, 'run_turn', AsyncMock(return_value='50')) as chat,

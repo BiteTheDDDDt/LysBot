@@ -212,7 +212,7 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
             refs = _fresh_links(ref, old, available, cutoff)
             if not refs:
                 continue
-            checked[ref] = {**old, "read_state": "native_search" if native else "recovered_lead"}
+            checked[ref] = dict(old)
             item = {"id": ref, "kind": "web", "excerpt": old.get("excerpt", "")[:4000 if native else 900],
                     "freshness": "previous_turn_not_refetched"}
             if native:
@@ -220,11 +220,12 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
                             searched_at=old.get("searched_at"), truncated=bool(old.get("truncated")),
                             related_sources=[{"id": key, "url": available[key].get("url")} for key in refs])
             else:
+                item["read_state"] = old.get("read_state", "recovered_lead")
                 item["url"] = available[ref].get("url")
                 item["retrieved_at"] = available[ref].get("fetched_at") or available[ref]["created_at"]
                 if _platform(old) != "web":
                     item.update({k: old[k] for k in ("title", "author", "published_at", "provenance") if k in old})
-                    item.update(query=available[ref].get("query") or old.get("title"), read_state="recovered_lead")
+                    item["query"] = available[ref].get("query") or old.get("title")
                     # Legacy notes joined a one-line body and its sampled comments with newlines.
                     if old["provenance"] == "xhs":
                         body, *comments = old.get("excerpt", "").split("\n")
@@ -242,7 +243,7 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
                 sources.append({"id": ref, "kind": "knowledge", "title": fresh["title"],
                                 "document_id": fresh["document_id"], "excerpt": fresh["excerpt"][:900],
                                 "truncated": fresh["truncated"] or len(fresh["excerpt"]) > 900})
-        elif ref.startswith("qq:") and old.get("kind") == "group_facts":
+        elif ref.startswith("qq:") and old.get("kind") in {"group_facts", "group_notice"}:
             sources.append({**old, "id": ref, "freshness": "previous_turn_not_refetched"})
         elif ref.startswith(("h:", "i:")):
             items, missing = await _history_sources(run, ref, old, checked, updated, 8 - len(sources))
@@ -304,7 +305,7 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
         origin = item.get("context_origin_at", evidence.get(ref, {}).get("context_origin_at", updated))
         run.evidence.setdefault(ref, {**item, "context_origin_at": origin})
         if ref.startswith("w:"):
-            refs = item.get("source_ids", [ref]) if item["read_state"] == "native_search" else [ref]
+            refs = item.get("source_ids", [ref]) if item.get("read_state") == "native_search" else [ref]
             for key in refs:
                 run.sources.setdefault(key, {k: v for k, v in available[key].items() if k != "body"})
     return note

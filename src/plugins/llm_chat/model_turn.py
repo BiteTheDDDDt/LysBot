@@ -201,8 +201,11 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         # The provisional chat length rules would bias format selection before tool results arrive.
         mode = "tiny" if policy.tiny else "detailed" if policy.detailed else "sentence"
         provisional = policy.system_hint()
+        intent = f"参与规划暂定 reply_mode={mode}。"
+        if policy.tiny:
+            intent += "简单接梗就保持 tiny，让 chat 用一两个词接住。"
         planning_instructions = [
-            replace(m, content=m.content.replace(provisional, f"参与规划暂定 reply_mode={mode}。", 1))
+            replace(m, content=m.content.replace(provisional, intent, 1))
             for m in instructions
         ]
     if runner.reply_policy and runner.reply_policy.scene == "fact_check":
@@ -260,6 +263,14 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     if not str(plan).strip():
         return plan
     runner.planning_result = str(plan)[:4000]
+    # Keep the planner's selected originals available to follow-ups. The rest
+    # are candidates only. User-visible citations are recorded at delivery.
+    if runner.injected_memories:
+        from .source_links import citation_tokens
+        selected = citation_tokens(runner.planning_result, {})
+        for item in runner.injected_memories:
+            if item.get("kind") == "messages" and item["id"] in selected and not item.get("invalidated_by"):
+                runner.evidence.setdefault(item["id"], {**item, "stage": "selected", "read_state": "excerpt"})
     await runner.checkpoint()
     await runner.validate_scope()
     if optional_participation and not runner.should_reply:

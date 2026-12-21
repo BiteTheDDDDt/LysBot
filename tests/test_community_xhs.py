@@ -89,6 +89,41 @@ class XiaohongshuTests(unittest.IsolatedAsyncioTestCase):
             await xhs.search(BASE, "旅行", 1)
         self.assertEqual(self.request.await_count, len(cases) + 1)
 
+    async def test_queued_and_inflight_timeouts_are_counted_without_exposing_args(self):
+        from src.plugins.llm_chat import tools
+        from src.plugins.llm_chat.agent_runner import AgentRunner, current_run
+        from src.plugins.llm_chat.config import config
+
+        self.enterContext(patch.dict(os.environ, XHS_MCP_URL=BASE))
+        self.enterContext(patch.object(config, "agentic_search_enabled", True))
+        self.enterContext(patch.object(config, "agent_tool_timeout", 0.06))
+        run = AgentRunner("group_1")
+        self.addCleanup(current_run.reset, current_run.set(run))
+
+        async def slow(request):
+            await asyncio.Event().wait()
+
+        self.request.side_effect = slow
+        for i, stage in enumerate(("outer", "browser", "request")):
+            with (
+                self.subTest(stage=stage),
+                patch.object(run, "_read_slots", asyncio.Semaphore(int(stage != "outer"))),
+                patch.object(xhs, "_browser", asyncio.Semaphore(int(stage != "browser"))),
+            ):
+                args = json.dumps({"platform": "xhs", "query": f"private-{i}"})
+                result = await run.execute("search_community", args, tools.execute_tool)
+                self.assertEqual(json.loads(result)["error"]["code"], "tool_timeout")
+                metric = run.tool_metrics[-1]
+                self.assertEqual(metric["call"], i + 1)
+                self.assertEqual(metric["error_code"], "tool_timeout")
+                self.assertGreater(metric["request_ms" if stage == "request" else "queue_ms"], 0)
+                self.assertEqual("request_ms" in metric, stage == "request")
+        self.request.assert_awaited_once()
+        await run.finish("complete", "ok")
+        self.assertEqual(len(run.final_answer["tool_limitations"]), 3)
+        self.assertNotIn("private-", str(run.tool_metrics))
+        self.assertNotIn("mock-service-key", str(run.tool_metrics))
+
     async def test_parallel_browser_reads_share_one_slot(self):
         active = 0
 

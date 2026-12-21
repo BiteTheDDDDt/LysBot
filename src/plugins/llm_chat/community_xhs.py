@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 import httpx
 
 from .config import config
+from .execution import operation_slot, timed_stage
 
 # Each request opens a browser using the same Xiaohongshu session.
 _browser = asyncio.Semaphore(1)
@@ -24,10 +25,11 @@ async def _post(base_url, route, payload):
     token = os.getenv("XHS_MCP_TOKEN", "").strip()
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
-        async with _browser, httpx.AsyncClient(
+        async with operation_slot(_browser), httpx.AsyncClient(
             timeout=httpx.Timeout(config.agent_tool_timeout, connect=3), trust_env=False, follow_redirects=False,
         ) as client:
-            response = await client.post(f"{base_url.rstrip('/')}/api/v1/feeds/{route}", json=payload, headers=headers)
+            with timed_stage("request_ms"):
+                response = await client.post(f"{base_url.rstrip('/')}/api/v1/feeds/{route}", json=payload, headers=headers)
         if response.status_code in (401, 403):
             raise RuntimeError("xhs_auth_failed")
         body = _expect(response.json(), dict)

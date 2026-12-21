@@ -8,6 +8,8 @@ import re
 from contextlib import suppress
 from datetime import UTC, datetime
 
+from .execution import timed_stage
+
 
 async def _items(*args: str) -> list[dict]:
     # Only the CLI's credential and executable lookup environment may reach the child.
@@ -22,7 +24,8 @@ async def _items(*args: str) -> list[dict]:
     except (OSError, ValueError):
         raise RuntimeError("zhihu_cli_unavailable") from None
     try:
-        raw, _ = await proc.communicate()
+        with timed_stage("request_ms"):
+            raw, _ = await proc.communicate()
     except OSError:
         raise RuntimeError("zhihu_unavailable") from None
     finally:

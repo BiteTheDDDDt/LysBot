@@ -208,8 +208,9 @@ class MemoryReliabilityTests(unittest.IsolatedAsyncioTestCase):
         await self.db.execute("INSERT OR REPLACE INTO kv_meta(key,value) VALUES('memory_generation:group_71','4')")
         await self.db.commit()
         with patch.object(commands, "memory_manager", self.manager):
-            text = await commands._build_jrrp_memory_context(101, 71)
-            self.assertEqual(await commands._build_jrrp_memory_context(999, 71), "")
+            text, refs = await commands._build_jrrp_memory_context(101, 71)
+            self.assertEqual(await commands._build_jrrp_memory_context(999, 71), ("", []))
+        self.assertEqual([r["id"] for r in refs], [f"h:4:messages:{own.source_id}"])
         self.assertIn(f"h:4:messages:{own.source_id}", text)
         self.assertIn("周末准备露营", text)
         for other in ("同名群友", "另一个群", "查询今日人品", "上次评语"):
@@ -221,7 +222,8 @@ class MemoryReliabilityTests(unittest.IsolatedAsyncioTestCase):
         for role, content in [("user", "准备露营"), ("assistant", "上次评语"), ("user", "到山顶了"), ("user", "查询今日人品")]:
             await self.manager.add_message(101, role, content)
         with patch.object(commands, "memory_manager", self.manager):
-            text = await commands._build_jrrp_memory_context(101)
+            text, refs = await commands._build_jrrp_memory_context(101)
+        self.assertEqual(len(refs), 2)
         self.assertLess(text.index("准备露营"), text.index("到山顶了"))
         self.assertNotIn("上次评语", text)
         self.assertNotIn("查询今日人品", text)

@@ -11,6 +11,7 @@ from .markdown_card import MarkdownCardUnsupported, render_markdown_card
 from .qq_addressing import MENTION_SLOT, QQAddressing
 from .reply_policy import SHORT_REPLY, finalize_reply_text
 from .response_safety import INVALID_REPLY, is_tool_call_text
+from .source_links import SOURCE_LINK, destination
 from .utils import clean_response, normalize_qq_text
 
 
@@ -25,17 +26,6 @@ class PreparedText:
     payload: Message | str | GroupForward
 
 
-# Only extract complete HTTP(S) destinations. Leave other Markdown to the
-# renderer's normal copyable fallback. No URL is opened during rendering.
-_SOURCE = re.compile(
-    r"^[ \t]*(?P<standalone>https?://[^\s<>|｜]+)[ \t]*\r?$"
-    r"|(?P<image>!)?\[(?P<label>[^\[\]\n]*)\]\((?P<link>https?://(?:[^\s<>()]|\([^\s<>()]*\))+)\)"
-    r"|<(?P<auto>https?://[^\s<>]+)>"
-    r"|(?P<bare>https?://[^\s<>|`，。；！？、【】《》“”｜]+)",
-    re.I | re.M,
-)
-
-
 def _card_sources(body: str) -> tuple[str, list[str]]:
     """Replace URLs with numbered references only in the copy used for drawing."""
     sources: dict[str, str] = {}
@@ -43,17 +33,7 @@ def _card_sources(body: str) -> tuple[str, list[str]]:
     def reference(match: re.Match) -> str:
         if match["image"]:
             raise MarkdownCardUnsupported("image")
-        raw = match["standalone"] or match["link"] or match["auto"] or match["bare"]
-        url = raw
-        if match["bare"]:
-            url = raw.rstrip(".,;!")
-            # Preserve parentheses in the address, including nested ones. Only
-            # peel a closing delimiter supplied by the surrounding sentence.
-            for left, right in (("(", ")"), ("（", "）")):
-                if url.endswith(right) and url.count(right) > url.count(left):
-                    url = url[:-1]
-            if match.start() and body[match.start() - 1] == "*":
-                url = url.rstrip("*")
+        url, suffix = destination(match)
         try:
             parsed = urlsplit(url)
             if not parsed.hostname or parsed.username is not None:
@@ -62,9 +42,9 @@ def _card_sources(body: str) -> tuple[str, list[str]]:
             raise MarkdownCardUnsupported("invalid_link") from error
         marker = sources.setdefault(url, f"〔{len(sources) + 1}〕")
         label = match["label"] or ""
-        return (label if label != url else "") + marker + raw[len(url):]
+        return (label if label != url else "") + marker + suffix
 
-    page = _SOURCE.sub(reference, body)
+    page = SOURCE_LINK.sub(reference, body)
     if not sources:
         return page, []
     lines = page.rstrip().splitlines()

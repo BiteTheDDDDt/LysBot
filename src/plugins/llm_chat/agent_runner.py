@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import re
 import time
 import uuid
 from contextvars import ContextVar
@@ -16,6 +15,7 @@ from .delivery import has_message_receipt
 from .logging_setup import general_logger
 from .model_types import _step_tokens, current_model_call
 from .response_safety import INVALID_REPLY, is_tool_call_text
+from .source_links import citation_tokens
 
 current_run: ContextVar[AgentRunner | None] = ContextVar("agent_run", default=None)
 _current_action: ContextVar[str | None] = ContextVar("agent_action", default=None)
@@ -114,6 +114,7 @@ class AgentRunner:
         self.final_answer = None
         self.model_path = None
         self.outcomes = {}
+        self.tool_metrics = []
         self.step_metrics = []
         self._context_sections = {}
         self.user_question = ""
@@ -216,7 +217,18 @@ class AgentRunner:
                     if item.get("invalidated_by"):
                         continue
                     _, gen, kind, mid = item["id"].split(":")
-                    if kind not in {"summaries", "important_info"} or int(gen) != self.memory_generation:
+                    if int(gen) != self.memory_generation:
+                        return False
+                    if kind == "messages":
+                        row = db.execute(
+                            "SELECT content, sender_id FROM messages_detail WHERE id=? AND session_id=? "
+                            "AND role='user' AND is_thinking=0", (int(mid), self.session_id),
+                        ).fetchone()
+                        if (not row or row["sender_id"] != item["sender_id"]
+                                or digest(row["content"]) != item["content_hash"]):
+                            return False
+                        continue
+                    if kind not in {"summaries", "important_info"}:
                         return False
                     row = db.execute(f"SELECT * FROM {kind} WHERE id=? AND session_id=? AND {active_sql(kind)}",
                                      (int(mid), self.session_id)).fetchone()
@@ -255,6 +267,7 @@ class AgentRunner:
             "sources": {key: {k: v for k, v in source.items() if k != "body"} for key, source in self.sources.items()},
             "actions": self.actions,
             "tool_calls": self.tool_calls,
+            "tool_metrics": self.tool_metrics,
             "rejected_tool_calls": self.rejected_tool_calls,
             "tool_round": self.tool_round,
             "remaining": self.remaining(),
@@ -316,40 +329,34 @@ class AgentRunner:
     async def finish(self, status, answer=None):
         self.status = status
         if answer is not None:
-            cited_tokens = set(re.findall(r"[A-Za-z0-9_:-]+", str(answer)))
-
-            def cited(ref, value):
-                if ref in cited_tokens:
-                    return True
-                url = self.sources.get(ref, {}).get("url") or value.get("url")
-                # A question link is a prefix of every answer link below it.
-                return url and url in str(answer) and re.search(
-                    re.escape(url) + r"(?![a-zA-Z0-9_/%#?=&+-]|\.[a-zA-Z0-9])", str(answer)
-                )
-
-            verdict = self.identity_verdict or {}
-            if verdict.get("status") == "verified":
-                cited_tokens.update(verdict["evidence_ids"])
             cutoff = time.time() - config.agent_context_ttl_seconds
 
             def attributable(key, item):
+                if item.get("read_state") not in READ_STATES:
+                    return False
                 # A previous page may be cited again without being fetched again.
                 if key.startswith("w:") and "context_origin_at" in item:
                     refs = item.get("source_ids") or [key]
                     return item["context_origin_at"] >= cutoff and all(
                         self.sources.get(ref, {}).get("created_at", 0) >= cutoff for ref in refs
                     )
-                return item.get("read_state") in READ_STATES
+                return True
 
+            # Providers often list a clean URL as a browsed snippet and cite
+            # the same page with tracking. Only the actual citation competes.
+            eligible = {
+                ref: self.sources.get(ref, {}).get("url") or value.get("url")
+                for key, value in self.evidence.items() if attributable(key, value)
+                for ref in (value.get("source_ids", [key]) if value.get("read_state") == "native_search" else [key])
+            }
+            cited_tokens = citation_tokens(str(answer), eligible)
+            verdict = self.identity_verdict or {}
+            if verdict.get("status") == "verified":
+                cited_tokens.update(verdict["evidence_ids"])
             self.final_answer = {
                 "answer": str(answer),
                 "model_path": self.model_path,
-                "evidence_ids": list(dict.fromkeys(
-                    ref for key, value in self.evidence.items()
-                    if attributable(key, value)
-                    for ref in (value.get("source_ids", [key]) if value.get("read_state") == "native_search" else [key])
-                    if cited(ref, value)
-                )),
+                "evidence_ids": [ref for ref in eligible if ref in cited_tokens],
                 "read_evidence_ids": [
                     key for key, value in self.evidence.items()
                     if value.get("read_state") in READ_STATES
@@ -534,6 +541,7 @@ class AgentRunner:
                 "message": "请用已有结果完成答复，保留尚未确认的部分，不再开启检索。",
             }}, ensure_ascii=False)
         self.tool_calls += 1
+        call_number = self.tool_calls
         try:
             if len(raw_args) > 20000:
                 raise ValueError("arguments_too_large")
@@ -582,13 +590,17 @@ class AgentRunner:
                 return prior.get("result") or "已有执行尝试，状态未知；不得自动重复执行。"
             self.actions[key] = {"name": name, "status": "started"}
             await self.checkpoint(strict=True)
+        started = time.monotonic()
+        timings = {}
         try:
             policy = CAPABILITIES[name].execution if name in CAPABILITIES else ExecutionPolicy(name)
             reserve = self.research_reserve() if self.planning_active and name in READ_TOOLS else (1 if name in READ_TOOLS else 0)
-            limit = max(0.01, min(policy.timeout() if policy.timeout else self.remaining(),
-                                  self.remaining() - reserve))
+            remaining = max(0.01, self.remaining() - reserve)
+            limit = min(policy.timeout(), remaining) if policy.timeout else remaining
             async with execution_scope(policy, session_id=self.session_id, run_id=self.id,
-                                       timeout=limit, slots=self._read_slots if name in READ_TOOLS else None):
+                                       timeout=limit, slots=self._read_slots if name in READ_TOOLS else None,
+                                       turn_deadline=asyncio.get_running_loop().time() + remaining,
+                                       timings=timings if name in READ_TOOLS else None):
                 if name in READ_TOOLS:
                     result = await execute_tool(name, args)
                 else:
@@ -604,7 +616,9 @@ class AgentRunner:
                     return json.dumps({"delivery_status": "sent", "receipt": action.get("receipt")})
                 action["status"] = "unknown"
                 await self.checkpoint()
-            return json.dumps({"status": "unavailable", "error": {"code": "tool_timeout", "retryable": name in READ_TOOLS}})
+            result = json.dumps({"status": "unavailable", "error": {"code": "tool_timeout", "retryable": name in READ_TOOLS}})
+            if name not in READ_TOOLS:
+                return result
         except BaseException:
             if name not in READ_TOOLS:
                 if self.actions[key]["status"] != "sent":
@@ -612,6 +626,7 @@ class AgentRunner:
                 await self.checkpoint()
             raise
         if name in READ_TOOLS:
+            timings["elapsed_ms"] = round((time.monotonic() - started) * 1000)
             try:
                 data = json.loads(str(result))
             except (TypeError, ValueError):
@@ -625,8 +640,10 @@ class AgentRunner:
             if isinstance(data.get("error"), dict):
                 # Preserve the sanitized records, never arbitrary tool payloads.
                 detail = data["error"]
+                timings["error_code"] = detail.get("code")
                 if detail.get("observed_at") and detail.get("operation"):
                     self.api_errors = (self.api_errors + [detail])[-8:]
+            self.tool_metrics.append({"call": call_number, "tool": name, "status": data.get("status"), **timings})
             added = bool(name == "inspect_memory" and (
                 data.get("request_interactions") or (data.get("research") or {}).get("sources")
             ))

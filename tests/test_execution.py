@@ -17,6 +17,31 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         conversation.start()
 
+    async def test_queue_wait_belongs_to_turn_but_preserves_read_budget(self):
+        from src.plugins.llm_chat.execution import operation_slot
+        loop = asyncio.get_running_loop()
+        policy = ExecutionPolicy("read")
+        # Each step fits independently. The second wait is inside the tool
+        # (the shared browser), after admission to this turn's read queue.
+        gate = asyncio.Semaphore(0)
+        loop.call_later(0.12, gate.release)
+        metrics = {}
+        async with execution_scope(policy, timeout=0.3, slots=gate, timings=metrics,
+                                   turn_deadline=loop.time() + 2):
+            browser = asyncio.Semaphore(0)
+            loop.call_later(0.12, browser.release)
+            async with operation_slot(browser):
+                await asyncio.sleep(0.12)
+        self.assertGreaterEqual(metrics["queue_ms"], 200)
+
+        gate = asyncio.Semaphore(0)
+        loop.call_later(0.05, gate.release)
+        with self.assertRaises(TimeoutError):
+            async with execution_scope(policy, timeout=0.3, slots=gate, timings={},
+                                       turn_deadline=loop.time() + 0.12):
+                await asyncio.sleep(0.2)
+        self.assertFalse(gate.locked())
+
     async def test_invalidated_queued_work_never_enters_handler(self):
         gate = asyncio.Semaphore(0)
         entered = False

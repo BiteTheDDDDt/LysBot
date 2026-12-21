@@ -17,6 +17,46 @@ from src.plugins.llm_chat.working_context import expand_context, restore_context
 
 
 class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
+    async def test_prefetched_candidates_restore_only_selected_original_and_check_scope(self):
+        from unittest.mock import AsyncMock
+
+        from src.plugins.llm_chat import commands, memory
+        from src.plugins.llm_chat.conversation import TurnSuperseded
+        from src.plugins.llm_chat.reply_policy import ReplyPolicy
+
+        await self.db.execute(
+            "INSERT INTO messages_detail(id,session_id,role,sender_id,content,timestamp) "
+            "VALUES(10,'group_7','user',101,'周末去露营','2026-09-02T11:00:00')"
+        )
+        await self.db.commit()
+        manager = models.ModelManager()
+        with (
+            patch.object(agent_runner, "_runtime_path", self.manager._db_path),
+            patch.object(memory, "memory_manager", self.manager),
+            patch.object(commands, "memory_manager", self.manager),
+            patch.object(manager, "_chat_impl", AsyncMock(side_effect=[
+                models.ChatResponse("调侃露营 [h:0:messages:10]"), models.ChatResponse("帐篷都搭好了"),
+            ])),
+        ):
+            text, refs = await commands._build_jrrp_memory_context(101, 7)
+            result = await manager.run_turn([
+                models.Message("user", text, is_reference=True, memory_refs=refs),
+                models.Message("user", "今日人品", sender_id=101),
+            ], session_id="group_7", reply_policy=ReplyPolicy(scene="jrrp"))
+            run = result.agent_run
+            self.assertEqual(len(run.injected_memories), 2)
+            self.assertEqual(list(run.evidence), ["h:0:messages:10"])
+            self.assertEqual(run.final_answer["evidence_ids"], [])
+            await run.deliver(str(result), AsyncMock(return_value={"message_id": 99}))
+            followup = self.runner()
+            await restore_context(followup)
+            note = await expand_context(followup, run.id)
+            self.assertEqual([row["excerpt"] for row in note["sources"]], ["周末去露营"])
+            await self.db.execute("UPDATE messages_detail SET content='已改口' WHERE id=10")
+            await self.db.commit()
+            with self.assertRaises(TurnSuperseded):
+                await run.validate_scope()
+
     async def test_jrrp_delivery_and_basis_are_restored_for_followup(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
@@ -37,7 +77,7 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
             patch.object(agent_runner, '_runtime_path', self.manager._db_path),
             patch.object(commands, 'GroupMessageEvent', GroupEvent),
             patch.object(commands, 'daily_luck_score', return_value=49),
-            patch.object(commands, '_build_jrrp_memory_context', AsyncMock(return_value='旧记忆：本人说模型凑合用')),
+            patch.object(commands, '_build_jrrp_memory_context', AsyncMock(return_value=('旧记忆：本人说模型凑合用', []))),
             patch.object(commands, '_record_command_interaction', AsyncMock()) as record,
             patch('src.plugins.llm_chat.model_identity.update_group_card_for_response', AsyncMock()) as card,
             patch.object(commands.model_manager, 'run_turn', side_effect=generate),
@@ -562,7 +602,7 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         await restore_context(r)
         self.assertFalse(r.evidence)
         note = await expand_context(r, "previous")
-        self.assertEqual(r.evidence["w:old"]["read_state"], "recovered_lead")
+        self.assertEqual(r.evidence["w:old"]["read_state"], "original")
         self.assertNotIn("body", r.sources["w:old"])
         self.assertEqual(note["sources"][0]["freshness"], "previous_turn_not_refetched")
         self.assertEqual(note["sources"][0]["retrieved_at"], state["sources"]["w:old"]["created_at"])
@@ -574,6 +614,45 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         r.sources["w:old"]["created_at"] -= config.agent_context_ttl_seconds + 1
         await r.finish("complete", "https://example.org/article")
         self.assertFalse(r.final_answer["evidence_ids"])
+
+    async def test_followup_preserves_title_only_leads_without_promoting_them_to_read_evidence(self):
+        from src.plugins.llm_chat.web_search import register_url
+
+        run = self.runner()
+        url = "https://www.xiaohongshu.com/explore/a"
+        ref = register_url(run, url, query="旅行")
+        run.evidence[ref] = {"id": ref, "kind": "web", "read_state": "search_snippet",
+                             "title": "路线", "excerpt": "仅标题", "provenance": "xhs", "expand": "note"}
+        await run.finish("complete", url)
+        self.assertFalse(run.final_answer["evidence_ids"])
+        fresh = self.runner()
+        await restore_context(fresh)
+        note = await expand_context(fresh, run.id)
+        source, = note["sources"]
+        self.assertEqual(source["read_state"], "search_snippet")
+        self.assertEqual(source["freshness"], "previous_turn_not_refetched")
+        self.assertNotIn("expand", fresh.evidence[ref])
+        await fresh.finish("complete", f"{url} {ref}")
+        self.assertFalse(fresh.final_answer["evidence_ids"])
+        self.assertFalse(fresh.final_answer["read_evidence_ids"])
+
+    async def test_group_notice_index_opens_the_observed_snapshot(self):
+        from unittest.mock import AsyncMock
+        from src.plugins.llm_chat import qq_group, tools
+
+        bot = AsyncMock()
+        bot.call_api.return_value = [{"notice_id": "5", "message": {"text": "周四截止"}, "publish_time": 1}]
+        notices = await qq_group.group_notices(bot, 7, 0, 5)
+        run = self.runner()
+        await run.execute("get_group_facts", '{"scope":"notices"}', AsyncMock(return_value=json.dumps(notices)))
+        await run.finish("complete", "周四")
+        fresh = self.runner()
+        self.addCleanup(agent_runner.current_run.reset, agent_runner.current_run.set(fresh))
+        await restore_context(fresh)
+        self.assertIn("group_notice", fresh.working_context)
+        detail = json.loads(await tools.inspect_memory(run_id=run.id))["research"]
+        self.assertEqual(detail["sources"], [{**notices["items"][0], "freshness": "previous_turn_not_refetched"}])
+        bot.call_api.assert_awaited_once()
 
     async def test_reopen_last_read_page_and_continue_from_visible_boundary(self):
         from src.plugins.llm_chat import memory, tools
@@ -631,7 +710,7 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
             compact = await expand_context(fresh, run.id)
             self.assertEqual(compact["sources"][0]["url"], url)
             self.assertEqual(compact["sources"][0]["provenance"], "zhihu")
-            self.assertEqual(compact["sources"][0]["read_state"], "recovered_lead")
+            self.assertEqual(compact["sources"][0]["read_state"], "community_summary")
             self.assertTrue(compact["sources"][0]["truncated"])
 
     async def test_mixed_search_preserves_citations_and_distinct_sources_within_limits(self):
@@ -750,7 +829,7 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(source["query"], "徒步装备")
             self.assertIn("蓝色雨衣", source["comments"][0])
             self.assertTrue(source["truncated"])
-            self.assertEqual(source["read_state"], "recovered_lead")
+            self.assertEqual(source["read_state"], "original")
             self.assertNotIn("private-token", str((note, fresh.sources, fresh.evidence)))
             self.assertFalse(fresh.community_refs)
             denied = json.loads(await fresh.execute("read_community", args, tools.execute_tool))
@@ -776,13 +855,62 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("记得带伞", post["comments"][0])
         self.assertEqual(post["query"], "旅行笔记")
 
+    async def test_citation_matching_changes_only_tracking_and_requires_an_unambiguous_read_source(self):
+        from src.plugins.llm_chat.web_search import register_url
+
+        run = self.runner()
+        base = "https://example.org/question/1/answer/2"
+        url = base + "?lang=zh&utm_source=provider&page=2#price"
+        display = base + "?lang=zh&page=2#price"
+        key = register_url(run, url)
+        run.evidence[key] = {"id": key, "kind": "web", "read_state": "original"}
+        for answer in (url, f"〔1〕 {display}", f"[查阅]({display})", f"<{display}>", display + "。",
+                       url.replace("provider", "chat")):
+            with self.subTest(answer=answer):
+                await run.finish("complete", answer)
+                self.assertEqual(run.final_answer["evidence_ids"], [key])
+                self.assertEqual(run.sources[key]["url"], url)
+        for other in (display.replace("lang=zh", "lang=en"), display.replace("page=2", "page=20"),
+                      display.replace("#price", ""), display + "s", display.replace("answer/2", "answer/3"),
+                      display.replace("page=2", "page=2&utm_medium=x"), f"https://example.org/?id={key}"):
+            with self.subTest(other=other):
+                await run.finish("complete", other)
+                self.assertFalse(run.final_answer["evidence_ids"])
+        other_url = url.replace("provider", "other")
+        other_key = register_url(run, other_url)
+        run.evidence[other_key] = {"id": other_key, "kind": "web", "read_state": "original"}
+        await run.finish("complete", display)
+        self.assertFalse(run.final_answer["evidence_ids"])
+        await run.finish("complete", other_url)
+        self.assertEqual(run.final_answer["evidence_ids"], [other_key])
+        await run.finish("complete", f"{key} {display}")
+        self.assertEqual(run.final_answer["evidence_ids"], [key])
+        run.evidence[other_key]["read_state"] = "search_snippet"
+        await run.finish("complete", other_url)
+        self.assertEqual(run.final_answer["evidence_ids"], [key])
+        run.evidence[key]["read_state"] = "search_snippet"
+        await run.finish("complete", other_url)
+        self.assertFalse(run.final_answer["evidence_ids"])
+
+    async def test_browsed_clean_url_does_not_mask_tracked_native_citation(self):
+        from src.plugins.llm_chat.web_search import register_url
+        run = self.runner()
+        url = "https://example.org/news?page=2"
+        browsed = register_url(run, url)
+        cited = register_url(run, url + "&utm_source=provider")
+        for ref in (browsed, cited):
+            run.evidence[ref] = {"id": ref, "kind": "web", "read_state": "search_snippet"}
+        run.evidence["w:summary"] = {"read_state": "native_search", "source_ids": [cited]}
+        await run.finish("complete", url)
+        self.assertEqual(run.final_answer["evidence_ids"], [cited])
+
     async def test_native_search_answer_and_all_citations_survive_followup(self):
         from unittest.mock import AsyncMock
 
         from src.plugins.llm_chat.web_search import register_url
         run = self.runner()
         first = register_url(run, "https://example.org/prices", title="Price table")
-        second = register_url(run, "https://example.org/regions", title="Regions")
+        second = register_url(run, "https://example.org/regions?utm_source=provider", title="Regions")
         answer = "输入每百万2美元；欧洲地区另外增加10%，这一条件来自第二个来源。"
         payload = {"status": "ok", "items": [
             {"id": first, "kind": "web", "excerpt": "Price table", "url": run.sources[first]["url"],
