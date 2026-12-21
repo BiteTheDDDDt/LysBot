@@ -37,7 +37,7 @@ SEARCH_WEB_TOOL = {
     "type": "function",
     "function": {
         "name": "search_web",
-        "description": "联网查公开资料，返回结论和来源。",
+        "description": "查公开事实、统计数据、新闻报道和原始出处，核对公告、文档或论文。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -57,7 +57,7 @@ SEARCH_COMMUNITY_TOOL = {
     "type": "function",
     "function": {
         "name": "search_community",
-        "description": "按平台搜公开讨论，有 expand 的结果可用 read_community 展开。",
+        "description": "直搜当事人经历、业内分析和讨论。用发帖人的短语搜，带 expand 可用 read_community 展开。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -383,8 +383,8 @@ def _image_lookup_tool(name, description, param):
 CAPABILITIES = {
     cap.name: cap
     for cap in (
-        Capability(SEARCH_WEB_TOOL, read_only=True),
         Capability(SEARCH_COMMUNITY_TOOL, read_only=True, agentic_only=True),
+        Capability(SEARCH_WEB_TOOL, read_only=True),
         Capability(READ_COMMUNITY_TOOL, read_only=True, agentic_only=True),
         Capability(FACT_CHECK_TOOL, read_only=True, memory_scoped=True),
         Capability(DAILY_LUCK_TOOL, read_only=True),

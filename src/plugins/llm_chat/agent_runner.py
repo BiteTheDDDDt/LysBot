@@ -457,7 +457,7 @@ class AgentRunner:
             messages.append({
                 "role": "user",
                 "content": "检索进度："
-                f"已调用 {self.tool_calls} 次，剩约 {int(self.remaining())} 秒。沿已有证据补缺口，独立查询放同一轮。",
+                f"已调用 {self.tool_calls} 次，剩约 {int(self.remaining())} 秒。能回答原问题就交接。只为具体缺口展开原文或换来源，独立查询放同一轮。",
             })
         if search_active and self.no_new_evidence_calls >= 3:
             messages.append(

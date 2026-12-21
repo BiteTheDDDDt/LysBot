@@ -2,7 +2,7 @@ import json
 import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import nonebot
 
@@ -29,8 +29,9 @@ class CommunitySearchTests(unittest.IsolatedAsyncioTestCase):
         return json.loads(await self.run.execute(name, json.dumps(args), tools.execute_tool))
 
     def test_search_guidance_matches_available_sources(self):
-        for web, zhihu, xhs in ((True, True, True), (False, False, True), (False, True, False),
-                                (True, False, False), (False, False, False)):
+        from itertools import product
+
+        for web, zhihu, xhs in product((False, True), repeat=3):
             with self.subTest(web=web, zhihu=zhihu, xhs=xhs), patch.dict(
                 os.environ, MODEL_SEARCH="openai:test" if web else "",
                 ZHIHU_ACCESS_SECRET="dummy" if zhihu else "", XHS_MCP_URL="http://xhs:18060" if xhs else "",
@@ -41,6 +42,12 @@ class CommunitySearchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual("search_community" in guide, zhihu or xhs)
                 self.assertEqual("search_web" in schemas, web)
                 self.assertEqual("search_community" in schemas, zhihu or xhs)
+                if zhihu or xhs:
+                    platform = schemas["search_community"]["parameters"]["properties"]["platform"]
+                    self.assertEqual(platform["enum"], community.platforms())
+                    for name in platform["enum"]:
+                        self.assertIn(community.SOURCE_FOCUS[name], platform["description"])
+                        self.assertIn(community.SOURCE_FOCUS[name], guide)
                 for label, topic, enabled in (("小红书", "非官方传闻", xhs), ("知乎", "时政", zhihu)):
                     self.assertEqual(label in guide, enabled)
                     self.assertEqual(topic in guide, enabled)
@@ -62,6 +69,28 @@ class CommunitySearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("read_community", self.catalog())
         self.assertNotIn("search_community", self.catalog())
         self.assertEqual((await self.call("search_community", platform="xhs", query="a"))["status"], "unavailable")
+
+    async def test_web_results_do_not_hide_community_search_and_note_read(self):
+        backend = SimpleNamespace(model_name="test:planner", _create_completion=AsyncMock(return_value=None))
+        self.run.planning_active = True
+        item = {"url": "https://www.xiaohongshu.com/explore/abc", "title": "实地走访",
+                "excerpt": "仅标题", "_ref": {"feed_id": "abc", "xsec_token": "local-only"}}
+        with (
+            patch.dict(os.environ, MODEL_SEARCH="openai:test", XHS_MCP_URL="http://xhs:18060"),
+            patch.object(community_xhs, "search", return_value=[item]),
+        ):
+            self.run.transcript = [{"role": "tool", "name": "search_web", "content": "公开公告"}]
+            catalog = tools.get_chat_tools()
+            for expanded in (False, True):
+                await self.run.step(backend, None, {"messages": list(self.run.transcript), "tools": catalog})
+                request = backend._create_completion.await_args.args[1]
+                names = {t["function"]["name"] for t in request["tools"]}
+                self.assertTrue({"search_community", "search_web"} <= names)
+                self.assertEqual("read_community" in names, expanded)
+                self.assertNotIn("local-only", str(request))
+                if not expanded:
+                    result = await self.call("search_community", platform="xhs", query="现场")
+                    self.run.transcript.append({"role": "tool", "name": "search_community", "content": json.dumps(result)})
 
     async def test_search_expand_reuse_and_cite_summaries(self):
         url = "https://www.zhihu.com/question/1/answer/2"

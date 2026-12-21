@@ -112,7 +112,9 @@ def get_chat_tools(required_tool: Optional[str] = None):
         function = item["function"]
         fields = function["parameters"].get("properties", {})
         if name == "search_community":
-            fields["platform"]["enum"] = community.platforms()
+            platforms = community.platforms()
+            fields["platform"]["enum"] = platforms
+            fields["platform"]["description"] = "；".join(community.SOURCE_FOCUS[p] for p in platforms)
         elif name == "read_community" and "xhs" not in community.platforms():
             del fields["include_comments"]
         elif name == "read_web":

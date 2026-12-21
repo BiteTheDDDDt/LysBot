@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from itertools import zip_longest
 
 from .config import config
 from .memory_index import connect, generation
@@ -65,6 +66,22 @@ def _rows(run, cutoff, target_ids=(), run_id=None):
         return [(row, True) for row in targets] + [(row, False) for row in recent]
 
 
+def _platform(item):
+    origin = item.get("provenance")
+    return origin if origin in {"zhihu", "xhs"} else "web"
+
+
+def _fresh_links(ref, item, available, cutoff):
+    # Both old URL-keyed answers and per-call answers depend on all their URLs.
+    refs = item.get("source_ids", [ref]) if item.get("read_state") == "native_search" else [ref]
+    return refs if all(available.get(key, {}).get("created_at", 0) >= cutoff for key in refs) else []
+
+
+def _interleave(groups):
+    """Give each platform a turn before a long list from one fills the budget."""
+    return [value for row in zip_longest(*groups.values()) for value in row if value is not None]
+
+
 def _index(rid, state, updated, cutoff):
     """Do not turn passively inherited sources into a new piece of research."""
     note = {"run_id": rid, "at": time.strftime("%H:%M", time.localtime(updated))}
@@ -73,29 +90,33 @@ def _index(rid, state, updated, cutoff):
         note["question"] = question[:120]
     elif plan := state.get("planning_result"):
         note["topic"] = plan[:100]
-    kinds = list(dict.fromkeys(
-        item.get("kind") or ref.partition(":")[0] for ref, item in (state.get("evidence") or {}).items()
-        if "context_origin_at" not in item
-    ))
-    if kinds:
-        note["sources_available"] = kinds
     # A topic is enough to find a prior investigation, without injecting the
     # answer, copying citations or extending their lifetime on every turn.
     available = state.get("sources") or {}
-    queries = []
+    kinds, queries = [], {}
     for ref, item in (state.get("evidence") or {}).items():
-        if item.get("read_state") != "native_search" or "context_origin_at" in item:
+        if "context_origin_at" in item:
             continue
-        query = (item.get("query") or "").strip()[:80]
-        if not query or query in note.get("question", "") or query in queries:
+        if not ref.startswith("w:"):
+            kinds.append(item.get("kind") or ref.partition(":")[0])
             continue
-        refs = item.get("source_ids", [ref])
-        if refs and all(available.get(key, {}).get("created_at", 0) >= cutoff for key in refs):
-            queries.append(query)
-        if len(queries) == 2:
-            break
+        if not _fresh_links(ref, item, available, cutoff):
+            continue
+        platform = _platform(item)
+        kinds.append(platform)
+        # Native answers store the query on the summary, community records on the URL.
+        source = item if platform == "web" else available[ref]
+        query = (source.get("query") or "").strip()[:80]
+        if not query or query in note.get("question", ""):
+            continue
+        label = query if platform == "web" else f"{platform}:{query}"
+        group = queries.setdefault(platform, [])
+        if label not in group:
+            group.append(label)
+    if kinds:
+        note["sources_available"] = list(dict.fromkeys(kinds))
     if queries:
-        note["searched"] = queries
+        note["searched"] = _interleave(queries)[:max(2, len(queries))]
     titles = dict.fromkeys(
         item["title"][:60] for item in (state.get("evidence") or {}).values()
         if item.get("kind") == "knowledge" and item.get("read_state") == "original"
@@ -162,8 +183,11 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
     evidence = state.get("evidence") or {}
     available = state.get("sources") or {}
     answers = [ref for ref, value in evidence.items() if value.get("read_state") == "native_search"]
-    community = [ref for ref, value in evidence.items() if value.get("provenance") in {"zhihu", "xhs"}
-                 and value.get("read_state") in {"original", "community_summary"}]
+    research = {"web": answers}
+    for ref, value in evidence.items():
+        platform = _platform(value)
+        if platform != "web" and value.get("read_state") in {"original", "community_summary"}:
+            research.setdefault(platform, []).append(ref)
     # A direct hit takes precedence over the same message in a wider window.
     direct = [ref for ref in evidence if ref.startswith("h:")]
     # Checkpoint keys are sorted for storage, not by relevance. Native answers
@@ -171,7 +195,7 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
     cited = (state.get("final_answer") or {}).get("evidence_ids", [])
     cited_answers = [ref for ref in answers if any(key in cited for key in evidence[ref].get("source_ids", []))]
     keys = dict.fromkeys([*verdict.get("evidence_ids", []), *cited_answers, *cited,
-                          *answers, *community, *direct, *evidence])
+                          *_interleave(research), *direct, *evidence])
     linked = {key for ref in answers for key in evidence[ref].get("source_ids", [])}
     incomplete = False
     for ref in keys:
@@ -185,9 +209,8 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
             break
         if ref.startswith("w:"):
             native = old.get("read_state") == "native_search"
-            # Both old URL-keyed answers and per-call answers depend on all their URLs.
-            refs = old.get("source_ids", [ref]) if native else [ref]
-            if not refs or any(available.get(key, {}).get("created_at", 0) < cutoff for key in refs):
+            refs = _fresh_links(ref, old, available, cutoff)
+            if not refs:
                 continue
             checked[ref] = {**old, "read_state": "native_search" if native else "recovered_lead"}
             item = {"id": ref, "kind": "web", "excerpt": old.get("excerpt", "")[:4000 if native else 900],
@@ -199,7 +222,7 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
             else:
                 item["url"] = available[ref].get("url")
                 item["retrieved_at"] = available[ref].get("fetched_at") or available[ref]["created_at"]
-                if old.get("provenance") in {"zhihu", "xhs"}:
+                if _platform(old) != "web":
                     item.update({k: old[k] for k in ("title", "author", "published_at", "provenance") if k in old})
                     item.update(query=available[ref].get("query") or old.get("title"), read_state="recovered_lead")
                     # Legacy notes joined a one-line body and its sampled comments with newlines.
@@ -262,7 +285,8 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
                 break
         if source["id"] in cited_answers or (source["id"] in cited and source["id"].startswith("w:")):
             # A locator is still useful if the text won't fit.
-            sources[-1] = {k: source[k] for k in ("id", "kind", "url", "related_sources", "freshness")
+            sources[-1] = {k: source[k] for k in ("id", "kind", "url", "related_sources", "freshness",
+                                                   "provenance", "read_state")
                            if k in source}
             sources[-1]["truncated"] = True
             if len(_json(note)) <= budget:

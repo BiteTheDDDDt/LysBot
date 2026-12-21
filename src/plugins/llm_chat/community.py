@@ -8,6 +8,12 @@ from .retrieval import failure, result
 from .web_search import register_url
 
 
+SOURCE_FOCUS = {
+    "xhs": "xhs 小红书：本地近况、生活体验、口碑和非官方传闻",
+    "zhihu": "zhihu 知乎：技术与学术争议、行业实践、时政评论",
+}
+
+
 def platforms():
     from .config import agentic_enabled
 

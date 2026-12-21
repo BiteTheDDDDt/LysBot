@@ -228,7 +228,7 @@ def get_tool_usage_prompt(
     media_followup: bool | None = True,
 ) -> str:
     """返回与本次实际工具清单一致的 system prompt。"""
-    from .community import platforms
+    from .community import SOURCE_FOCUS, platforms
     from .roles import role_available
     agentic = agentic_enabled()
     base = BASE_TOOL_USAGE_PROMPT if agentic else (
@@ -249,17 +249,15 @@ def get_tool_usage_prompt(
     if web or communities:
         base += "外部检索只传公开词，勿外传聊天、QQ 号或个人资料。陌生名称加领域消歧，认错被质疑就重查，关键歧义仍在再澄清。\n"
     if communities:
-        base += "按问题选来源，用户指定的平台优先。找亲历、传闻、社区梗或观点可先用 search_community。\n"
+        base += "按所需依据选首轮来源，指定平台优先。亲历、流传说法和圈内判断直接用 search_community。\n"
         if "xhs" in communities:
-            base += "xhs 小红书优先找近期现场、本地动态、非官方传闻和日常生活体验。可加地点或场景，首搜仅标题，挑相关笔记展开看正文和日期。\n"
+            base += SOURCE_FOCUS["xhs"] + "。问当地变化也看一线体感。搜地点和现象，从标题挑代表性笔记读正文和日期。\n"
         if "zhihu" in communities:
-            base += "zhihu 知乎优先找学术与技术解读、行业实践、时政和热点评论。围绕争议点搜，可展开同题多答比较论据。\n"
-        base += "问流传情况就交代在传什么，问真假就追原始依据。区分亲历、转述和评论。混合问题按缺口搭配来源，够用就收束。\n"
+            base += SOURCE_FOCUS["zhihu"] + "。评价差距、原因和影响时找从业者的解释，可对照同题多答。\n"
     if web:
-        base += (
-            "search_web 查通用事实、最新报道和官方口径，核实说法优先公告、文档、论文原文或原始数据。"
-            "search_summary 是联网答案，结合来源、日期和适用范围判断。群友猜测或群史无结果不足为据。\n"
-        )
+        base += "search_web 查通用事实、公告、数据和原始依据。按来源与日期判断 search_summary。\n"
+    if communities:
+        base += "单问体验或议论，查对应社区就够。既要事实又要体感或解读，首轮并行查互补来源。区分亲历和转述，问真假追原始依据。\n"
 
     media_role = {"send_voice": "tts", "generate_image": "image_gen"}.get(required_tool)
     if media_role and not role_available(media_role):

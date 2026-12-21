@@ -630,7 +630,60 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(config, "agent_context_carry_chars", 540):
             compact = await expand_context(fresh, run.id)
             self.assertEqual(compact["sources"][0]["url"], url)
+            self.assertEqual(compact["sources"][0]["provenance"], "zhihu")
+            self.assertEqual(compact["sources"][0]["read_state"], "recovered_lead")
             self.assertTrue(compact["sources"][0]["truncated"])
+
+    async def test_mixed_search_preserves_citations_and_distinct_sources_within_limits(self):
+        from src.plugins.llm_chat.web_search import register_url
+
+        run = self.runner()
+        for i in range(9):
+            ref = register_url(run, f"https://example.org/{i}")
+            run.evidence[f"w:answer:{i}"] = {
+                "kind": "web", "read_state": "native_search", "query": f"公告{i}",
+                "excerpt": f"第{i}条公告", "source_ids": [ref],
+            }
+        cited = run.sources[ref]["url"]
+        for platform, state in (("zhihu", "community_summary"), ("xhs", "original")):
+            key = register_url(run, f"https://example.org/{platform}", query="实际体验")
+            run.evidence[key] = {"kind": "web", "read_state": state, "provenance": platform,
+                                 "excerpt": f"{platform}的社区内容"}
+        await run.finish("complete", cited)
+        fresh = self.runner()
+        await restore_context(fresh)
+        note = await expand_context(fresh, run.id)
+        self.assertEqual(len(note["sources"]), 8)
+        self.assertTrue(note["sources_truncated"])
+        self.assertEqual(note["sources"][0]["id"], "w:answer:8")
+        self.assertEqual({s["provenance"] for s in note["sources"]}, {"native_search_answer", "zhihu", "xhs"})
+        index, = json.loads(fresh.working_context.split("\n", 1)[1])
+        self.assertCountEqual(index["sources_available"], ["web", "xhs", "zhihu"])
+        self.assertCountEqual(index["searched"], ["公告0", "zhihu:实际体验", "xhs:实际体验"])
+        self.assertNotIn("社区内容", fresh.working_context)
+
+    async def test_index_skips_expired_and_inherited_community_sources(self):
+        from src.plugins.llm_chat.web_search import register_url
+
+        run = self.runner()
+        for i in range(3):
+            ref = register_url(run, f"https://example.org/{i}", query="车展现场")
+            run.evidence[ref] = {"kind": "web", "provenance": "xhs", "read_state": "search_snippet",
+                                 "excerpt": "仅标题，正文未读取"}
+        await run.finish("complete", "")
+        first = self.runner()
+        await restore_context(first)
+        self.assertEqual(first.working_context.count("xhs:车展现场"), 1)
+        for source in run.sources.values():
+            source["created_at"] -= config.agent_context_ttl_seconds + 1
+        inherited = register_url(run, "https://example.org/other", query="车展点评")
+        run.evidence[inherited] = {"kind": "web", "provenance": "zhihu", "read_state": "recovered_lead",
+                                   "context_origin_at": time.time()}
+        await run.checkpoint()
+        fresh = self.runner()
+        await restore_context(fresh)
+        self.assertNotIn("车展", fresh.working_context)
+        self.assertNotIn("sources_available", fresh.working_context)
 
     async def test_community_detail_survives_but_note_token_never_leaves_the_run(self):
         import os
@@ -691,6 +744,7 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
             fresh = self.runner()
             self.addCleanup(agent_runner.current_run.reset, agent_runner.current_run.set(fresh))
             await restore_context(fresh)
+            self.assertIn("xhs:徒步装备", fresh.working_context)
             note = await expand_context(fresh, run.id)
             source, = note["sources"]
             self.assertEqual(source["query"], "徒步装备")
