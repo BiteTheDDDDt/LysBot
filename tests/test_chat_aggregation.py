@@ -175,6 +175,53 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
         bot.send.assert_awaited_once()
         self.assertEqual(followups.active(99).answer, "天空换成什么颜色？")
 
+    async def test_media_followup_tracks_only_confirmed_parts_and_the_right_thread(self):
+        from src.plugins.llm_chat import followups
+        from src.plugins.llm_chat.reply_policy import MEDIA_REPLY
+
+        for kind, caption, confirmed, caption_ok in (
+            ("image", "", True, False), ("voice", "", True, False),
+            ("image", "还要一张吗", True, True), ("voice", "还要一段吗", True, False),
+            ("image", "", False, False), ("image", "这次发到了吗", False, True),
+        ):
+            with self.subTest(kind=kind, caption=caption, confirmed=confirmed):
+                followups.windows.clear()
+                followups.answered(99, "另一个话题", direct=True, message_ids=(400,))
+                followups.answered(99, "原问题", direct=True, message_ids=(401,))
+                anchor = followups.quoted_anchor(99, 401)
+                event = self._pending_message(42, "甲", "换成蓝色").event
+                receipt = {"message_id": "501", "delivery_status": "sent" if confirmed else "unconfirmed",
+                           "description": "蓝色的天空", "text": "蓝色的天空", "prompt": "内部生成参数"}
+                bot = SimpleNamespace(send=AsyncMock(return_value={"message_id": 502} if caption_ok else {}))
+                trace = chat.DecisionTrace("group_99", (1234,), mode="followup")
+                with (
+                    patch.object(tools, f"get_last_sent_{kind}", return_value=receipt),
+                    patch.object(chat.memory_manager, "add_message", AsyncMock()) as save,
+                ):
+                    await chat._finish_response_turn(
+                        bot, event, 42, 99, direct=False, response=caption, reply_policy=MEDIA_REPLY,
+                        planner_decision=PlannerDecision(followup_anchor=anchor), planned_meme=None, trace=trace,
+                    )
+                self.assertEqual(bot.send.await_count, int(bool(caption)))
+                self.assertEqual(followups.quoted_anchor(99, 501), anchor if confirmed else None)
+                self.assertEqual(followups.quoted_anchor(99, 502), anchor if caption_ok else None)
+                self.assertEqual(len(followups.snapshot(99)), 2)
+                answer = followups.snapshot(99)[anchor]
+                self.assertEqual("蓝色的天空" in answer, confirmed)
+                self.assertNotIn("内部生成参数", answer)
+                if caption:
+                    self.assertEqual(caption in answer, caption_ok)
+                detail = save.await_args.kwargs["interaction"]
+                self.assertEqual(detail["kind"], "media")
+                self.assertEqual(detail["request_source_ids"], [1234])
+                self.assertEqual({int(mid) for mid in detail.get("message_ids", ())},
+                                 ({501} if confirmed else set()) | ({502} if caption_ok else set()))
+                if not confirmed and not caption_ok:
+                    self.assertEqual(answer, "原问题")
+                    self.assertEqual(trace.data["delivery"], "unconfirmed")
+                elif (caption and not caption_ok) or not confirmed:
+                    self.assertEqual(trace.data["delivery"], "partial")
+
     def test_unaddressed_merged_answer_does_not_consume_either_quoted_thread(self):
         from src.plugins.llm_chat import followups
 
@@ -227,7 +274,9 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
         ):
             await chat.handle_merged_chat(bot, 99, [pending])
 
-        finalize_turn.assert_awaited_once_with(42, 99)
+        finalize_turn.assert_awaited_once()
+        self.assertEqual(finalize_turn.await_args.args, (42, 99))
+        self.assertTrue(finalize_turn.await_args.kwargs["direct"])
         bot.send.assert_not_awaited()
 
     async def test_media_timeout_reports_cause_without_large_exception_trace(self):

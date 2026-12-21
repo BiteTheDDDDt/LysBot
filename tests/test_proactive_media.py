@@ -124,6 +124,30 @@ class ProactiveMediaTests(unittest.IsolatedAsyncioTestCase):
         tools.clear_voice_context()
         tools.clear_image_context()
 
+    async def test_proactive_voice_without_caption_opens_a_followup_window(self):
+        manager = proactive.ProactiveManager()
+        bot = SimpleNamespace(self_id="999", send_group_msg=AsyncMock())
+
+        async def generate(*args, **kwargs):
+            context = tools._voice_context.get()
+            context["sent_in_round"] = True
+            context["last_sent"] = {"message_id": 311, "delivery_status": "sent", "text": "这段是我唱的"}
+            return ""
+
+        with (
+            patch.object(proactive.config, "enable_proactive", True),
+            patch.object(proactive, "plan_chat_action", AsyncMock(return_value=PlannerDecision(action="reply"))),
+            patch.object(manager, "generate_proactive_response", AsyncMock(side_effect=generate)),
+            patch.object(proactive.memory_manager, "add_message", AsyncMock()) as save,
+            patch.object(proactive.memory_manager, "record_decision", AsyncMock()),
+        ):
+            self.assertTrue(await manager.try_proactive(bot, 99, "歌唱比赛", user_id=42, source_id=33))
+        bot.send_group_msg.assert_not_awaited()
+        self.assertIn("这段是我唱的", followups.active(99).answer)
+        self.assertIsNotNone(followups.quoted_anchor(99, 311))
+        self.assertEqual(save.await_args.kwargs["interaction"],
+                         {"kind": "media", "request_source_ids": [33], "message_ids": [311]})
+
     async def test_proactive_image_gets_send_context_and_finishes_without_retry(self):
         manager = proactive.ProactiveManager()
         bot = SimpleNamespace(self_id='999', send_group_msg=AsyncMock(return_value={"message_id": 789}))
@@ -135,7 +159,7 @@ class ProactiveMediaTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(context['group_id'], 99)
             self.assertEqual(context['user_id'], 42)
             context['sent_in_round'] = True
-            context['last_sent'] = {'prompt': '主动发言生成的群聊合影', 'description': '四位群友的动漫群像海报。', 'model': 'cliproxyapi:gpt-image-2', 'size': '1536x1024'}
+            context['last_sent'] = {'message_id': 788, 'prompt': '主动发言生成的群聊合影', 'description': '四位群友的动漫群像海报。', 'model': 'cliproxyapi:gpt-image-2', 'size': '1536x1024'}
             tools._image_context.set(context)
             return '喏，群友合影给你们整出来了。接下来再详细解释这张图的构思。'
         add_message = AsyncMock()
@@ -150,6 +174,10 @@ class ProactiveMediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('四位群友的动漫群像海报', memory_text)
         self.assertIn('喏，群友合影给你们整出来了', memory_text)
         self.assertIn('详细解释', memory_text)
+        self.assertIsNotNone(followups.quoted_anchor(99, 788))
+        self.assertEqual(followups.quoted_anchor(99, 788), followups.quoted_anchor(99, 789))
+        self.assertEqual(len(followups.snapshot(99)), 1)
+        self.assertEqual(add_message.await_args.kwargs["interaction"]["kind"], "media")
         bot.send_group_msg.assert_awaited_once_with(group_id=99, message='喏，群友合影给你们整出来了。接下来再详细解释这张图的构思')
         self.assertIsNone(tools._image_context.get())
         self.assertIsNone(tools._voice_context.get())

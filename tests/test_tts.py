@@ -207,9 +207,9 @@ class GeminiTTSTests(unittest.IsolatedAsyncioTestCase):
         tools._voice_context.set(context)
 
         add_message = AsyncMock()
-        send_followup = AsyncMock()
+        send_followup = AsyncMock(return_value={"message_id": 702})
         with patch.object(chat.memory_manager, "add_message", add_message):
-            finalized = await chat._finalize_voice_tool_turn(
+            finalized = await chat._finalize_immediate_tool_turn(
                 user_id=42,
                 group_id=99,
                 followup_text="只准听一遍。",

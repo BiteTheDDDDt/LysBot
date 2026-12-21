@@ -164,13 +164,36 @@ class MemoryRepositoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ids, sorted(ids))
         self.assertEqual(rendered.count(name), 2 * len(ids))
         self.assertTrue(all(m.content.endswith("还不错") for m in sampled))
-        self.assertNotIn(777, ids)
+        missing_id = next(i for i in range(1, count + 1) if i not in ids)
         payload = json.dumps({"topics": ["天气"], "active_members": [
-            {"user_id": 123456789, "source_ids": [777], "personality_tag": "晴天", "comment": "不在输入里"},
+            {"user_id": 123456789, "source_ids": [missing_id], "personality_tag": "晴天", "comment": "不在输入里"},
             {"user_id": 123456789, "source_ids": [ids[-1]], "personality_tag": "晴天", "comment": "晚上说天气"},
         ]})
         members = briefing.parse_briefing_payload(payload, source_messages=sampled)["active_members"]
         self.assertEqual([m["source_ids"] for m in members], [[ids[-1]]])
+
+    async def test_digest_covers_each_quarter_in_busy_hours_and_keeps_adjacent_replies(self):
+        db = await self.manager._get_db()
+        start = datetime(2026, 12, 19, 23, 30)
+        end = start + timedelta(hours=2)
+        await db.executemany(
+            "INSERT INTO messages_detail(session_id,role,sender_id,content,timestamp) "
+            "VALUES('group_71','user',?,?,?)",
+            [(101 + i % 2, "同一段对话" * 20, (start + timedelta(seconds=30*i)).isoformat()) for i in range(240)],
+        )
+        await db.commit()
+        with patch.object(briefing.config, "briefing_context_max_chars", 7500):
+            sample, count = await self.manager.get_digest_messages("group_71", start, end, minimum_users=200)
+            again, _ = await self.manager.get_digest_messages("group_71", start, end)
+            self.assertEqual(await self.manager.get_digest_messages("group_71", start, end, minimum_users=241),
+                             ([], 240))
+        self.assertEqual(count, 240)
+        self.assertEqual(sample, again)
+        ids = {msg.source_id for msg in sample}
+        for slot in range(8):
+            selected = ids.intersection(range(1 + 30 * slot, 31 + 30 * slot))
+            self.assertTrue(any(i + 1 in selected for i in selected))
+        self.assertLessEqual(len("\n".join(map(briefing.digest_line, sample))), 7500)
 
     async def test_digest_reserves_captions_and_never_attributes_observations_or_placeholders(self):
         db = await self.manager._get_db()

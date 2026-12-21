@@ -113,7 +113,7 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
                     await chat.handle_single_chat(bot, event, message, [], [])
                     proactive.assert_not_awaited()
                     plan_call.assert_awaited_once()
-                    self.assertEqual(plan_call.await_args.kwargs['caller'], 'planner:passive')
+                    self.assertEqual(plan_call.await_args.kwargs['caller'], 'planner:passive:followup')
                     prompt = plan_call.await_args.args[0][0].content
                     self.assertIn('怎么参与', prompt)
                     self.assertIn(message, prompt)

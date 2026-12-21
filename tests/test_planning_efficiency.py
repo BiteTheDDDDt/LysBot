@@ -42,6 +42,9 @@ class ParticipationPromptTests(unittest.IsolatedAsyncioTestCase):
                 for item in ("原始对话", "本群自我状态", target.text, "同批补充", f"group_{i+1}"):
                     self.assertIn(item, prompts[-1])
         self.assertEqual(call.await_count, len(prompts))
+        self.assertEqual([c.kwargs["caller"] for c in call.await_args_list], [
+            "planner:passive:direct", "planner:passive:followup", "planner:passive:direct", "planner:proactive",
+        ])
         prefix = os.path.commonprefix(prompts)
         for field in ('"parts"', "handoff_user_ids", "reply_hint"):
             self.assertIn(field, prefix)

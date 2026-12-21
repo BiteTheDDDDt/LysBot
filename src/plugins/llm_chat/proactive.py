@@ -11,11 +11,10 @@ from .models import model_manager
 from .memory import memory_manager
 from .interaction import DecisionTrace, end_wait, track_decision
 from .config import config
-from .utils import clean_response
 from .delivery import deliver_once
 from .repeat import WINDOW_SECONDS as REPEAT_WINDOW_SECONDS, repeat_manager
 from .context_builder import build_context_messages
-from .reply_policy import PROACTIVE_REPLY, constrain_plan, finalize_reply_text, select_reply_policy
+from .reply_policy import PROACTIVE_REPLY, constrain_plan, select_reply_policy
 from .planner import PlannerDecision, execute_planned_side_effect, plan_chat_action, plan_repeat
 from .qq_addressing import MessageTarget
 from .turns import is_meme_only, make_turn_sender, prepare_planned_meme, send_response_turn
@@ -423,23 +422,17 @@ class ProactiveManager:
                 logger.info(f"[主动发言] planner action={planner_decision.action}，准备生成回复")
 
                 from . import followups
-                from .chat import _get_event_message_id
+                from .chat import _finalize_immediate_tool_turn, _get_event_message_id
                 from .tools import (
                     clear_image_context,
                     clear_meme_context,
                     clear_poke_context,
                     clear_voice_context,
-                    format_sent_image_for_memory,
                     format_sent_meme_for_memory,
-                    format_sent_voice_for_memory,
-                    get_last_sent_image,
-                    get_last_sent_voice,
-                    image_was_sent_this_round,
                     set_image_context,
                     set_meme_context,
                     set_poke_context,
                     set_voice_context,
-                    voice_was_sent_this_round,
                 )
 
                 set_poke_context(group_id=group_id, user_id=user_id, bot=bot,
@@ -474,7 +467,6 @@ class ProactiveManager:
                         await execute_planned_side_effect(planner_decision)
                     planned_meme = await prepare_planned_meme(planner_decision)
                     response = None
-                    immediate_media_sent = False
                     if is_meme_only(planner_decision):
                         # No useful unsolicited text fallback when the pick is empty.
                         if not planned_meme:
@@ -488,70 +480,19 @@ class ProactiveManager:
                             planner_decision=planner_decision,
                             planned_meme=planned_meme,
                         )
-                        immediate_media_sent = image_was_sent_this_round() or voice_was_sent_this_round()
 
                     run = getattr(response, "agent_run", None)
                     run_id = getattr(run, "id", None)
                     requested_image_from = getattr(run, "requested_image_from", None)
-                    if immediate_media_sent:
-                        media_type = (
-                            "image" if image_was_sent_this_round() else "voice"
-                        )
-                        image, voice = get_last_sent_image(), get_last_sent_voice()
-                        trace.sent(response, image=image, voice=voice)
-                        image_memory = format_sent_image_for_memory(image)
-                        voice_memory = format_sent_voice_for_memory(voice)
-                        followup_text = finalize_reply_text(clean_response(response or ""))
-                        sent_followup = ""
-                        cancelled = None
-                        if followup_text:
-                            try:
-                                ensure_send_allowed(group_id)
-                                from .agent_runner import deliver_reply as _deliver_agent_reply
-                                receipt = await _deliver_agent_reply(response, followup_text, lambda: bot.send_group_msg(
-                                    group_id=group_id,
-                                    message=addressing.text(followup_text, first=False),
-                                ), bot=bot, group_id=group_id)
-                                sent_followup = followup_text
-                                message_id = _get_event_message_id(receipt)
-                                sent_ids = (message_id,) if message_id is not None else ()
-                                trace.sent(response, message_ids=sent_ids, text=True)
-                                followups.answered(group_id, sent_followup, direct=True,
-                                                   requested_image_from=requested_image_from,
-                                                   message_ids=sent_ids)
-                            except asyncio.CancelledError as exc:
-                                cancelled = exc
-                            except Exception as exc:
-                                logger.warning(
-                                    f"[主动发言] 即时媒体已发送，但收尾文字发送失败 "
-                                    f"group={group_id} type={media_type}: {exc}"
-                                )
-                        history_text = "\n".join(
-                            part
-                            for part in [image_memory or voice_memory, sent_followup]
-                            if part
-                        )
-                        if history_text:
-                            try:
-                                await memory_manager.add_message(
-                                    0,
-                                    "assistant",
-                                    history_text,
-                                    group_id,
-                                    model_spec=getattr(response, "model_spec", None) if sent_followup else None,
-                                )
-                            except Exception as exc:
-                                logger.warning(
-                                    f"[主动发言] 即时媒体写入记忆失败 group={group_id} "
-                                    f"type={media_type}: {exc}"
-                                )
+
+                    async def send(payload):
+                        return await bot.send_group_msg(group_id=group_id, message=payload)
+
+                    if await _finalize_immediate_tool_turn(
+                        user_id, group_id, bot=bot, followup_text=response, send_followup=send,
+                        trace=trace, closed=planner_decision.action == "close",
+                    ):
                         self.set_cooldown(group_id)
-                        logger.info(
-                            f"[主动发言] 即时媒体已发送并完成本轮 group={group_id} "
-                            f"type={media_type} followup_chars={len(sent_followup)}"
-                        )
-                        if cancelled is not None:
-                            raise cancelled
                         return True
 
                     if not getattr(run, "should_reply", True):
@@ -559,11 +500,7 @@ class ProactiveManager:
                         return poke_sent
                     if response or planned_meme:
                         sent_ids = []
-                        send_text_reply = make_turn_sender(
-                            bot, group_id, response,
-                            lambda payload: bot.send_group_msg(group_id=group_id, message=payload), sent_ids,
-                        )
-
+                        send_text_reply = make_turn_sender(bot, group_id, response, send, sent_ids)
                         sent_turn = await send_response_turn(
                             text=response,
                             decision=planner_decision,
@@ -595,7 +532,7 @@ class ProactiveManager:
                         await memory_manager.add_message(
                             0, "assistant", history_text, group_id,
                             model_spec=getattr(response, "model_spec", None) if sent_turn.text_for_memory else None,
-                            interaction=trace.reply_interaction() if not sent_turn.sent_meme else None,
+                            interaction=trace.reply_interaction(media=bool(sent_turn.sent_meme)),
                         )
                         return True
                     trace.finish("failed", run_id=run_id)

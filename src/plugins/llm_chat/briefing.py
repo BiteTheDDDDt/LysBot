@@ -43,6 +43,8 @@ TOPIC_LIMIT = 5
 BRIEFING_ART_SIZE = (1600, 900)
 BRIEFING_MAX_ATTEMPTS = 3
 BRIEFING_RETRY_MINUTES = 30
+# One late count per quiet window, reset on restart. Failed deliveries still retry.
+_quiet_windows: dict[int, datetime] = {}
 
 DAILY_PERSONALITY_GUIDE = """【今日群友画像】
 以本人聊天资料为依据，提炼这个人鲜明的特质、气质或性格反差，再动态创造一个简短鲜明的人格标签，personality_tag 使用这个标签。
@@ -555,11 +557,16 @@ async def _send_daily_briefing_impl(
     # 获取过去24小时的时间戳
     window_end = datetime.combine(target_date, time(hour=hour, minute=minute))
     cutoff_time = window_end - timedelta(hours=24)
+    for group_id, checked_end in list(_quiet_windows.items()):
+        if checked_end < window_end:
+            del _quiet_windows[group_id]
     avatar_cache: dict[int, bytes | None] = {}
 
     for bot, group_info in routed:
         group_id = group_info.get("group_id")
         if not group_id:
+            continue
+        if reason == "recovery" and _quiet_windows.get(group_id) == window_end:
             continue
 
         try:
@@ -581,9 +588,12 @@ async def _send_daily_briefing_impl(
                 logger.info(f"[每日简报] 正在处理群 {group_id} 的简报...")
                 current_session_id = f"group_{group_id}"
                 recent_msgs, total_content_count = await memory_manager.get_digest_messages(
-                    current_session_id, cutoff_time, window_end,
+                    current_session_id, cutoff_time, window_end, minimum_users=BRIEFING_MIN_MESSAGES,
                 )
                 if total_content_count < BRIEFING_MIN_MESSAGES or not recent_msgs:
+                    if (reason == "recovery" and total_content_count < BRIEFING_MIN_MESSAGES
+                            and effective_now >= window_end + timedelta(minutes=BRIEFING_RETRY_MINUTES)):
+                        _quiet_windows[group_id] = window_end
                     logger.info(f"[每日简报] 群 {group_id} 消息不足 {total_content_count}/{BRIEFING_MIN_MESSAGES}")
                     continue
                 attempt = await asyncio.to_thread(

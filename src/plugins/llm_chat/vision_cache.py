@@ -82,15 +82,28 @@ def write(key: str, expires: float, value: dict) -> None:
         general_logger.warning(f"[vision_cache] 写入失败 type={type(exc).__name__}")
 
 
-def recognition_copy(encoded: str) -> str:
+def compact_preview(encoded: str) -> bool:
+    """Read only the JPEG header before sharing a recognition cache entry."""
+    if not encoded.startswith("/9j/"):
+        return False
+    try:
+        with Image.open(BytesIO(base64.b64decode(encoded[:65536], validate=True)), formats=["JPEG"]) as image:
+            short, long = sorted(image.size)
+            return long >= 2304 and long <= short * 1.8 and image.mode == "RGB"
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return False
+
+
+def recognition_copy(encoded: str, *, compact: bool = False) -> str:
     """Reduce oversized JPEGs only. Preserve tall screenshots, animations and all reference originals."""
     try:
         with Image.open(BytesIO(base64.b64decode(encoded, validate=True)), formats=["JPEG"]) as image:
             short, long = sorted(image.size)
-            if long < 3000 or long > short * 1.8 or image.format != "JPEG" or image.mode != "RGB":
+            if long < (2304 if compact else 3000) or long > short * 1.8 or image.mode != "RGB":
                 return encoded
-            image.draft("RGB", tuple(round(side * 2304 / long) for side in image.size))
-            image.thumbnail((2304, 2304), Image.Resampling.LANCZOS)
+            target = 1792 if compact else 2304
+            image.draft("RGB", tuple(round(side * target / long) for side in image.size))
+            image.thumbnail((target, target), Image.Resampling.LANCZOS)
             preview = BytesIO()
             ImageOps.exif_transpose(image).save(preview, "JPEG", quality=90)
             return base64.b64encode(preview.getvalue()).decode("ascii")

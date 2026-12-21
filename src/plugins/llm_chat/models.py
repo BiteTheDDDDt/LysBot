@@ -497,13 +497,14 @@ class ModelManager:
         background: bool = False,
     ) -> dict:
         slots = self._vision_limiter()
+        compact = background and vision_cache.compact_preview(image_base64)
         if self._vision_cache_limit() <= 0:
             task = asyncio.current_task()
             if background:
                 slots.background.add(task)
             try:
                 return await self._analyze_image_for_meme_uncached(
-                    image_base64, session_id=session_id, caller=caller,
+                    image_base64, session_id=session_id, caller=caller, compact=compact,
                 )
             finally:
                 slots.background.discard(task)
@@ -511,6 +512,9 @@ class ModelManager:
         sid = session_id or current_session_id.get() or "_unknown_"
         durable = sid.startswith("group_") and sid[6:].isdecimal()
         key = vision_cache.cache_key(image_base64, sid)
+        if compact and key not in self._vision_pending and not self._get_cached_vision_analysis(key):
+            # A full-size result can serve background work, never the reverse.
+            key = "preview1792:" + key
         cached = self._get_cached_vision_analysis(key)
         if cached is not None:
             general_logger.bind(category="llm").debug(
@@ -532,7 +536,7 @@ class ModelManager:
                     general_logger.bind(category="llm").debug(f"[vision_cache] 命中持久缓存 caller={caller}")
                 else:
                     result = await self._analyze_image_for_meme_uncached(
-                        image_base64, session_id=session_id, caller=caller,
+                        image_base64, session_id=session_id, caller=caller, compact=compact,
                     )
                     if not vision_cache.cacheable(result):
                         return result
@@ -566,6 +570,7 @@ class ModelManager:
         *,
         session_id: Optional[str],
         caller: str,
+        compact: bool = False,
     ) -> dict:
         import json as _json
         import re as _re
@@ -576,6 +581,7 @@ class ModelManager:
             msgs,
             [image_base64],
             recognition=True,
+            compact=compact,
             role="vision",
             session_id=session_id,
             caller=caller,
@@ -636,6 +642,7 @@ class ModelManager:
         session_id: Optional[str] = None,
         caller: str = "vision:chat_with_images",
         recognition: bool = False,
+        compact: bool = False,
     ) -> ChatResponse:
         slots = self._vision_limiter()
 
@@ -643,7 +650,12 @@ class ModelManager:
             async with slots.claim():
                 inputs = images
                 if recognition and len(images) == 1 and images[0].startswith("/9j/"):
-                    inputs = [await asyncio.to_thread(vision_cache.recognition_copy, images[0])]
+                    preview = await asyncio.to_thread(vision_cache.recognition_copy, images[0], compact=compact)
+                    inputs = [preview]
+                    general_logger.bind(category="llm").debug(
+                        f"[vision_input] caller={caller} compact={int(compact)} "
+                        f"original_chars={len(images[0])} sent_chars={len(preview)}"
+                    )
                 return await self._chat_with_images_candidates(
                     messages, inputs, model=model, role=role, session_id=session_id, caller=caller,
                 )

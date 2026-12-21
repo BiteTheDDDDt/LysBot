@@ -68,13 +68,14 @@ with ExitStack() as stack:
 raise SystemExit(not result.wasSuccessful())
 """
     log_path = output / "output.log"
+    suite_timeout = 360  # Whole-suite watchdog, including isolated DB and image fixtures on Windows.
     print(f"Isolated test data and logs: {output}", flush=True)
     try:
         with log_path.open("w", encoding="utf-8") as log:
             result = subprocess.run([sys.executable, "-c", script, args.pattern], cwd=project,
-                                    env=env, stdout=log, stderr=subprocess.STDOUT, timeout=180)
+                                    env=env, stdout=log, stderr=subprocess.STDOUT, timeout=suite_timeout)
     except subprocess.TimeoutExpired:
-        print(f"Tests exceeded 180 seconds. Inspect {log_path}")
+        print(f"Tests exceeded {suite_timeout} seconds. Inspect {log_path}")
         return 1
     lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
     if result.returncode:

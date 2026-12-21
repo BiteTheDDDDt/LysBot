@@ -49,7 +49,7 @@ class CLIProxyAPIImageGenerationTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(tools, f"get_last_sent_{kind}", return_value=receipt), \
                      patch.object(chat.memory_manager, "add_message", AsyncMock()) as save:
                     with self.assertRaises(asyncio.CancelledError):
-                        await getattr(chat, f"_finalize_{kind}_tool_turn")(
+                        await chat._finalize_immediate_tool_turn(
                             42, 99, followup_text="未发出的附言",
                             send_followup=AsyncMock(side_effect=asyncio.CancelledError),
                         )
@@ -295,9 +295,9 @@ class CLIProxyAPIImageGenerationTests(unittest.IsolatedAsyncioTestCase):
         tools._image_context.set(context)
 
         add_message = AsyncMock()
-        send_followup = AsyncMock()
+        send_followup = AsyncMock(return_value={"message_id": 702})
         with patch.object(chat.memory_manager, "add_message", add_message):
-            finalized = await chat._finalize_image_tool_turn(
+            finalized = await chat._finalize_immediate_tool_turn(
                 user_id=42,
                 group_id=99,
                 followup_text="喏，这块宝石还挺亮吧。",

@@ -454,7 +454,7 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
         for kind in ["voice", "image"]:
             sender, saved = AsyncMock(return_value={"message_id": 101}), AsyncMock()
             get_tool = f"get_last_sent_{kind}"
-            finalize = getattr(chat, f"_finalize_{kind}_tool_turn")
+            finalize = chat._finalize_immediate_tool_turn
             with patch.object(tools, get_tool, return_value={"text": "语音本体不缩短", "prompt": "图片本体不缩短"}), \
                  patch.object(chat.memory_manager, "add_message", saved):
                 result = await finalize(42, None, followup_text="给你啦。再解释一大段。", send_followup=sender)

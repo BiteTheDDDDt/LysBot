@@ -115,3 +115,20 @@ class VisionPreviewTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(send.await_args.args[1], [original])
         for source in (self.encoded((600, 450)), self.encoded((600, 3500)), self.encoded((3200, 1800), "PNG")):
             self.assertEqual(vision_cache.recognition_copy(source), source)
+            self.assertFalse(vision_cache.compact_preview(source))
+
+    async def test_background_photo_does_not_replace_interactive_input_or_cache(self):
+        original = self.encoded((2560, 1440))
+        with patch.object(models.ModelManager, "_instance", None):
+            manager = models.ModelManager()
+        with (
+            patch.object(manager, "_vision_cache_limit", return_value=10),
+            patch.object(manager, "_chat_with_images_candidates", AsyncMock(return_value=_REPLY)) as send,
+        ):
+            for background in (True, True, False, True):
+                await manager._get_image_analysis(original, session_id="private_2",
+                                                  caller="test", background=background)
+        self.assertEqual(send.await_count, 2)
+        with Image.open(BytesIO(base64.b64decode(send.await_args_list[0].args[1][0]))) as image:
+            self.assertEqual(image.size, (1792, 1008))
+        self.assertEqual(send.await_args_list[1].args[1], [original])

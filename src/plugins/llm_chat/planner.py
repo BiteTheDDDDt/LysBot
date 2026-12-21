@@ -575,13 +575,6 @@ async def plan_chat_action(
             hide_image_observations=mode == "proactive",
             index=index,
         )
-    context_lines = sum(1 for line in recent_context.splitlines() if line.strip())
-    logger.info(
-        f"[planner] input mode={mode} session={session_id} "
-        f"context_lines={context_lines} context_chars={len(recent_context)} "
-        f"current_chars={len(current_message or '')}"
-    )
-
     from .image_observations import UNSOLICITED_IMAGE_POLICY, unsolicited_view
     from .proactive_style import PROACTIVE_VALUE_POLICY
     from .conversation_style import GROUP_CHAT_STYLE
@@ -668,9 +661,19 @@ async def plan_chat_action(
     if nearby_context:
         data.extend(("同批群消息，按作者、先后和指代纳入对请求的补充或纠正，群友间交谈只作背景。", nearby_context))
     data.extend(("当前消息:", unsolicited_view(current_message) if proactive else current_message))
-    if candidates:
-        data.append(index.prompt())
+    addressing = index.prompt() if candidates else ""
+    if addressing:
+        data.append(addressing)
     prompt = "\n".join((*rules, *data))
+    caller = f"planner:{trigger_kind if idle else mode}"
+    if mode == "passive" and not idle:
+        caller += ":private" if not group_id else ":direct" if is_direct else ":followup"
+    logger.info(
+        f"[planner] input mode={mode} caller={caller} session={session_id} total_chars={len(prompt)} "
+        f"rules_chars={sum(map(len, rules))} context_chars={len(recent_context)} "
+        f"current_chars={len(current_message or '')} nearby_chars={len(nearby_context or '')} "
+        f"followup_chars={len(followup_context or '')} addressing_chars={len(addressing)}"
+    )
     # Only classify a fresh unsolicited window. Requests, ongoing conversations
     # and deferred actions need the complete context and action set.
     question = None
@@ -690,7 +693,7 @@ async def plan_chat_action(
         )
     try:
         payload = await _request_action(
-            prompt, session_id=session_id, caller=f"planner:{trigger_kind if idle else mode}", actions=actions,
+            prompt, session_id=session_id, caller=caller, actions=actions,
             question=question,
         )
         decision = _normalize_decision(payload, default_action)

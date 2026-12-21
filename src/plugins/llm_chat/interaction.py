@@ -14,9 +14,11 @@ class DecisionTrace:
     def skip(self, reason):
         self.data.update(delivery="skipped", reason=reason)
 
-    def reply_interaction(self):
-        """Keep the source rows of this turn attached to its delivered prose."""
-        metadata = {"kind": "reply"}
+    def reply_interaction(self, *, media=False):
+        """Link media to its request without treating tool metadata as spoken prose."""
+        metadata = {"kind": "media" if media else "reply"}
+        if media and self.data.get("message_ids"):
+            metadata["message_ids"] = self.data["message_ids"]
         if self.source_ids:
             metadata["request_source_ids"] = list(self.source_ids)
         return metadata
@@ -52,7 +54,8 @@ class DecisionTrace:
             if values:
                 self.data[key] = list(dict.fromkeys((*self.data.get(key, ()), *values)))
 
-    def sent(self, response=None, *, message_ids=(), text=False, meme=None, image=None, voice=None):
+    def sent(self, response=None, *, message_ids=(), text=False, meme=None, image=None, voice=None,
+             interrupted=None):
         ids, parts = list(message_ids), []
         status = "sent"
         for kind, receipt in (("meme", meme), ("image", image), ("voice", voice)):
@@ -66,6 +69,13 @@ class DecisionTrace:
                     ids.append(receipt["message_id"])
         if text:
             parts.append("text")
+        if interrupted:
+            kind, outcome = interrupted
+            issues = self.data.setdefault(outcome + "_parts", [])
+            if kind not in issues:
+                issues.append(kind)
+        if parts and (self.data.get("unconfirmed_parts") or self.data.get("failed_parts")):
+            status = "partial"
         self.finish(status, run_id=getattr(getattr(response, "agent_run", None), "id", None),
                     message_ids=ids, sent_parts=parts)
 
@@ -79,14 +89,8 @@ class DecisionTrace:
         elif planned_meme and not turn.sent_meme and not turn.sent_anything:
             self.failure("表情包未能发送")
         if turn.sent_anything:
-            self.sent(response, message_ids=message_ids, text=bool(turn.sent_texts), meme=turn.sent_meme)
-            if turn.interrupted:
-                part, status = turn.interrupted
-                parts = self.data.setdefault(status + "_parts", [])
-                if part not in parts:
-                    parts.append(part)
-            if self.data.get("unconfirmed_parts") or self.data.get("failed_parts"):
-                self.data["delivery"] = "partial"
+            self.sent(response, message_ids=message_ids, text=bool(turn.sent_texts), meme=turn.sent_meme,
+                      interrupted=turn.interrupted)
 
     async def save(self):
         if self.source_ids:

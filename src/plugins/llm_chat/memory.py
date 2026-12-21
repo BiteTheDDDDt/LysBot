@@ -653,11 +653,14 @@ class MemoryManager:
     async def briefing_activity(self, session_id: str, end: datetime) -> list[dict]:
         return await self._digests.briefing_activity(session_id, end)
 
-    async def get_digest_messages(self, session_id: str, start: datetime, end: datetime) -> tuple[List[Message], int]:
+    async def get_digest_messages(
+        self, session_id: str, start: datetime, end: datetime, *, minimum_users: int = 0,
+    ) -> tuple[List[Message], int]:
         return await self._digests.get_digest_messages(
             session_id,
             start,
             end,
+            minimum_users=minimum_users,
         )
 
     async def recent_news_urls(self, group_id: int, since: datetime) -> set[str]:

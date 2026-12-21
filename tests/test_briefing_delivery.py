@@ -527,7 +527,28 @@ class BriefingDeliveryTests(unittest.IsolatedAsyncioTestCase):
             await briefing._send_daily_briefing_impl(now=now)
         sent.assert_awaited_once_with(123, date(2026, 8, 27))
         end = datetime(2026, 8, 27, 23, 30)
-        messages.assert_awaited_once_with("group_123", end - timedelta(days=1), end)
+        messages.assert_awaited_once_with("group_123", end - timedelta(days=1), end, minimum_users=200)
+
+    async def test_quiet_window_rechecked_once_after_grace_and_next_date_unaffected(self):
+        async def groups(_):
+            yield object(), [{"group_id": 123}]
+
+        with (
+            patch.object(briefing, "_quiet_windows", {}),
+            patch.object(briefing.config, "enable_daily_briefing", True),
+            patch.object(briefing, "hour", 23), patch.object(briefing, "minute", 30),
+            patch.object(briefing, "get_bots", return_value={"bot": object()}),
+            patch.object(briefing, "owned_group_lists", groups),
+            patch.object(briefing, "ensure_send_allowed"),
+            patch.object(briefing.memory_manager, "has_published_briefing_for_date", AsyncMock(return_value=False)),
+            patch.object(briefing.DeliveryOutbox, "blocked", AsyncMock(return_value=False)),
+            patch.object(briefing.memory_manager, "get_digest_messages", AsyncMock(return_value=([], 115))) as messages,
+        ):
+            slot = datetime(2026, 8, 27, 23, 30)
+            for minutes in (0, 30, 40, 50, 1440):
+                await briefing._send_daily_briefing_impl(now=slot + timedelta(minutes=minutes), reason="recovery")
+            self.assertEqual(messages.await_count, 3)
+            self.assertEqual(messages.await_args.args[2], slot + timedelta(days=1))
 
 
 if __name__ == "__main__":

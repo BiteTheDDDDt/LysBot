@@ -146,7 +146,9 @@ docker compose exec bot python scripts/token_usage.py --since 2026-10-20T12:00:0
 - `api_steps` 累加模型请求步骤，同一步内部的网络重试不单列。`tool_rounds` 按工具批次累计，同轮并行调用多个工具算一轮。覆盖的尝试数见 `step_calls`。
 - `context_chars` 按分区累加各次请求实际携带的文本字符，重复发送的历史会重复计入，不含图片字节。覆盖的尝试数见 `context_calls`。字符数便于定位增长来源，不能直接换算费用。
 
-按 `llm_usage.caller` 区分参与判断（`planner:passive`、`planner:proactive`）和执行规划（如 `chat:reply:plan`）。一次执行可能经历多次模型请求。该行已经累计本次模型尝试的多步用量，不要再叠加分步数据。
+按 `llm_usage.caller` 区分参与判断和执行规划（如 `chat:reply:plan`）。参与判断分为群聊明确请求 `planner:passive:direct`、隐式接话 `planner:passive:followup`、私聊 `planner:passive:private` 和主动参与 `planner:proactive`。旧记录的被动判断统一为 `planner:passive`。日志 `[planner] input` 按规则、历史、当前消息、同批消息、接话和送达候选记录字符数。一次执行可能经历多次模型请求。该行已经累计本次模型尝试的多步用量，不要再叠加分步数据。
+
+`agent_runs.state_json.tool_metrics` 按次记录实际执行的只读工具、状态、错误码和耗时。总耗时 `elapsed_ms` 已含排队 `queue_ms`。社区请求实际发起后才有 `request_ms`。排队超时也会记入工具结果。取得槽位时返还排队占用的请求时间，仍为最终回复保留时间。小红书浏览器继续串行访问。
 
 兼容 OpenAI 的调用可用 `llm_usage.call_id` 关联日志 `[agent_step]` 和 `[CALL>]`。执行规划也将分步指标保存在 `agent_runs.state_json.step_metrics`。每步记录输入、输出、总 Token 和命中缓存的输入 Token。上游未提供的值为 `null`。
 
@@ -156,7 +158,7 @@ docker compose exec bot python scripts/token_usage.py --since 2026-10-20T12:00:0
 
 群聊的自动识图结果先查内存，再查聊天库旁的 `history.vision.sqlite3`。仅保存成功的描述和分类，描述可能含图中文字，应按私人数据保管。缓存键区分群、原图、视觉模型配置和提示词。命中不会续期，7 天后失效，下次写入清除过期项。磁盘最多保留 4,096 条，每条最多 8 KiB。私聊仅用内存。缓存不可用时继续正常识图。
 
-自动识图会缩小超大、非长条 JPEG 的输入副本，原图仍可用于生图和查证。模型返回的 `cached_tokens` 衡量服务端输入缓存，本地复用识图结果不会发起新请求。
+自动识图会缩小超大、非长条 RGB JPEG 的输入副本，原图仍可用于生图和查证。后台识图对长边至少 2,304 像素的此类图片使用长边 1,792 像素的预览。直接问图沿用原有规则，长边至少 3,000 像素时缩到 2,304，不复用低分辨率预览的识别结果。模型返回的 `cached_tokens` 衡量服务端输入缓存，本地复用识图结果不会发起新请求。
 
 ## 维护与开发
 

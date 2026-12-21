@@ -228,7 +228,7 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(self.group_id, chat.aggregation_buffers)
                     await chat.aggregation_buffers[self.group_id].task
                     plan.assert_awaited_once()
-                    self.assertEqual(plan.await_args.kwargs["caller"], "planner:passive")
+                    self.assertEqual(plan.await_args.kwargs["caller"], "planner:passive:direct")
                     self.assertIn("未附文字", plan.await_args.args[0][0].content)
                     meta = await self.interaction_for(event)
                     self.assertTrue(meta["directed_to_bot"] and meta["mentioned_bot"])
@@ -387,6 +387,60 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((meta["quoted_message_id"], meta["quoted_user_id"]), (81, 456))
         self.assertFalse(meta["directed_to_bot"] or meta["mentioned_bot"] or meta["quoted_bot"])
 
+    async def test_image_only_delivery_makes_unmentioned_edit_eligible_for_planning(self):
+        from src.plugins.llm_chat import tools
+        from src.plugins.llm_chat.reply_policy import MEDIA_REPLY
+
+        request = self.event("画张天空")
+        await self.spawn_record(request)
+        trace = interaction.DecisionTrace(self.session_id, (request._llm_memory_source_id,), mode="direct")
+        image = {"message_id": 712, "description": "橙色的天空", "delivery_status": "sent"}
+        with patch.object(tools, "get_last_sent_image", return_value=image):
+            await chat._finish_response_turn(
+                self.bot, request, 123, self.group_id, direct=True, response="", trace=trace,
+                reply_policy=MEDIA_REPLY, planner_decision=chat.PlannerDecision(), planned_meme=None,
+            )
+        edit = self.event("换成蓝色", message_id=2, direct=False)
+        await self.spawn_record(edit)
+        self.assertTrue(await chat.should_respond(edit))
+        with (
+            patch.object(chat.config, "aggregation_window", 0),
+            patch.object(chat, "plan_chat_action", AsyncMock(return_value=chat.PlannerDecision(action="silent"))) as plan,
+        ):
+            await chat.handle_chat(self.bot, edit)
+            await chat.aggregation_buffers[self.group_id].task
+        plan.assert_awaited_once()
+        self.assertFalse(plan.await_args.kwargs["is_direct"])
+        self.assertIn("橙色的天空", plan.await_args.kwargs["followup_context"])
+        self.assertEqual(plan.await_args.kwargs["followup_anchors"], (followups.quoted_anchor(self.group_id, 712),))
+        self.bot.send.assert_not_awaited()
+
+    async def test_participation_sees_current_short_observation_once_under_its_original_index(self):
+        from src.plugins.llm_chat import planner
+
+        content = MessageSegment.at(999) + "第二张呢" + MessageSegment.image("https://example.com/missing.png")
+        event = self.event(content + MessageSegment.image(self.image_url))
+        description = "一只蓝色的猫" + "很长" * 250
+        with (
+            patch.object(chat.config, "aggregation_window", 0),
+            patch.object(chat, "download_images_as_base64", AsyncMock(return_value=[(self.image_url, "eA==")])),
+            patch.object(chat.model_manager, "analyze_image_for_meme", AsyncMock(return_value={
+                "description": description, "is_meme": False,
+            })) as vision,
+            patch.object(planner, "memory_manager", self.manager),
+            patch.object(planner, "_request_action", AsyncMock(return_value={"action": "silent", "parts": []})) as plan,
+        ):
+            await self.spawn_record(event)
+            await chat.handle_chat(self.bot, event)
+            await chat.aggregation_buffers[self.group_id].task
+        vision.assert_awaited_once()
+        plan.assert_awaited_once()
+        prompt = plan.await_args.args[0]
+        self.assertIn("图2 一只蓝色的猫", prompt)
+        self.assertEqual(prompt.count("一只蓝色的猫"), 1)
+        self.assertNotIn("很长" * 125, prompt)
+        self.bot.send.assert_not_awaited()
+
     async def test_unreadable_group_image_only_notifies_a_direct_request(self):
         with patch.object(chat, "download_images_as_base64", AsyncMock(return_value=[])), \
              patch.object(chat, "plan_chat_action", AsyncMock()) as plan:
@@ -421,6 +475,7 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan.await_args.kwargs["followup_anchors"], (anchor,))
         self.assertFalse(plan.await_args.kwargs["is_direct"])
         self.assertIn("补充图片", plan.await_args.kwargs["current_message"])
+        self.assertIn("图1 一只猫", plan.await_args.kwargs["current_message"])
         self.assertIn("这张", plan.await_args.kwargs["current_message"])
         self.assertIn("再发一次", context.await_args.kwargs["recent_context"])
         self.assertIn("一只猫", context.await_args.kwargs["user_content"])

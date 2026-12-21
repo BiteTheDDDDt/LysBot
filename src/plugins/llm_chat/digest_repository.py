@@ -1,6 +1,7 @@
 """Published briefing/news persistence using the shared memory transaction lock."""
 import asyncio
 import json
+import random
 import re
 from collections import defaultdict, deque
 from datetime import date, datetime, timedelta
@@ -61,7 +62,9 @@ class DigestRepository:
         self._rollback_safely = rollback
         self._is_database_locked_error = is_locked
 
-    async def get_digest_messages(self, session_id: str, start: datetime, end: datetime) -> tuple[List[Message], int]:
+    async def get_digest_messages(
+        self, session_id: str, start: datetime, end: datetime, *, minimum_users: int = 0,
+    ) -> tuple[List[Message], int]:
         """Read original messages for a fixed schedule window, independent of compression."""
         db = await self._get_db()
         where = ("session_id=? AND timestamp>=? AND timestamp<? AND is_thinking=0 "
@@ -70,6 +73,8 @@ class DigestRepository:
         params = (session_id, start.isoformat(), end.isoformat())
         async with db.execute(f"SELECT COUNT(*) FROM messages_detail WHERE {where} AND role='user'", params) as cursor:
             total_users = (await cursor.fetchone())[0]
+        if total_users < minimum_users:
+            return [], total_users
         # Count a newline on every row, including the last one (refunded here).
         remaining = max(1, int(config.briefing_context_max_chars)) + 1
         buckets = defaultdict(deque)
@@ -80,32 +85,40 @@ class DigestRepository:
             f"WHERE {where} ORDER BY timestamp,id", params
         ) as cursor:
             async for source_id, role, name, sender_id, content, timestamp, has_text in cursor:
-                hour = (datetime.fromisoformat(timestamp) - start) // timedelta(hours=1)
-                if buffered[hour] >= remaining:
+                slot = (datetime.fromisoformat(timestamp) - start) // timedelta(minutes=15)
+                if buffered[slot] >= remaining:
                     continue
                 content, background = _digest_content(role, content, has_text)
                 msg = Message(role=role, name=name, sender_id=sender_id, content=content,
                               timestamp=timestamp, source_id=source_id, is_reference=background)
                 size = len(digest_line(msg)) + 1
                 if size <= remaining:
-                    buckets[hour].append((size, msg))
-                    buffered[hour] += size
+                    buckets[slot].append((size, msg))
+                    buffered[slot] += size
 
-        # Give the least represented hour the next whole line. Quiet hours leave
-        # their unused share for busy ones, even when the day starts at 23:30.
-        used = dict.fromkeys(buckets, 0)
+        # Share the budget by hour, then across its active quarters. Start at
+        # different points each day and take adjacent lines from each exchange.
+        # Retries must see the same sample when the input hasn't changed.
+        rng = random.Random(f"{session_id}/{start.isoformat()}")
+        slots = list(buckets)
+        rng.shuffle(slots)
+        for queue in buckets.values():
+            queue.rotate(-rng.randrange(len(queue)))
+        hours = defaultdict(int)
+        used = dict.fromkeys(slots, 0)
         messages = []
         while used:
-            hour = min(used, key=used.get)
-            size, msg = buckets[hour].popleft()
-            if size > remaining:
-                del used[hour]
-                continue
-            messages.append(msg)
-            used[hour] += size
-            remaining -= size
-            if not buckets[hour]:
-                del used[hour]
+            slot = min(used, key=lambda i: (hours[i // 4], used[i]))
+            size, msg = buckets[slot].popleft()
+            if size <= remaining:
+                messages.append(msg)
+                hours[slot // 4] += size
+                used[slot] += size
+                remaining -= size
+            if not buckets[slot]:
+                del used[slot]
+            if not remaining:
+                break
         messages.sort(key=lambda msg: (msg.timestamp, msg.source_id))
         return messages, int(total_users)
 
