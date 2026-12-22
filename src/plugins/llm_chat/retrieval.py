@@ -403,7 +403,7 @@ class HistorySearch:
                 effective_mode=effective,
                 coverage=coverage,
                 metrics=metrics,
-                evidence_hint="相关片段只是线索，不证明人物与事件的关系。先说明已知与缺口；必要时按账号/时间用 query_history 精查，再 read_history 核对前后文。候选达到上限请收窄条件；无新增证据就停止。related_source_ids 是合并窗口的额外线索，需要回读，不能视作已核验。",
+                evidence_hint="片段和 related_source_ids 是线索，按需 read_history 核对原话。候选满时用 query_history 收窄范围。",
                 warnings=warnings,
                 truncated=truncated,
                 next_cursor=cursor_encode(key, offset + limit, state={
@@ -584,12 +584,16 @@ class HistorySearch:
             if match:
                 scoped, args = self._projection_where(sid, gen, filters, " ".join(words))
                 prefix, authors = self._author_candidates(sid, filters, fts=True)
+                # FTS5 can stream BM25-ranked hits until enough pass scope
+                # checks. For a sender shortlist, score only the survivors.
+                ranking = ("ORDER BY bm25(memory_fts,1.0,0.4),m.id" if prefix else
+                           "AND f.rank MATCH 'bm25(1.0,0.4)' ORDER BY f.rank")
                 try:
                     with _stage(metrics, "fts", warnings):
                         for (item_id,) in db.execute(
                             f"""SELECT m.id FROM memory_fts f CROSS JOIN memory_items m ON m.id=f.rowid
                             WHERE memory_fts MATCH ? AND {prefix}{scoped}
-                            ORDER BY bm25(memory_fts,1.0,0.4),m.id LIMIT 301""", (match, *authors, *args)):
+                            {ranking} LIMIT 301""", (match, *authors, *args)):
                             indexed.append(item_id)
                     counts["fts"] = len(indexed)
                 except sqlite3.OperationalError:
@@ -652,21 +656,28 @@ class HistorySearch:
         # For a selective ID set, seek by rowid rather than scanning every item
         # in the session index. Ordinary full-group searches keep their plan.
         table = "memory_items m NOT INDEXED" if prefix else "memory_items m"
-        clause = "" if broad else f"AND item_id IN (SELECT m.id FROM {table} WHERE {prefix}{scoped})"
-        matches = db.execute(
-            f"""SELECT item_id,content_hash,distance FROM memory_vec_{version}
-                WHERE embedding MATCH ? AND k=301 AND session_id=? {clause} ORDER BY distance""",
-            (vector, sid, *authors, *([] if broad else args)),
-        ).fetchall()
+        # Use one statement so preselection and hash validation see the same
+        # snapshot. Check scope exactly once, before kNN for selective queries
+        # and only on the returned neighbours for whole-session searches.
+        pre = "" if broad else f"AND v.item_id IN (SELECT m.id FROM {table} WHERE {prefix}{scoped})"
+        post = f"AND {scoped}" if broad else ""
+        cursor = db.execute(
+            f"""SELECT v.item_id, m.content_hash=v.content_hash AS valid
+                FROM memory_vec_{version} v LEFT JOIN memory_items m ON m.id=v.item_id {post}
+                WHERE v.embedding MATCH ? AND v.k=301 AND v.session_id=? {pre} ORDER BY v.distance""",
+            (*args, vector, sid) if broad else (vector, sid, *authors, *args),
+        )
+        matches = []
+        try:
+            matches.extend(cursor)
+        except sqlite3.OperationalError as error:
+            # Each fetched row includes the scope and hash check. A partial
+            # ranking is usable for this page but must not issue a cursor.
+            if "interrupted" not in str(error) or not any(r["valid"] for r in matches):
+                raise
+            warnings.append("vector_partial_query_budget_exhausted")
         metrics["candidate_counts"]["vector"] = len(matches)
-        if not matches:
-            return []
-        marks = ",".join("?" for _ in matches)
-        valid = dict(db.execute(
-            f"SELECT m.id,m.content_hash FROM memory_items m NOT INDEXED WHERE m.id IN ({marks}) AND {scoped}",
-            (*[r["item_id"] for r in matches], *args),
-        ))
-        ids = [r["item_id"] for r in matches if valid.get(r["item_id"]) == r["content_hash"]]
+        ids = [r["item_id"] for r in matches if r["valid"]]
         if len(ids) < len(matches):
             warnings.append("stale_vectors_skipped")
         return ids[:300]

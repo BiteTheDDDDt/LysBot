@@ -3,6 +3,7 @@ import sqlite3
 import struct
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -152,6 +153,80 @@ class LexicalIndexTests(unittest.IsolatedAsyncioTestCase):
         result = await search.search("group_7", query="ruby", mode="keyword")
         self.assertEqual([row["source_ids"][0] for row in result["items"]],
                          [f"h:0:messages:{i}" for i in (2, 1, 3)])
+
+    async def test_native_rank_keeps_scoped_bm25_order_after_out_of_scope_hits(self):
+        self.seed()
+        with index.connect(self.path) as db:
+            # The native rank cursor must not apply LIMIT to all sessions first.
+            db.executemany("INSERT INTO memory_fts(rowid,text,names,session_id) VALUES (?, 'ruby ruby ruby', '', 'group_8')",
+                           [(n,) for n in range(1000, 1400)])
+            db.execute("UPDATE messages_detail SET content='ruby jade' WHERE id IN (1,2)")
+            db.execute("UPDATE messages_detail SET content='ruby ruby' WHERE id=3")
+        self.worker._project_one()
+        search = HistorySearch(self.path)
+        search.lexical_sources = {"fts"}
+        found = await search.search("group_7", query="ruby", mode="keyword")
+        with index.connect(self.path) as db:
+            expected = [row[0] for row in db.execute(
+                """SELECT m.id FROM memory_fts f JOIN memory_items m ON m.id=f.rowid
+                   WHERE memory_fts MATCH 'ruby' AND m.session_id='group_7'
+                   ORDER BY bm25(memory_fts,1.0,0.4),m.id"""
+            )]
+        self.assertEqual(len(expected), 3)
+        self.assertEqual([item["id"] for item in found["items"]], [f"i:0:{i}" for i in expected])
+        self.assertEqual(found["warnings"], [])
+
+    async def test_knn_rejects_stale_hashes_and_excluded_sources_with_and_without_preselection(self):
+        self.seed()
+        self.worker._prepare_vectors()
+        rows = self.worker._pending_vectors()
+        self.worker._commit_vectors(rows, [VECTOR] * len(rows))
+        with index.connect(self.path) as db:
+            db.execute("UPDATE memory_items SET content_hash='changed' WHERE id=1")
+        with patch("src.plugins.llm_chat.retrieval.embed", AsyncMock(return_value=[VECTOR])):
+            for authors in ([], [7654321]):
+                found = await HistorySearch(self.path).search(
+                    "group_7", query="gem", mode="semantic", author_ids=authors, exclude_message_ids=[2],
+                )
+                self.assertEqual([item["source_ids"] for item in found["items"]], [["h:0:messages:3"]])
+                self.assertIn("stale_vectors_skipped", found["warnings"])
+                self.assertEqual(found["metrics"]["candidate_counts"]["vector"], 2 if authors else 3)
+
+    async def test_interrupted_knn_keeps_only_verified_rows_and_does_not_offer_pagination(self):
+        self.seed()
+        self.worker._prepare_vectors()
+        rows = self.worker._pending_vectors()
+        self.worker._commit_vectors(rows, [VECTOR] * len(rows))
+        search = HistorySearch(self.path)
+        connect = search._connect
+
+        @contextmanager
+        def interrupted(**kwargs):
+            with connect(**kwargs) as db:
+                if not kwargs.get("vectors"):
+                    yield db
+                    return
+
+                def fetch(sql, args):
+                    cursor = db.execute(sql, args)
+                    yield next(cursor)
+                    yield next(cursor)
+                    raise sqlite3.OperationalError("interrupted")
+
+                wrapper = Mock(wraps=db)
+                wrapper.execute.side_effect = fetch
+                yield wrapper
+
+        with patch.object(search, "_connect", side_effect=interrupted), patch(
+            "src.plugins.llm_chat.retrieval.embed", AsyncMock(return_value=[VECTOR])
+        ):
+            found = await search.search("group_7", query="gem", mode="semantic", limit=1)
+        self.assertEqual(found["status"], "partial")
+        self.assertEqual(found["effective_mode"], "semantic")
+        self.assertEqual(len(found["items"]), 1)
+        self.assertEqual(found["metrics"]["candidate_counts"]["vector"], 2)
+        self.assertIn("vector_partial_query_budget_exhausted", found["warnings"])
+        self.assertIsNone(found["next_cursor"])
 
     async def test_fusion_checks_one_batch_and_pages_stably_without_losing_pending_messages(self):
         with index.connect(self.path) as db:

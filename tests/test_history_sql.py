@@ -8,6 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import aiosqlite
 import nonebot
 
 nonebot.init()
@@ -15,6 +16,7 @@ nonebot.init()
 from src.plugins.llm_chat import history_sql, tools
 from src.plugins.llm_chat.agent_runner import READ_TOOLS, AgentRunner
 from src.plugins.llm_chat.config import config
+from src.plugins.llm_chat.memory_schema import initialize_schema
 
 
 class HistorySQLTests(unittest.IsolatedAsyncioTestCase):
@@ -41,8 +43,8 @@ class HistorySQLTests(unittest.IsolatedAsyncioTestCase):
                     info_type TEXT,content TEXT,created_at TEXT,provenance_json TEXT);
                 INSERT INTO important_info VALUES(1,'group_7',101,'hardware','已购买','2026-09-10','{"source_ids":[1,2]}');
                 INSERT INTO important_info VALUES(2,'group_8',101,'hardware','秘密配置','2026-09-10','{}');
-                CREATE TABLE agent_runs(state_json TEXT);
-                INSERT INTO agent_runs VALUES('private transcript');
+                CREATE TABLE agent_runs(state_json TEXT,session_id TEXT,updated_at REAL);
+                INSERT INTO agent_runs(state_json) VALUES('private transcript');
             """)
 
     def tearDown(self):
@@ -56,6 +58,47 @@ class HistorySQLTests(unittest.IsolatedAsyncioTestCase):
         found = await self.query("SELECT count(*),count(DISTINCT sender_id) FROM messages")
         self.assertEqual(found["rows"], [[3, 2]])
         self.assertEqual(found["effective_scope"]["generation"], 3)
+
+    async def test_monthly_sender_aggregation_seeks_by_text_id_without_changing_its_type(self):
+        async with aiosqlite.connect(self.path) as db:
+            await initialize_schema(db)
+        sql = """SELECT sender_id, typeof(sender_id), substr(timestamp,1,7), count(*)
+                 FROM messages WHERE sender_id=:author AND timestamp>=:since GROUP BY 1,3"""
+        for author in ("101", 101):
+            args = {"author": author, "since": "2026-09"}
+            result = await self.query(sql, parameters=args)
+            self.assertEqual(result["rows"], [["101", "text", "2026-09", 2]])
+            plan = await self.query("EXPLAIN QUERY PLAN " + sql, parameters=args)
+            self.assertTrue(any("idx_md_sender_text" in row[3] and "timestamp>" in row[3]
+                                for row in plan["rows"]), plan)
+        distinct = await self.query("SELECT count(*) FROM messages WHERE sender_id='0101'")
+        self.assertEqual(distinct["rows"], [[0]])
+        joined = await self.query("SELECT m.sender_id,count(*) FROM messages m JOIN facts f "
+                                  "ON m.sender_id=f.user_id GROUP BY m.sender_id")
+        self.assertEqual(joined["rows"], [["101", 2]])
+
+    async def test_sql_snapshot_survives_new_messages_but_not_edits_or_deletions(self):
+        async with aiosqlite.connect(self.path) as db:
+            await initialize_schema(db)
+        create_views = history_sql._views
+
+        async def query_during(write):
+            def after_snapshot(*args):
+                with closing(sqlite3.connect(self.path)) as writer:
+                    writer.execute(write)
+                    writer.commit()
+                return create_views(*args)
+
+            with patch.object(history_sql, "_views", side_effect=after_snapshot):
+                return await self.query("SELECT count(*) FROM messages")
+
+        snapshot = await query_during("INSERT INTO messages_detail(session_id,sender_id,role,content,timestamp) "
+                                      "VALUES('group_7',101,'user','新消息','2026-09-11')")
+        self.assertEqual(snapshot["rows"], [[3]])
+        self.assertEqual((await self.query("SELECT count(*) FROM messages"))["rows"], [[4]])
+        for write in ("UPDATE messages_detail SET content='更正' WHERE id=1", "DELETE FROM messages_detail WHERE id=1"):
+            found = await query_during(write)
+            self.assertEqual(found["error"]["code"], "scope_changed_retry_query")
 
     async def test_cte_window_join_json_and_original_source_ids(self):
         found = await self.query(

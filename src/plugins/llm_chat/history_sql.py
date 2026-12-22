@@ -176,12 +176,14 @@ def _open(path):
 
 
 def _scope(db, sid):
+    # A SELECT answers as of BEGIN. A new message can invalidate the cache
+    # for the next call without invalidating this snapshot's existing rows.
     rows = dict(
         db.execute(
-            "SELECT key,value FROM kv_meta WHERE key IN (?,?)", ("memory_generation:" + sid, "memory_revision:" + sid)
+            "SELECT key,value FROM kv_meta WHERE key IN (?,?)", ("memory_generation:" + sid, "memory_mutation:" + sid)
         )
     )
-    return int(rows.get("memory_generation:" + sid, 0)), rows.get("memory_revision:" + sid, "")
+    return int(rows.get("memory_generation:" + sid, 0)), rows.get("memory_mutation:" + sid, "")
 
 
 def _views(db, sid, gen, sql):

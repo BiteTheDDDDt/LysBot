@@ -137,6 +137,13 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
     await db.execute("CREATE INDEX IF NOT EXISTS idx_md_session_ts ON messages_detail(session_id, timestamp DESC)")
     await db.execute("CREATE INDEX IF NOT EXISTS idx_md_session_name ON messages_detail(session_id, name)")
     await db.execute("CREATE INDEX IF NOT EXISTS idx_md_session_sender ON messages_detail(session_id, sender_id, timestamp DESC)")
+    # The agent's scoped messages view exposes QQ IDs as TEXT. SQLite cannot
+    # seek through the native integer index for that expression.
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_md_sender_text "
+        "ON messages_detail(session_id, CAST(sender_id AS TEXT), timestamp DESC) "
+        "WHERE COALESCE(is_thinking,0)=0"
+    )
     await db.execute(
         "CREATE INDEX IF NOT EXISTS idx_daily_briefings_group_time "
         "ON daily_briefings(group_id, published_at DESC)"
