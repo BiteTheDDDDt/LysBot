@@ -24,11 +24,14 @@ class ReplyFormatPlanningTests(unittest.IsolatedAsyncioTestCase):
             run = current_run.get()
             self.assertEqual(run.render_reserve(), 40)
             self.assertEqual(run.research_reserve() - run.render_reserve(), 30)
+            self.assertIn("answer_draft 留空", "".join(m.content for m in args[0]))
             return models.ChatResponse("按三个阶段交代主要变化")
 
         async def expire_attempt(*args, **kwargs):
             run = current_run.get()
-            run.deadline -= 150
+            run.started_at -= 125
+            run.render_started_at -= 125
+            run.deadline -= 125
             raise RuntimeError("unavailable")
 
         planner.chat.side_effect = plan
@@ -43,12 +46,17 @@ class ReplyFormatPlanningTests(unittest.IsolatedAsyncioTestCase):
             ]),
             patch.object(manager, "get_or_build_adapter", side_effect=[planner, first, second]),
         ):
-            result = await manager.run_turn([models.Message("user", "展开讲讲")], session_id="group_7",
+            result = await manager.run_turn([models.Message("user", "展开讲讲，写八百字")], session_id="group_7",
                                             reply_policy=ReplyPolicy(detailed=True))
         self.assertEqual(str(result), "精简版完整答复")
         messages = [a.chat.await_args.args[0] for a in (first, second)]
-        self.assertIn("约 120 秒", "".join(m.content for m in messages[0]))
-        self.assertRegex("".join(m.content for m in messages[1]), r"约 (?:30|29) 秒")
+        for attempt in messages:
+            self.assertIn("写八百字", attempt[-1].content)
+            self.assertIn("保留用户指定的篇幅", "".join(m.content for m in attempt))
+        self.assertIn("精简版本", "".join(m.content for m in messages[0]))
+        self.assertIn("未指定字数时", "".join(m.content for m in messages[0]))
+        self.assertIn("一个短段落", "".join(m.content for m in messages[1]))
+        self.assertRegex("".join(m.content for m in messages[1]), r"约 (?:55|54) 秒")
         self.assertEqual(messages[0][-2], messages[1][-2])
         self.assertIn("render_ms", result.agent_run.turn_timing)
 

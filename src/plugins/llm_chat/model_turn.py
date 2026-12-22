@@ -169,8 +169,16 @@ def render_attempt_messages(messages):
     if not runner or runner.render_started_at is None:
         return messages
     seconds = max(1, round(min(runner.remaining(), config.llm_request_timeout)))
+    # Tighten the outline when only the reserve remains, or a previous
+    # rendering attempt already consumed more time than this one can use.
+    spent = time.monotonic() - runner.render_started_at
+    hint = (
+        f"本次只剩约 {seconds} 秒，优先用一个短段落把要点和结论说完整。"
+        if seconds <= max(runner.render_reserve(), spent) else
+        "直接写完一个精简版本。叙述性内容用三四个短段交代主线和结局即可。"
+    )
     return [
-        replace(m, content=m.content + f"本次成文可用约 {seconds} 秒，按剩余时间安排篇幅。")
+        replace(m, content=m.content + hint + "保留用户指定的篇幅、细节和格式。")
         if m.context_section == "long_reply" else m
         for m in messages
     ]
@@ -260,6 +268,12 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         planning_messages.append(Message(role="user", is_reference=True, content=index.prompt(), context_section="addressing"))
     if runner.working_context and not standalone:
         planning_messages.append(Message(role="user", content=runner.working_context, is_reference=True, context_section="working"))
+    if policy and policy.detailed and not required_tool:
+        planning_messages.append(Message("system", (
+            "本轮分工：用户的长文要求由下一位 chat 完成。本步只输出工具调用或规划 JSON。"
+            "讲解给一小段提纲，创作把情节、细节和成文都交给 chat，通常百字内就能交接，answer_draft 留空。"
+            "检索所得的关键事实、精确数据和原文引用另按需保留。"
+        )))
     if request is not None:
         label = "【本轮群聊消息】\n" if optional_participation else "【本轮请求】\n"
         planning_messages.append(replace(request, content=label + request.content))
@@ -329,7 +343,10 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         if missing_layout:
             final_hint += "按本轮原话决定需要交付什么，交接中无关的长篇材料略过。确需长文时，首行给简短结论，空一行再写完整正文。"
         if long_reply:
-            final_hint += "用户指定的长度和原文要求优先。其他长答尽量用一版精练完整的正文交代重点和结尾，省去铺垫。"
+            final_hint += (
+                f"用户指定的长度和原文要求优先。未指定字数时，先按约 {DETAILED_REPLY.max_chars} 字安排一篇完整答复，"
+                "给结尾留足篇幅。创作由你独立展开，调查数据和可用代码按需保留。"
+            )
         if any(old_hint in m.content for m in rendering_messages):
             rendering_messages = [replace(m, content=m.content.replace(old_hint, final_hint)) for m in rendering_messages]
         else:

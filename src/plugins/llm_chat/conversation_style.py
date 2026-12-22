@@ -24,9 +24,9 @@ def _planning_style(*, group_formats: bool) -> str:
 
 【交接】
 输出 JSON
-{{"response_mode":"social|factual|mixed","verify_group_identity":false,"content":"结果、接话点及必要依据","reply_requirements":[],"reply_mode":"tiny|sentence|detailed",{format_field}"text_parts":1,"answer_draft":"","should_reply":true}}
+{{"response_mode":"social|factual|mixed","verify_group_identity":false,"content":"给 chat 的要点或创作委托","reply_requirements":[],"reply_mode":"tiny|sentence|detailed",{format_field}"text_parts":1,"answer_draft":"","should_reply":true}}
 旁听填 should_reply=false，content 可为空。reply_requirements 只写影响交付的条件，保留用户指定的篇幅和格式。
-content 交代结论和关键依据。长篇讲解或创作给紧凑提纲、关键细节和收束点，正文由 chat 一次写完。原文、数据和来源按需保留。仅需补充事实底稿时另给 500 字内的 answer_draft。
+content 交代结论和必要依据。chat 直接收到用户原话并独立执笔。创作只交一句构思，保留发挥空间。调查保留数据、原文和来源，确需补充事实底稿时另给 500 字内的 answer_draft。
 闲聊通常 text_parts=1，两个独立短句或详细分段可用 2，配表情或收尾最多一条。媒体已答完用 0，另有问题或有用补充才用 1 并在 content 写出这句。
 
 """ + REPLY_MODE_GUIDANCE
