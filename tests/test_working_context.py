@@ -17,6 +17,40 @@ from src.plugins.llm_chat.working_context import expand_context, restore_context
 
 
 class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
+    async def test_turn_timeout_recovers_stage_elapsed_and_no_phantom_delivery(self):
+        import asyncio
+        from src.plugins.llm_chat import memory
+        from src.plugins.llm_chat.reply_policy import DETAILED_REPLY
+
+        manager = models.ModelManager()
+        async def slow_render(messages, **kwargs):
+            if kwargs["role"] == "planner":
+                return models.ChatResponse("引言、三条线索和结尾")
+            self.assertIn("用户指定的长度", "".join(m.content for m in messages))
+            await asyncio.sleep(5)
+
+        with (
+            patch.object(agent_runner, "_runtime_path", self.manager._db_path),
+            patch.object(memory, "memory_manager", self.manager),
+            patch.object(config, "chat_turn_timeout", 0.6),
+            patch.object(manager, "_chat_impl", side_effect=slow_render),
+            patch("src.plugins.llm_chat.conversation.current_queue_ms", return_value=1234),
+            self.assertRaises(models.ModelTurnTimeout),
+        ):
+            await manager.run_turn([models.Message("user", "完整讲一遍", sender_id=101)],
+                                   session_id="group_7", reply_policy=DETAILED_REPLY)
+        fresh = self.runner()
+        await restore_context(fresh)
+        note, = json.loads(fresh.working_context.split("\n", 1)[1])
+        self.assertEqual(note["status"], "interrupted")
+        self.assertEqual(note["answer"], "")
+        self.assertIn("线索", note["planning_result"])
+        self.assertEqual(note["api_errors"][-1]["operation"], "chat:render")
+        self.assertEqual(note["api_errors"][-1]["code"], "turn_timeout")
+        self.assertEqual(note["turn_timing"]["queue_ms"], 1234)
+        self.assertGreater(note["turn_timing"]["render_ms"], 0)
+        self.assertGreaterEqual(note["turn_timing"]["plan_ms"], 0)
+
     async def test_prefetched_candidates_restore_only_selected_original_and_check_scope(self):
         from unittest.mock import AsyncMock
 

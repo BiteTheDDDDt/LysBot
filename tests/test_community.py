@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import unittest
@@ -39,12 +40,14 @@ class CommunitySearchTests(unittest.IsolatedAsyncioTestCase):
                 guide = get_tool_usage_prompt()
                 schemas = {item["function"]["name"]: item["function"] for item in tools.get_chat_tools()}
                 self.assertEqual("search_web" in guide, web)
-                self.assertEqual("search_community" in guide, zhihu or xhs)
+                self.assertEqual("search_community" in guide, not web and (zhihu or xhs))
                 self.assertEqual("search_web" in schemas, web)
-                self.assertEqual("search_community" in schemas, zhihu or xhs)
+                self.assertEqual("search_community" in schemas, not web and (zhihu or xhs))
                 if zhihu or xhs:
-                    platform = schemas["search_community"]["parameters"]["properties"]["platform"]
-                    self.assertEqual(platform["enum"], community.platforms())
+                    params = schemas["search_web" if web else "search_community"]["parameters"]
+                    platform = params["properties"]["platform"]
+                    self.assertIn("platform", params["required"])
+                    self.assertEqual(platform["enum"], community.platforms() + (["web"] if web else []))
                     for name in platform["enum"]:
                         self.assertIn(community.SOURCE_FOCUS[name], platform["description"])
                         self.assertIn(community.SOURCE_FOCUS[name], guide)
@@ -55,6 +58,7 @@ class CommunitySearchTests(unittest.IsolatedAsyncioTestCase):
                         self.assertNotIn(label, str(schemas))
 
     async def test_catalog_allows_both_hops_in_fact_check_only_if_configured(self):
+        self.enterContext(patch.dict(os.environ, MODEL_SEARCH=""))
         self.run.reply_policy = SimpleNamespace(scene="fact_check")
         catalog = self.catalog()
         self.assertEqual(catalog["search_community"]["platform"]["enum"], ["zhihu"])
@@ -85,12 +89,83 @@ class CommunitySearchTests(unittest.IsolatedAsyncioTestCase):
                 await self.run.step(backend, None, {"messages": list(self.run.transcript), "tools": catalog})
                 request = backend._create_completion.await_args.args[1]
                 names = {t["function"]["name"] for t in request["tools"]}
-                self.assertTrue({"search_community", "search_web"} <= names)
+                self.assertIn("search_web", names)
+                self.assertNotIn("search_community", names)
+                self.assertEqual(self.catalog()["search_web"]["platform"]["enum"], ["zhihu", "xhs", "web"])
                 self.assertEqual("read_community" in names, expanded)
                 self.assertNotIn("local-only", str(request))
                 if not expanded:
-                    result = await self.call("search_community", platform="xhs", query="现场")
-                    self.run.transcript.append({"role": "tool", "name": "search_community", "content": json.dumps(result)})
+                    result = await self.call("search_web", platform="xhs", query="现场")
+                    self.run.transcript.append({"role": "tool", "name": "search_web", "content": json.dumps(result)})
+
+    async def test_selected_channel_dispatches_exactly_once_and_shares_legacy_cache(self):
+        with (
+            patch.dict(os.environ, MODEL_SEARCH="openai:test", XHS_MCP_URL="http://xhs:18060"),
+            patch.object(community_xhs, "search", return_value=[]) as xhs,
+            patch.object(community_zhihu, "search", return_value=[]) as zhihu,
+            patch.object(web_search, "search", return_value={"status": "ok", "items": []}) as web,
+        ):
+            self.run.reply_policy = SimpleNamespace(scene="proactive")
+            self.assertIn("xhs", self.catalog()["search_web"]["platform"]["enum"])
+            for platform in ("xhs", "zhihu"):
+                await self.call("search_web", platform=platform, query="近况")
+                await self.call("search_community", platform=platform, query="近况")
+            xhs.assert_awaited_once()
+            zhihu.assert_awaited_once()
+            web.assert_not_awaited()
+            await self.call("search_web", platform="web", query="公告")
+            await self.call("search_web", query="公告")
+            web.assert_awaited_once()
+            self.assertEqual([(m["tool"], m["platform"]) for m in self.run.tool_metrics],
+                             [("search_community", "xhs"), ("search_community", "zhihu"), ("search_web", "web")])
+            invalid = await self.call("search_web", platform="xhs", query="笔记", image_refs=["img_1"])
+            self.assertEqual(invalid["status"], "invalid_arguments")
+            os.environ["XHS_MCP_URL"] = ""
+            missing = await self.call("search_web", platform="xhs", query="换个平台")
+            self.assertEqual(missing["status"], "unavailable")
+            xhs.assert_awaited_once()
+            web.assert_awaited_once()
+
+    async def test_progress_does_not_serialize_independent_searches(self):
+        from test_tool_rounds import FakeToolMessage, make_response, make_tool_call
+        from src.plugins.llm_chat import models
+
+        run = self.run
+        run.progress_callback = AsyncMock(return_value={"message_id": 123})
+        run.progress_last_at -= 30
+        run.evidence["h:0:messages:1"] = {"excerpt": "有条相关记录"}
+        calls = [
+            make_tool_call("notice", "report_progress", {"summary": "有相关记录", "source_ids": ["h:0:messages:1"]}),
+            make_tool_call("field", "search_web", {"platform": "xhs", "query": "出行体验"}),
+            make_tool_call("official", "search_web", {"platform": "web", "query": "官方数据"}),
+        ]
+        adapter = models.OpenAICompatibleAdapter("openai:one", "dummy", "https://example.test/v1", "one")
+        self.addAsyncCleanup(adapter.client.close)
+        entered = asyncio.Barrier(2)
+        order = []
+
+        async def search(name, args):
+            order.append(name)
+            await asyncio.wait_for(entered.wait(), 2)
+            return '{"status":"empty","items":[]}'
+
+        async def notify(*args, **kwargs):
+            order.append("progress")
+            return '{"status":"sent"}'
+
+        with (
+            patch.dict(os.environ, MODEL_SEARCH="openai:test", XHS_MCP_URL="http://xhs:18060"),
+            patch.object(tools, "execute_tool", side_effect=search),
+            patch("src.plugins.llm_chat.progress.report_progress", side_effect=notify),
+            patch.object(adapter, "_create_completion", side_effect=[
+                make_response(FakeToolMessage(calls)), make_response(FakeToolMessage([], content="调查结束")),
+            ]),
+        ):
+            await adapter.chat([models.Message("user", "最近交通有何变化")], tools_enabled=True)
+        self.assertEqual(order[0], "progress")
+        self.assertCountEqual(order[1:], ["search_web", "search_community"])
+        self.assertEqual([m["tool_call_id"] for m in run.transcript if m["role"] == "tool"],
+                         ["notice", "field", "official"])
 
     async def test_search_expand_reuse_and_cite_summaries(self):
         url = "https://www.zhihu.com/question/1/answer/2"

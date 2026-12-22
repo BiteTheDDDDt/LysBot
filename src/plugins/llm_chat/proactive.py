@@ -519,7 +519,7 @@ class ProactiveManager:
                             if message_id is not None:
                                 sent_ids.append(message_id)
                             anchor_text = anchor_text or ("【我发了一张表情包】" + (sent_turn.sent_meme.get("description") or ""))
-                        followups.answered(group_id, anchor_text, direct=True,
+                        followups.answered(group_id, anchor_text, direct=True, source_ids=trace.source_ids,
                                            requested_image_from=requested_image_from if sent_turn.sent_texts and sent_turn.all_text_sent else None,
                                            closed=planner_decision.action == "close", message_ids=sent_ids)
                         self.set_cooldown(group_id)

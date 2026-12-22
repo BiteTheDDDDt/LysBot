@@ -177,6 +177,11 @@ class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("python", self.bot.send.await_args.args[1].extract_plain_text())
         self.assertEqual(self.forwarded_text(), body)
 
+    async def test_unfenced_markup_keeps_its_first_line_in_the_forward(self):
+        body = "<!doctype html>\n<html>\n" + "<p>one</p>\n" * 100 + "</html>"
+        await self.finish(body)
+        self.assertEqual(self.forwarded_text(), body)
+
     async def test_single_sentence_does_not_force_attachment(self):
         await self.finish("坐 A 线。")
         self.assertEqual(self.bot.send.await_args.args[1].extract_plain_text().strip(), "坐 A 线")

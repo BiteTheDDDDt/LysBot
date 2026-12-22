@@ -9,9 +9,19 @@ from .web_search import register_url
 
 
 SOURCE_FOCUS = {
-    "xhs": "xhs 小红书：本地近况、生活体验、口碑和非官方传闻",
-    "zhihu": "zhihu 知乎：技术与学术争议、行业实践、时政评论",
+    "xhs": "xhs 小红书查一线近况、生活体验、口碑、非官方传闻",
+    "zhihu": "zhihu 知乎查技术学术、行业实践、时政评论和争议解读",
+    "web": "web 查通用事实、公告、原文、数据或图片出处",
 }
+
+
+def search_target(name, args):
+    """Resolve the public selector before caching, timing and dispatching a read."""
+    if name == "search_web" and isinstance(args, dict) and "platform" in args:
+        if args["platform"] == "web":
+            return name, {k: v for k, v in args.items() if k != "platform"}
+        return "search_community", args
+    return name, args
 
 
 def platforms():

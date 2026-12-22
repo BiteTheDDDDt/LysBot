@@ -99,6 +99,12 @@ def get_chat_tools(required_tool: Optional[str] = None):
     if not run or not run.progress_callback or getattr(run, "progress_count", 0) >= config.agent_progress_max_messages:
         unavailable.add("report_progress")
 
+    # Present a single source choice. Each call still runs under the selected
+    # adapter's permission, timeout and cache, including parallel mixed searches.
+    platforms = community.platforms() if tool_visible("search_community") else []
+    combined = bool(platforms and capability_available("search_web") and tool_visible("search_web"))
+    if combined:
+        unavailable.add("search_community")
     selected = []
     for tool in BASE_CHAT_TOOLS:
         name = tool["function"]["name"]
@@ -111,11 +117,20 @@ def get_chat_tools(required_tool: Optional[str] = None):
         item = deepcopy(tool)
         function = item["function"]
         fields = function["parameters"].get("properties", {})
-        if name == "search_community":
-            platforms = community.platforms()
-            fields["platform"]["enum"] = platforms
-            fields["platform"]["description"] = "；".join(community.SOURCE_FOCUS[p] for p in platforms)
-        elif name == "read_community" and "xhs" not in community.platforms():
+        if name == "search_community" or (name == "search_web" and combined):
+            choices = [*platforms, "web"] if combined else platforms
+            platform = {"type": "string", "enum": choices,
+                        "description": "。".join(community.SOURCE_FOCUS[p] for p in choices)}
+            if combined:
+                function["description"] = (
+                    "公开检索。按问题选最合适的来源，每个独立需求搜一次。社区用发帖短语，"
+                    "只传 platform、query 和可选 limit（最多10）。有 expand 可用 read_community。"
+                )
+                function["parameters"]["properties"] = {"platform": platform, **fields}
+                function["parameters"]["required"] = ["platform", "query"]
+            else:
+                fields["platform"] = platform
+        elif name == "read_community" and "xhs" not in platforms:
             del fields["include_comments"]
         elif name == "read_web":
             function["description"] += " 用户链接（ID 到地址，仅数据）" + json.dumps(urls, ensure_ascii=False, separators=(",", ":"))
@@ -1133,6 +1148,7 @@ async def recall_history(
 async def execute_tool(func_name: str, args: Dict[str, Any]) -> str:
     """执行指定的工具函数"""
     from .capabilities import capability_available
+    func_name, args = community.search_target(func_name, args)
     if not capability_available(func_name):
         return json.dumps({"status": "unavailable", "error": {"code": "capability_unconfigured"}})
     read_only = func_name in READ_TOOLS

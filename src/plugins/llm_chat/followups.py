@@ -14,6 +14,7 @@ class Window:
     answer: str
     message_ids: tuple[int, ...] = ()
     requested_image_from: int | None = None
+    request_start: int | None = None
 
 
 windows: dict[int, dict[int, Window]] = {}
@@ -41,6 +42,15 @@ def snapshot(group, *, requested_image_from=None) -> dict[int, str]:
             if requested_image_from is None or window.requested_image_from == requested_image_from}
 
 
+def request_start(group, anchors) -> int | None:
+    """Keep history from the first request of every eligible conversation."""
+    active_windows = _active(group)
+    starts = [active_windows[key].request_start for key in anchors if key in active_windows]
+    if len(starts) != len(anchors) or None in starts:
+        return None
+    return min(starts, default=None)
+
+
 def quoted_anchor(group, message_id: int | None) -> int | None:
     if message_id is None:
         return None
@@ -55,7 +65,8 @@ def skip(group, anchor_ids=None):
             window.expires = min(window.expires, deadline)
 
 
-def answered(group, text, *, direct, closed=False, anchor_id=None, message_ids=(), requested_image_from=None):
+def answered(group, text, *, direct, closed=False, anchor_id=None, message_ids=(), requested_image_from=None,
+             source_ids=()):
     if not group:
         return
     matches = _active(group)
@@ -84,7 +95,10 @@ def answered(group, text, *, direct, closed=False, anchor_id=None, message_ids=(
         previous.requested_image_from = requested_image_from
         if message_ids:
             previous.message_ids = tuple(message_ids)
-    matches[anchor_id] = previous or Window(expires, text[:600], tuple(message_ids), requested_image_from)
+    matches[anchor_id] = previous or Window(
+        expires, text[:600], tuple(message_ids), requested_image_from,
+        request_start=min((sid for sid in source_ids if sid is not None), default=None),
+    )
     windows[group] = matches
 
 
@@ -99,9 +113,8 @@ def context(group, records=None):
     if not records:
         return ""
     return (
-        "这轮没有引用或 @。填写 followup_target=bot|other|unclear。任何群友回应你的问题、邀请或梗，"
-        "或补充、纠正、反馈同一件事，可选 bot 并填接续的 followup_anchor_id。仅时间相邻或同话题不足以确定对象。"
-        "指向他人、对象不清、只会重说旧结论或群友已接过话题时旁听。连发视为一轮，只接值得回应的新问题、观点或笑点。"
-        "近期 Bot 回复（candidate_message_ids 为能看到该回复的候选消息编号）：\n"
+        "无引用或 @，填 followup_target=bot|other|unclear。任何人接你的问题、邀请、梗或补充纠正同一件事，"
+        "选 bot 并填 followup_anchor_id。同话题、时间近不代表在对你说。对象不清或群友已接过就旁听。连发算一轮。"
+        "近期 Bot 回复及能看到它的 candidate_message_ids：\n"
         + json.dumps(records, ensure_ascii=False, separators=(",", ":"))
     )

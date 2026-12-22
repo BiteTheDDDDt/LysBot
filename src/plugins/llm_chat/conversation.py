@@ -21,6 +21,7 @@ class ActiveTurn:
     generation: int
     owner: asyncio.Task
     serialized: bool = False
+    queue_ms: int = 0
 
 
 _locks: dict[str, asyncio.Lock] = {}
@@ -111,6 +112,12 @@ def current_scope():
     return _current.get()
 
 
+def current_queue_ms() -> int:
+    """Time waiting for this conversation's lock, excluding aggregation and planning."""
+    state = _current.get()
+    return state.queue_ms if state else 0
+
+
 @contextmanager
 def session_scope(session_id: str, *, generation: Optional[int] = None):
     """Capture a session generation without locking out ordinary chat turns.
@@ -126,7 +133,8 @@ def session_scope(session_id: str, *, generation: Optional[int] = None):
     serialized = bool(previous and previous.session_id == session_id
                       and previous.generation == generation
                       and previous.owner is owner and previous.serialized)
-    token = _current.set(ActiveTurn(session_id, generation, owner, serialized))
+    token = _current.set(ActiveTurn(session_id, generation, owner, serialized,
+                                    previous.queue_ms if serialized else 0))
     already_tracked = owner in _active_tasks
     _active_tasks.add(owner)
     try:
@@ -170,10 +178,12 @@ def serialized_turn(key_fn, *, background: bool = False):
             already_tracked = owner in _active_tasks
             _active_tasks.add(owner)
             try:
+                queued_at = time.monotonic()
                 async with lock:
                     if _closing or generation != _generations.get(sid, 0):
                         return
-                    token = _current.set(ActiveTurn(sid, generation, owner, serialized=True))
+                    queue_ms = round((time.monotonic() - queued_at) * 1000)
+                    token = _current.set(ActiveTurn(sid, generation, owner, serialized=True, queue_ms=queue_ms))
                     try:
                         group_id = int(sid[6:]) if sid.startswith("group_") else None
                         ensure_send_allowed(group_id)

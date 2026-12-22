@@ -249,15 +249,16 @@ def get_tool_usage_prompt(
     if web or communities:
         base += "外部检索只传公开词，勿外传聊天、QQ 号或个人资料。陌生名称加领域消歧，认错被质疑就重查，关键歧义仍在再澄清。\n"
     if communities:
-        base += "按所需依据选首轮来源，指定平台优先。亲历、流传说法和圈内判断直接用 search_community。\n"
+        tool = "search_web" if web else "search_community"
+        base += f"主动接话和被问时都由你选来源。{tool} 按证据选 platform，指定平台优先。需要亲历或专业判断，没点名也首轮直查社区。\n"
         if "xhs" in communities:
-            base += SOURCE_FOCUS["xhs"] + "。问当地变化也看一线体感。搜地点和现象，从标题挑代表性笔记读正文和日期。\n"
+            base += SOURCE_FOCUS["xhs"] + "。刚发生的变化看现场或实测，挑代表性笔记读正文和日期。\n"
         if "zhihu" in communities:
-            base += SOURCE_FOCUS["zhihu"] + "。评价差距、原因和影响时找从业者的解释，可对照同题多答。\n"
+            base += SOURCE_FOCUS["zhihu"] + "。问原因、差距或影响时找从业者的解释，对照同题多答。\n"
     if web:
-        base += "search_web 查通用事实、公告、数据和原始依据。按来源与日期判断 search_summary。\n"
+        base += ("search_web " if not communities else "") + SOURCE_FOCUS["web"] + "。核对出处与日期。\n"
     if communities:
-        base += "单问体验或议论，查对应社区就够。既要事实又要体感或解读，首轮并行查互补来源。区分亲历和转述，问真假追原始依据。\n"
+        base += "先找最直接的一手依据，单问体验或议论就查对应社区。确实需要互补材料才同轮并查。区分亲历与转述。\n"
 
     media_role = {"send_voice": "tts", "generate_image": "image_gen"}.get(required_tool)
     if media_role and not role_available(media_role):

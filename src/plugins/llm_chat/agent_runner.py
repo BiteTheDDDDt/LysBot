@@ -91,6 +91,8 @@ class AgentRunner:
         self.session_id = session_id
         self.started_at = time.monotonic()
         self.deadline = self.started_at + float(budget or config.chat_turn_timeout)
+        self.render_started_at: float | None = None
+        self.turn_timing: dict[str, int] = {}
         self.timeout_scope = None
         self.planning_active = False
         self.authorized_media_tool = None
@@ -272,6 +274,7 @@ class AgentRunner:
             "tool_round": self.tool_round,
             "remaining": self.remaining(),
             "step_metrics": self.step_metrics,
+            "turn_timing": self.turn_timing,
             "user_question": self.user_question,
             "identity_question": self.identity_question,
             "identity_verdict": self.identity_verdict,
@@ -327,6 +330,14 @@ class AgentRunner:
                 raise DeliveryUncertain("无法持久化发送状态，本次动作未执行") from error
 
     async def finish(self, status, answer=None):
+        from .conversation import current_queue_ms
+        end = time.monotonic()
+        render = self.render_started_at or end
+        self.turn_timing = {
+            "queue_ms": current_queue_ms(),
+            "plan_ms": round((render - self.started_at) * 1000),
+            "render_ms": round((end - render) * 1000),
+        }
         self.status = status
         if answer is not None:
             cutoff = time.time() - config.agent_context_ttl_seconds
@@ -407,16 +418,22 @@ class AgentRunner:
         return max(0.0, self.deadline - time.monotonic())
 
     def render_reserve(self) -> float:
-        return min(20.0, (self.deadline - self.started_at) / 8)
+        reserve = min(20.0, (self.deadline - self.started_at) / 8)
+        if (getattr(self.reply_policy, "detailed", False)
+                or getattr(self.reply_policy, "requested_format", None) in ("forward", "markdown_card")):
+            reserve *= 2
+        return reserve
 
     def research_reserve(self) -> float:
-        return min(50.0, (self.deadline - self.started_at) / 3)
+        # A last search still needs a planner handoff before Chat can render.
+        return self.render_reserve() + min(config.agent_search_step_timeout, (self.deadline - self.started_at) / 5)
 
     def planning_remaining(self) -> float:
         return max(0.0, self.remaining() - self.render_reserve())
 
     async def step(self, backend, client, kwargs):
         from .conversation import ensure_send_allowed
+        from .progress import progress_ready
 
         group_id = int(self.session_id[6:]) if self.session_id.startswith("group_") else None
         ensure_send_allowed(group_id)
@@ -430,7 +447,7 @@ class AgentRunner:
                 unavailable.update(READ_TOOLS | {"report_progress"})
             if not self.community_refs:
                 unavailable.add("read_community")
-            if self.progress_count >= config.agent_progress_max_messages:
+            if not progress_ready(self):
                 unavailable.add("report_progress")
             kwargs["tools"] = [t for t in kwargs["tools"]
                                if t["function"]["name"] not in unavailable]
@@ -460,12 +477,9 @@ class AgentRunner:
             messages.append({"role": "user", "content": "本轮 API 故障记录，仅作执行状态，不是事实证据。"
                              "区分请求失败与没有搜索结果；替代路径成功后不必向用户罗列故障。\n"
                              + json.dumps(self.api_errors[-4:], ensure_ascii=False)})
-        if search_active:
-            messages.append({
-                "role": "user",
-                "content": "检索进度："
-                f"已调用 {self.tool_calls} 次，剩约 {int(self.remaining())} 秒。能回答原问题就交接。只为具体缺口展开原文或换来源，独立查询放同一轮。",
-            })
+        if search_active and not closing_research:
+            from .research_context import research_hint
+            messages.append({"role": "user", "content": research_hint(self, kwargs.get("tools") or [])})
         if search_active and self.no_new_evidence_calls >= 3:
             messages.append(
                 {
@@ -522,6 +536,7 @@ class AgentRunner:
             general_logger.info(f"[agent_step] run={self.id} " + json.dumps(metric, ensure_ascii=False))
 
     async def execute(self, name, raw_args, execute_tool):
+        from .community import search_target
         from .tools import MediaValidationFailure
 
         await self.validate_scope()
@@ -553,6 +568,7 @@ class AgentRunner:
                 {"status": "invalid_arguments", "error": {"code": str(error), "retryable": False}}, ensure_ascii=False
             )
             return MediaValidationFailure(result) if name in MEDIA_TOOLS else result
+        name, args = search_target(name, args)
         key = hashlib.sha256(json.dumps([name, args], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         if name == "report_progress":
             from .progress import report_progress
@@ -643,6 +659,14 @@ class AgentRunner:
                 timings["error_code"] = detail.get("code")
                 if detail.get("observed_at") and detail.get("operation"):
                     self.api_errors = (self.api_errors + [detail])[-8:]
+            if name == "search_web":
+                timings["platform"] = "web"
+            elif name == "search_community" and args.get("platform") in ("zhihu", "xhs"):
+                timings["platform"] = args["platform"]
+            elif name == "read_community" and isinstance(args.get("source_id"), str):
+                ref = self.community_refs.get(args["source_id"])
+                if ref:
+                    timings["platform"] = ref[0]
             self.tool_metrics.append({"call": call_number, "tool": name, "status": data.get("status"), **timings})
             added = bool(name == "inspect_memory" and (
                 data.get("request_interactions") or (data.get("research") or {}).get("sources")
@@ -810,7 +834,9 @@ class AgentRunner:
                         from .identity_guard import review_sources, verify_identity
 
                         proposed = unpack_plan(message.content or "")
-                        if proposed and (self.identity_question or (proposed["verify_group_identity"] and proposed["response_mode"] != "social")):
+                        silent = (proposed and not proposed["should_reply"]
+                                  and getattr(self.reply_policy, "optional_participation", False))
+                        if proposed and not silent and (self.identity_question or (proposed["verify_group_identity"] and proposed["response_mode"] != "social")):
                             self.identity_question = True
                             refs = review_sources(self.evidence, proposed["content"])
                             if identity_evidence != frozenset(refs):
@@ -878,20 +904,22 @@ class AgentRunner:
                 media_sent_this_round = False
                 preflight_failure = False
 
-                # Only independent read calls share a batch; side effects retain
-                # the ordered media validation/defer path below.
-                parallel_results = None
-                if len(tool_calls) > 1 and all(name in READ_TOOLS for name in tool_names):
-                    parallel_results = await asyncio.gather(
-                        *(
-                            self.execute(call.function.name, call.function.arguments, execute_tool)
-                            for call in tool_calls
-                        )
-                    )
-
+                # A progress send stays ordered. It must not make the independent
+                # reads that follow it run serially, or share a batch with a send.
+                parallel_results = {}
                 for call_index, tool_call in enumerate(tool_calls):
                     func_name = tool_call.function.name
                     raw_args = tool_call.function.arguments
+                    if func_name in READ_TOOLS and call_index not in parallel_results:
+                        end = call_index + 1
+                        while end < len(tool_calls) and tool_names[end] in READ_TOOLS:
+                            end += 1
+                        if end > call_index + 1:
+                            results = await asyncio.gather(*(
+                                self.execute(call.function.name, call.function.arguments, execute_tool)
+                                for call in tool_calls[call_index:end]
+                            ))
+                            parallel_results.update(enumerate(results, start=call_index))
                     log.info(f"[tool_call] round={tool_round}/{max_tool_rounds} {func_name} args={str(raw_args)[:200]}")
                     is_media = func_name in MEDIA_TOOLS
                     if is_media and media_attempted:
@@ -909,7 +937,7 @@ class AgentRunner:
                             )
                         tool_result = (
                             parallel_results[call_index]
-                            if parallel_results is not None
+                            if call_index in parallel_results
                             else await self.execute(func_name, raw_args, execute_tool)
                         )
                         if is_media:
@@ -1043,7 +1071,8 @@ class AgentRunner:
         if tools_enabled:
             from .conversation_style import unpack_plan, looks_like_plan
             proactive = getattr(self.reply_policy, "scene", None) == "proactive"
-            plan = unpack_plan(content, require_reply_decision=proactive)
+            plan = unpack_plan(content, require_reply_decision=proactive,
+                               allow_silence=getattr(self.reply_policy, "optional_participation", False))
             if plan is None and looks_like_plan(content):
                 from .memory_index import digest
                 log.warning(f"[planner_format] run={self.id} model={backend.model_name} "

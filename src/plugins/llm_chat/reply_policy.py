@@ -28,6 +28,7 @@ class ReplyPolicy:
     followup_anchor: int | None = None
     text_only: bool = True
     reply_format: str = "text"
+    requested_format: str | None = None
 
     @property
     def optional_participation(self) -> bool:
@@ -114,6 +115,7 @@ def select_reply_policy(
     return replace(
         policy,
         addressing=decision.addressing,
+        requested_format=decision.requested_format,
         # Several eligible threads may exist before a specific one is identified.
         implicit_followup=implicit_followup or decision.followup_anchor is not None,
         followup_anchor=decision.followup_anchor,

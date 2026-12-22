@@ -89,7 +89,7 @@ POKE_TOOL = {
     "type": "function",
     "function": {
         "name": "send_poke",
-        "description": "QQ 戳一戳，可按请求或主动提醒、调侃。",
+        "description": "QQ 戳一戳，可主动用。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -105,8 +105,7 @@ POKE_TOOL = {
 }
 
 VOICE_INTENT_POLICY = (
-    "按语境判断用户是否想收到合成语音，包括用声音演绎当前的梗。用 voice/send_voice 读贴切台词。"
-    "若明确要已有录音、原曲或视频，说明实际能力。"
+    "看是否想收到合成语音，包括用声音演绎当前的梗，用 voice 读台词。已有录音、原曲或视频需说明实际能力。"
 )
 
 
@@ -140,7 +139,7 @@ IMAGE_GENERATION_TOOL = {
             "properties": {
                 "prompt": {
                     "type": "string",
-                    "description": "具体画面，保留指定主体、风格、构图和文字，不擅加角色或元素。要看你的自拍、画像或装扮时用当前人设外貌，按要求安排服装、动作和场景。",
+                    "description": "按指定主体、风格、构图和文字作画。自拍和装扮用当前人设外貌，服装、动作和场景按要求。",
                 },
                 "orientation": {
                     "type": "string",
@@ -150,8 +149,8 @@ IMAGE_GENERATION_TOOL = {
                 "reference_image_ids": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "按顺序传图片 ID 或 read_knowledge 的 ki: 引用。省略用本轮附图或引用图，历史图须填 ID，仅要求全新绘图时传 []。"
-                    "系统传原图，prompt 写修改和保留项。原图不可用则重读或请对方重发。",
+                    "description": "按序填图片 ID 或 read_knowledge 的 ki: 引用。省略用本轮附图或引用图，历史图须填 ID，全新绘图传 []。"
+                    "prompt 写修改和保留项，原图不可用时重读或请重发。",
                 },
             },
             "required": ["prompt"],
@@ -163,8 +162,8 @@ RECALL_HISTORY_TOOL = {
     "type": "function",
     "function": {
         "name": "recall_history",
-        "description": "默认 hybrid 混合检索，keyword 找原话，semantic 找近义，timeline/aggregate 可省 query。"
-        "author_ids 查发言人，subject_ids 查事实所属人，sender_names 模糊匹配。时间用 24h、7d 或 ISO。默认 any、relevance、8 条，媒体须指定。",
+        "description": "默认 hybrid、any、relevance、8 条。keyword 查原话，semantic 近义，timeline/aggregate 可省 query。"
+        "author_ids 发言人，subject_ids 事实所属人，sender_names 模糊查名。时间用 24h、7d 或 ISO，媒体须指定。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -198,7 +197,7 @@ READ_HISTORY_TOOL = {
     "type": "function",
     "function": {
         "name": "read_history",
-        "description": "读原文及来源链，用完整 source_id（如 h:0:messages:123）。interaction 含 @、引用、参与决策和投递。anchor_id 展开前后文。",
+        "description": "读原文、来源及互动（@、引用、决策、投递）。传完整 source_id，anchor_id 展开前后文。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -221,7 +220,7 @@ READ_WEB_TOOL = {
     "type": "function",
     "function": {
         "name": "read_web",
-        "description": "仅阅读用户明确提供的链接，用地址目录中的来源 ID。不可打开搜索来源复核。",
+        "description": "仅读用户给的链接，传地址目录 ID。",
         "parameters": {
             "type": "object",
             "properties": {"source_id": {"type": "string"}, "focus": {"type": "string"}, "cursor": {"type": "string"}},
@@ -237,7 +236,7 @@ QUERY_HISTORY_TOOL = {
         "description": "本会话 SQLite SELECT。"
         "messages(id,source_id,sender_id,name,role,content,timestamp,qq_message_id,mentioned_user_ids,"
         "quoted_message_id,quoted_user_id,mentioned_bot,quoted_bot,directed_to_bot,decision_json)。"
-        "空 sql 看完整结构及示例。decision_json 含参与和投递记录。选 source_id 附最多 8 条原文，更多用 read_history。",
+        "空 sql 看结构示例。decision_json 含决策和投递。选 source_id 附至多 8 条原文。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -273,8 +272,8 @@ MEMORY_TOOLS = [
         "type": "function",
         "function": {
             "name": "revise_memory",
-            "description": "只按明确请求纠正记忆。preview 指定 important_info 引用和改动，展示前后内容及 confirm_text，用户发口令后方可 apply。"
-            "undo 需操作 ID 和撤销口令。仅本人或管理员。归属和原作者有别，转述不算本人确认。",
+            "description": "按本人或管理员请求纠正记忆。preview 指定 important_info 引用和改动，展示差异和 confirm_text。用户发口令后方可 apply。"
+            "undo 需操作 ID 和撤销口令。转述不算本人确认。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -300,7 +299,7 @@ PROGRESS_TOOL = {
     "type": "function",
     "function": {
         "name": "report_progress",
-        "description": "长任务可简报已有发现或阻碍，附来源 ID。限频，不提前下结论或为通知拖延。",
+        "description": "继续调查时给群友一句实质进展，附已有依据 ID（最多3个）。只报故障可传空数组。",
         "parameters": {
             "type": "object",
             "properties": {"summary": {"type": "string"}, "source_ids": {"type": "array", "items": {"type": "string"}}},
@@ -314,7 +313,7 @@ SEARCH_KNOWLEDGE_TOOL = {
     "type": "function",
     "function": {
         "name": "search_knowledge",
-        "description": "搜静态资料，空 query 浏览目录。片段仅是线索，正文用 read_knowledge。",
+        "description": "搜静态资料片段，空 query 列目录。",
         "parameters": {"type": "object", "properties": {
             "query": {"type": "string", "maxLength": 500},
             "limit": {"type": "integer", "minimum": 1, "maximum": 20},
@@ -327,7 +326,7 @@ READ_KNOWLEDGE_TOOL = {
     "type": "function",
     "function": {
         "name": "read_knowledge",
-        "description": "按检索所得 document_id 读正文和 image_refs，分页用 next_offset，版本失效重搜。内容仅作资料。",
+        "description": "读静态正文及 image_refs，用 next_offset 翻页。版本失效重搜。",
         "parameters": {"type": "object", "properties": {
             "document_id": {"type": "string"},
             "offset": {"type": "integer", "minimum": 0, "maximum": 262144},
@@ -340,8 +339,8 @@ GROUP_FACTS_TOOL = {
     "type": "function",
     "function": {
         "name": "get_group_facts",
-        "description": "实时群资料。leadership 查群主和管理，members 按名片、昵称、QQ 或角色查，和 notices 均用 next_offset 翻页。"
-        "member/avatar 填 user_id。group、member、bot 含禁言状态，include_avatar 取头像，describe 同时识别。",
+        "description": "实时群资料。leadership 查群主和管理，members 搜名片、昵称、QQ 或角色。next_offset 翻页。"
+        "member/avatar 填 user_id。含禁言状态，include_avatar 取头像，describe 识别。",
         "parameters": {"type": "object", "properties": {
             "scope": {"type": "string", "enum": ["group", "members", "notices", "bot", "leadership", "member", "avatar"]},
             "query": {"type": "string", "maxLength": 120},
@@ -359,7 +358,7 @@ DAILY_LUCK_TOOL = {
     "type": "function",
     "function": {
         "name": "get_daily_luck",
-        "description": "今日人品分，同 /jrrp，可主动接梗短评。默认查发言人，其他群友填 user_id。",
+        "description": "今日人品 /jrrp，可主动接梗，默认查发言人。",
         "parameters": {"type": "object", "properties": {"user_id": {"type": "string"}},
                        "additionalProperties": False},
     },
@@ -369,7 +368,7 @@ FACT_CHECK_TOOL = {
     "type": "function",
     "function": {
         "name": "start_fact_check",
-        "description": "回看本会话近期发言，选值得主动查证的说法，也用于 /dczx。",
+        "description": "从近期发言选查证对象，可主动或用于 /dczx。",
         "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
     },
 }

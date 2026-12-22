@@ -5,6 +5,28 @@ _REPLAYABLE = {"query_history", "recall_history", "read_history", "search_web", 
                "search_community", "read_community"}
 
 
+def research_hint(run, tools):
+    """Guide the next step from observed channels, not from keywords in chat."""
+    catalog = {t["function"]["name"]: t["function"].get("parameters", {}) for t in tools}
+    guide = [f"检索进度：已调用 {run.tool_calls} 次，剩约 {int(run.remaining())} 秒。够回答就交接。"]
+    used = {m["platform"] for m in run.tool_metrics if m.get("platform")}
+    if used:
+        from .community import SOURCE_FOCUS
+        guide.append("已尝试 " + "、".join(sorted(used)) + "。")
+        for name in ("search_web", "search_community"):
+            platforms = catalog.get(name, {}).get("properties", {}).get("platform", {}).get("enum", [])
+            missing = [SOURCE_FOCUS[p] for p in platforms if p not in used and p in SOURCE_FOCUS]
+            if missing:
+                guide.append("若还缺这类依据可换源：" + "，".join(missing) + "。")
+    if "read_community" in catalog and run.community_refs:
+        guide.append("优先展开最相关的代表性来源，按需再读。")
+    if catalog:
+        guide.append("独立查询同轮并行。")
+    if "report_progress" in catalog:
+        guide.append("还要继续查且有新发现或阻碍时，先用 report_progress 说一句具体进展，与后续查询同轮发起。")
+    return "".join(guide)
+
+
 def _encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
@@ -32,6 +54,17 @@ def model_result(data):
     """One copy per field, with provenance, identity, filters and cursors preserved."""
     result = {k: v for k, v in data.items() if k not in ("hits", "metrics", "elapsed_ms") and v is not None}
     items = result["items"] = [_item(item) for item in data["items"]]
+    # A SQL projection can contain the original text twice. Keep the row
+    # untouched and point to it only when both ID and text match exactly.
+    if rows := result.get("rows"):
+        for item in items:
+            if not isinstance(item, dict) or not item.get("id") or not item.get("excerpt"):
+                continue
+            for i, row in enumerate(rows):
+                if item["id"] in row and item["excerpt"] in row:
+                    item["row_index"] = i
+                    del item["excerpt"]
+                    break
     if len(items) > 1 and all(isinstance(i, dict) for i in items):
         for key in ("kind", "provenance", "read_state", "evidence_kind"):
             value = items[0].get(key)

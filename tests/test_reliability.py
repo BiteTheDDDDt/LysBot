@@ -378,6 +378,29 @@ class TurnReliabilityTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(first, second)
         self.assertEqual(order, ["first", "other", "second"])
 
+    async def test_lock_wait_is_local_to_the_serialized_turn(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        waits = []
+
+        @conversation.serialized_turn(lambda: "user_wait")
+        async def turn():
+            wait = conversation.current_queue_ms()
+            with conversation.session_scope("user_wait"):
+                self.assertEqual(conversation.current_queue_ms(), wait)
+            waits.append(wait)
+            entered.set()
+            await release.wait()
+
+        first = asyncio.create_task(turn())
+        await entered.wait()
+        second = asyncio.create_task(turn())
+        await asyncio.sleep(0.02)
+        release.set()
+        await asyncio.gather(first, second)
+        self.assertGreater(waits[1], 0)
+        self.assertEqual(conversation.current_queue_ms(), 0)
+
     async def test_reset_invalidates_active_and_queued_sends(self):
         entered, release = asyncio.Event(), asyncio.Event()
         sent = []

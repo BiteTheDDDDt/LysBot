@@ -9,13 +9,109 @@ nonebot.init()
 from src.plugins.llm_chat import models
 from src.plugins.llm_chat.agent_runner import current_run
 from src.plugins.llm_chat.conversation_style import GROUP_REPLY_FORMAT_GUIDANCE, looks_like_plan, unpack_plan
-from src.plugins.llm_chat.planner import PlannerDecision, ReplyPart
+from src.plugins.llm_chat.planner import PlannerDecision, ReplyPart, _normalize_decision
 from src.plugins.llm_chat.qq_addressing import QQAddressing
 from src.plugins.llm_chat.reply_policy import ReplyPolicy, select_reply_policy
 from test_tool_rounds import FakeToolMessage, make_response
 
 
 class ReplyFormatPlanningTests(unittest.IsolatedAsyncioTestCase):
+    async def test_long_reply_has_room_for_handoff_and_updates_time_on_chat_fallback(self):
+        manager = models.ModelManager()
+        planner, first, second = AsyncMock(), AsyncMock(), AsyncMock()
+
+        async def plan(*args, **kwargs):
+            run = current_run.get()
+            self.assertEqual(run.render_reserve(), 40)
+            self.assertEqual(run.research_reserve() - run.render_reserve(), 30)
+            return models.ChatResponse("按三个阶段交代主要变化")
+
+        async def expire_attempt(*args, **kwargs):
+            run = current_run.get()
+            run.deadline -= 150
+            raise RuntimeError("unavailable")
+
+        planner.chat.side_effect = plan
+        first.chat.side_effect = expire_attempt
+        second.chat.return_value = models.ChatResponse("精简版完整答复")
+        with (
+            patch.object(models.config, "chat_turn_timeout", 180),
+            patch.object(models.config, "llm_request_timeout", 120),
+            patch.object(models.config, "agent_search_step_timeout", 30),
+            patch.object(manager, "_resolve_candidates", side_effect=[
+                ("openai:p", ["openai:p"]), ("openai:a", ["openai:a", "openai:b"]),
+            ]),
+            patch.object(manager, "get_or_build_adapter", side_effect=[planner, first, second]),
+        ):
+            result = await manager.run_turn([models.Message("user", "展开讲讲")], session_id="group_7",
+                                            reply_policy=ReplyPolicy(detailed=True))
+        self.assertEqual(str(result), "精简版完整答复")
+        messages = [a.chat.await_args.args[0] for a in (first, second)]
+        self.assertIn("约 120 秒", "".join(m.content for m in messages[0]))
+        self.assertRegex("".join(m.content for m in messages[1]), r"约 (?:30|29) 秒")
+        self.assertEqual(messages[0][-2], messages[1][-2])
+        self.assertIn("render_ms", result.agent_run.turn_timing)
+
+    async def test_legacy_and_missing_layout_use_final_length_and_respect_explicit_text(self):
+        from src.plugins.llm_chat.reply_documents import GroupForward, prepare_document
+
+        manager = models.ModelManager()
+        adapter = models.OpenAICompatibleAdapter("openai:test", "dummy", "https://example.test/v1", "test")
+        self.addAsyncCleanup(adapter.client.close)
+        body = "```python\n" + "print('hello')\n" * 450 + "```"
+        answer = "这个版本可以直接运行\n\n" + body
+        plan = {"response_mode": "factual", "verify_group_identity": False, "content": "交付代码"}
+        for payload, requested, rendered, expected in (
+            (body, None, answer, "forward"),
+            (body, None, "一句足够", "text"),
+            (body, "text", answer, "text"),
+            (json.dumps(plan), None, answer, "forward"),
+            (json.dumps({**plan, "reply_format": "text"}), None, answer, "text"),
+            (json.dumps({**plan, "reply_format": "forward"}), "text", answer, "text"),
+            (json.dumps({**plan, "reply_format": "text"}), "markdown_card", answer, "markdown_card"),
+        ):
+            decision = _normalize_decision({"action": "reply", "requested_format": requested}, "silent")
+            with (
+                self.subTest(requested=requested, expected=expected),
+                patch.object(manager, "_resolve_candidates", return_value=("openai:test", ["openai:test"])),
+                patch.object(manager, "get_or_build_adapter", return_value=adapter),
+                patch.object(adapter, "_create_completion", AsyncMock(side_effect=[
+                    make_response(FakeToolMessage([], content=payload)),
+                    make_response(FakeToolMessage([], content=rendered)),
+                ])) as complete,
+            ):
+                result = await manager.run_turn([models.Message("user", "给我完整版本")], session_id="group_7",
+                                                reply_policy=select_reply_policy(decision=decision))
+                self.assertEqual(complete.await_count, 2)
+                self.assertEqual(str(result), rendered)
+                self.assertEqual(result.reply_policy.reply_format, expected)
+                if expected == "forward":
+                    lead, attachment = await prepare_document(result, expected, QQAddressing())
+                    self.assertEqual(lead.text, "这个版本可以直接运行")
+                    self.assertEqual(attachment.payload, GroupForward(body))
+
+    async def test_explicit_empty_silence_skips_fallback_and_chat_only_for_optional_turns(self):
+        manager = models.ModelManager()
+        adapter = models.OpenAICompatibleAdapter("openai:test", "dummy", "https://example.test/v1", "test")
+        self.addAsyncCleanup(adapter.client.close)
+        plan = {"response_mode": "social", "verify_group_identity": False, "content": "", "should_reply": False}
+        self.assertIsNone(unpack_plan(json.dumps(plan)))
+        for invalid in (True, "false", None):
+            self.assertIsNone(unpack_plan(json.dumps({**plan, "should_reply": invalid}), allow_silence=True))
+        for policy in (ReplyPolicy(scene="proactive"), ReplyPolicy(implicit_followup=True)):
+            with (
+                self.subTest(policy=policy),
+                patch.object(manager, "_resolve_candidates", return_value=("openai:test", ["openai:test", "openai:other"])),
+                patch.object(manager, "get_or_build_adapter", return_value=adapter),
+                patch.object(adapter, "_create_completion", AsyncMock(return_value=
+                    make_response(FakeToolMessage([], content=json.dumps(plan))))) as complete,
+            ):
+                result = await manager.run_turn([models.Message("user", "说完了")], session_id="group_7",
+                                                reply_policy=policy)
+                self.assertFalse(result.agent_run.should_reply)
+                self.assertEqual(str(result), "")
+                complete.assert_awaited_once()
+
     def test_format_is_optional_and_invalid_values_keep_the_answer(self):
         plan = {"response_mode": "factual", "verify_group_identity": False, "content": "事实依据"}
         self.assertEqual(unpack_plan(json.dumps(plan))["reply_format"], "text")

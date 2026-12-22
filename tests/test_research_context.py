@@ -21,6 +21,15 @@ def exchange(name, key, payload):
 
 
 class ResearchContextTests(unittest.TestCase):
+    def test_sql_excerpt_reuses_only_an_exact_row_with_its_own_id(self):
+        items = [{"id": "h:0:messages:1", "excerpt": "同文"}, {"id": "h:0:messages:2", "excerpt": "同文"}]
+        rows = [["h:0:messages:2", "同文补充"], ["h:0:messages:1", "同文"]]
+        result = json.loads(model_result({"rows": rows, "items": items}))
+        self.assertEqual(result["rows"], rows)
+        self.assertEqual(result["items"][0], {"id": items[0]["id"], "row_index": 1})
+        self.assertEqual(result["items"][1], items[1])
+        self.assertEqual(items[0]["excerpt"], "同文")
+
     def test_projection_preserves_scope_sql_and_verification(self):
         items = [{"id": f"h:2:messages:{i}", "kind": "messages", "excerpt": "相同内容", "sender_id": i,
                   "content_hash": "hash", "read_state": "original", "authors": [str(i)]} for i in (1, 2)]

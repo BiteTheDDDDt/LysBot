@@ -64,6 +64,42 @@ class ProgressDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         r.progress_callback.assert_awaited_once()
         self.assertEqual(r.progress_messages, ["找到相关称呼了，还在核对。"])
 
+    async def test_step_exposes_progress_only_when_useful_and_tracks_missing_channels(self):
+        r = self.runner()
+        r.planning_active = True
+        r.transcript = [{"role": "tool", "name": "search_web", "content": "材料"}]
+        r.tool_metrics = [{"tool": "search_web", "platform": "web", "status": "ok"}]
+        backend = SimpleNamespace(model_name="test:planner", _create_completion=AsyncMock(return_value=None))
+        catalog = [
+            {"function": {"name": "report_progress"}},
+            {"function": {"name": "search_web", "parameters": {"properties": {
+                "platform": {"enum": ["xhs", "web"]}}}}},
+        ]
+        async def request():
+            await r.step(backend, None, {"messages": r.transcript, "tools": catalog})
+            return backend._create_completion.await_args.args[1]
+
+        sent = await request()
+        self.assertIn("report_progress", sent["messages"][-1]["content"])
+        self.assertIn("小红书", sent["messages"][-1]["content"])
+        self.assertNotIn("知乎", str(sent))
+        self.assertEqual(len(sent["tools"]), 2)
+        r.tool_metrics.append({"tool": "search_community", "platform": "xhs", "status": "ok"})
+        r.evidence.clear()
+        sent = await request()
+        self.assertNotIn("report_progress", str(sent))
+        self.assertNotIn("小红书", sent["messages"][-1]["content"])
+        r.api_errors = [{"code": "request_failed"}]
+        self.assertIn("report_progress", str(await request()))
+        r.progress_last_at = agent_runner.time.monotonic()
+        self.assertNotIn("report_progress", str(await request()))
+        r.progress_last_at -= 30
+        r.started_at -= 136
+        r.deadline = r.started_at + 180
+        self.assertNotIn("report_progress", str(await request()))
+        self.assertEqual(len(catalog), 2)
+        self.assertEqual(len(r.transcript), 1)
+
     async def test_no_evidence_and_unknown_source_never_send(self):
         r = self.runner()
         for refs in ([], ["h:0:messages:999"]):

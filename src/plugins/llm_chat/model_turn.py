@@ -5,6 +5,7 @@ choose providers. All candidate requests still go through manager._chat_impl.
 """
 import asyncio
 import json
+import time
 from dataclasses import replace
 from typing import List, Optional
 
@@ -82,6 +83,13 @@ async def execute_model_call(
         except asyncio.TimeoutError as error:
             if not turn_timeout.expired():
                 raise  # Preserve a nested timeout; it did not exhaust this turn.
+            if runner:
+                stage = "chat:render" if runner.render_started_at is not None else "planner:plan"
+                runner.api_errors = (runner.api_errors + [{
+                    "operation": stage,
+                    "code": "turn_timeout",
+                    "message": "整轮时间用尽，媒体已发送" if runner.media_delivered else "整轮时间用尽，正文未发送",
+                }])[-8:]
             if runner and runner.media_delivered:
                 await runner.validate_scope()
                 response = ChatResponse("")
@@ -153,6 +161,21 @@ def _planning_background(messages, index=None, *, generation=None, protected_ids
     )
 
 
+def render_attempt_messages(messages):
+    """Refresh the time hint without changing the handoff when a chat attempt is retried."""
+    from .agent_runner import current_run
+
+    runner = current_run.get()
+    if not runner or runner.render_started_at is None:
+        return messages
+    seconds = max(1, round(min(runner.remaining(), config.llm_request_timeout)))
+    return [
+        replace(m, content=m.content + f"本次成文可用约 {seconds} 秒，按剩余时间安排篇幅。")
+        if m.context_section == "long_reply" else m
+        for m in messages
+    ]
+
+
 async def run_stages(manager, messages, *, model, role, caller, session_id,
                       allow_fallback, required_tool, media_followup):
     from .agent_runner import current_run
@@ -160,6 +183,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         GROUP_PLANNING_STYLE, GROUP_REPLY_FORMAT_GUIDANCE, PLANNING_STYLE, RENDERING_STYLE, build_rendering_handoff,
     )
     from .qq_addressing import ADDRESSING_GUIDE, MessageIndex
+    from .reply_policy import DETAILED_REPLY
 
     runner = current_run.get()
     runner.revise_output = True
@@ -202,6 +226,8 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         mode = "tiny" if policy.tiny else "detailed" if policy.detailed else "sentence"
         provisional = policy.system_hint()
         intent = f"参与规划暂定 reply_mode={mode}。"
+        if policy.requested_format:
+            intent += f"群友指定投递方式 {policy.requested_format}。"
         if policy.tiny:
             intent += "简单接梗就保持 tiny，让 chat 用一两个词接住。"
         planning_instructions = [
@@ -280,9 +306,13 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     # ordinary replies. An earlier participation decision is only provisional.
     if policy and policy.scene in {"chat", "multiuser", "close", "proactive", "poke"} and not required_tool and runner.reply_mode:
         runner.reply_policy = replace(policy, detailed=runner.reply_mode == "detailed" and policy.scene in {"chat", "multiuser"}, tiny=runner.reply_mode == "tiny")
-    if (allow_format and runner.reply_format != "text" and runner.text_parts != 0
-            and not runner.media_delivered and not media_failure):
-        runner.reply_policy = replace(runner.reply_policy, reply_format=runner.reply_format, text_parts=1)
+    can_attach = allow_format and runner.text_parts != 0 and not runner.media_delivered and not media_failure
+    chosen = (policy.requested_format or runner.reply_format) if can_attach else "text"
+    missing_layout = (can_attach and chosen == "text" and not policy.requested_format
+                      and runner.reply_format_choice != "text")
+    long_reply = chosen != "text" or (runner.reply_policy and runner.reply_policy.detailed)
+    if chosen != "text":
+        runner.reply_policy = replace(runner.reply_policy, reply_format=chosen, text_parts=1)
     elif runner.reply_policy and runner.text_parts:
         policy_for_delivery = runner.reply_policy
         count = min(runner.text_parts, policy_for_delivery.max_text_parts)
@@ -296,6 +326,10 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         rendering_messages.append(Message(role="system", content=addressing.rendering_hint(allow_inline=allow_inline)))
     if runner.reply_policy:
         old_hint, final_hint = policy.system_hint(), runner.reply_policy.system_hint()
+        if missing_layout:
+            final_hint += "按本轮原话决定需要交付什么，交接中无关的长篇材料略过。确需长文时，首行给简短结论，空一行再写完整正文。"
+        if long_reply:
+            final_hint += "用户指定的长度和原文要求优先。其他长答尽量用一版精练完整的正文交代重点和结尾，省去铺垫。"
         if any(old_hint in m.content for m in rendering_messages):
             rendering_messages = [replace(m, content=m.content.replace(old_hint, final_hint)) for m in rendering_messages]
         else:
@@ -309,7 +343,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
                 content="最近对话，用于理解指代、语气和梗；事实依据见本轮交接。\n" +
                         "\n".join(f"{m.role}: {unsolicited_view(m.content)[:400]}" for m in recent)))
     rendering_messages.extend([
-        Message(role="system", content=RENDERING_STYLE),
+        Message(role="system", content=RENDERING_STYLE, context_section="long_reply" if long_reply else None),
         Message(role="system", content=build_rendering_handoff(
             str(plan), response_mode=runner.response_mode,
             requirements=runner.reply_requirements, answer_draft=draft,
@@ -325,6 +359,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     if request is not None:
         label = "群聊触发消息：" if optional_participation else "用户本轮问题："
         rendering_messages.append(Message(role="user", content=label + request.content))
+    runner.render_started_at = time.monotonic()
     try:
         result = await manager._chat_impl(
             rendering_messages, model=model, role="chat", caller=caller + ":render",
@@ -338,6 +373,10 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         raise
     render_usage = getattr(result, "usage", None)
     rendered = str(result).strip()
+    # Only resolve an absent format after Chat has produced the actual body.
+    # An explicit text choice is valid even for long replies.
+    if missing_layout and len(rendered) > DETAILED_REPLY.max_chars:
+        runner.reply_policy = replace(runner.reply_policy, reply_format="forward", text_parts=1)
     invalid_explanation = media_failure and (not rendered or rendered == INVALID_REPLY
                                              or rendered.startswith(("{", "[", "```")))
     if invalid_explanation:

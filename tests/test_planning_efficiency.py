@@ -16,6 +16,63 @@ from src.plugins.llm_chat.qq_addressing import MessageTarget
 
 
 class ParticipationPromptTests(unittest.IsolatedAsyncioTestCase):
+    async def test_followups_keep_all_active_requests_without_unrelated_backlog(self):
+        group = 42
+        name = "长昵称" * 30
+        with (
+            patch.object(followups, "windows", {}),
+            patch.object(planner.memory_manager, "self_context", AsyncMock(return_value="")),
+            patch.object(planner.memory_manager, "get_recent_session_messages", AsyncMock(return_value=[
+                planner.LLMMessage("user", "过早无关对话", source_id=4),
+                planner.LLMMessage("user", "最初的请求", name=name, source_id=5),
+                planner.LLMMessage("user", "朋友补充的条件", source_id=6),
+                planner.LLMMessage("assistant", "【生成图片】蓝色的天", source_id=7),
+                planner.LLMMessage("user", "另一个问题", source_id=8),
+                planner.LLMMessage("user", "尚未写入"),
+                planner.LLMMessage("user", "当前原话", source_id=10),
+            ])),
+            patch.object(planner.model_manager, "chat", AsyncMock(return_value='{"action":"silent"}')) as call,
+        ):
+            followups.answered(group, "第一轮", direct=True, anchor_id=1, source_ids=(6, 5))
+            followups.answered(group, "第二轮", direct=True, anchor_id=2, source_ids=(8,))
+            followups.answered(group, "第一轮补充", direct=False, anchor_id=1, source_ids=(9,))
+            self.assertEqual(followups.request_start(group, (2, 1)), 5)
+            self.assertIsNone(followups.request_start(group, (1, 3)))
+            await planner.plan_chat_action(
+                session_id="group_42", group_id=group, current_message="当前原话",
+                current_source_ids=(10,), is_direct=False,
+                followup_anchors=(2, 1), followup_context=followups.context(group),
+            )
+            prompt = call.await_args.args[0][0].content
+            for value in (name, "最初的请求", "朋友补充的条件", "蓝色的天", "另一个问题", "尚未写入", "第一轮补充", "第二轮"):
+                self.assertIn(value, prompt)
+            self.assertNotIn("过早无关对话", prompt)
+            self.assertEqual(prompt.count("当前原话"), 1)
+            followups.answered(group, "无来源的提示", direct=True, anchor_id=3)
+            self.assertIsNone(followups.request_start(group, (2, 3)))
+            await planner.plan_chat_action(session_id="group_42", group_id=group, current_message="直接问")
+            self.assertIn("过早无关对话", call.await_args.args[0][0].content)
+
+    async def test_numbered_batch_shares_current_text_with_candidates(self):
+        targets = (MessageTarget(51, 1, "同一句原话", origin="current", mentioned_user_ids=(3,)),
+                   MessageTarget(52, 2, "同一句原话", origin="current", quoted_message_id=49),
+                   MessageTarget(49, 4, "更早的引用", origin="quoted"))
+        with (
+            patch.object(planner, "_resolve_planner_context", AsyncMock(return_value="")),
+            patch.object(planner.memory_manager, "self_context", AsyncMock(return_value="")),
+            patch.object(planner.model_manager, "chat", AsyncMock(return_value='{"action":"reply","reply_hint":[52]}')) as call,
+        ):
+            decision = await planner.plan_chat_action(
+                session_id="group_77", group_id=77, current_message="#51 甲 同一句原话\n#52 乙 同一句原话",
+                current_targets=targets, numbered_current=True,
+            )
+        prompt = call.await_args.args[0][0].content
+        self.assertEqual(prompt.count("同一句原话"), 2)
+        self.assertIn("更早的引用", prompt)
+        self.assertIn('"quoted_message_id":49', prompt)
+        self.assertIn('"mentioned_user_ids":[3]', prompt)
+        self.assertEqual(decision.reply_hint, (targets[1],))
+
     async def test_modes_share_rules_before_turn_specific_data(self):
         call = AsyncMock(return_value='{"action":"silent"}')
         prompts = []

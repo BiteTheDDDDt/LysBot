@@ -14,7 +14,7 @@ import math
 import time
 
 from . import vision_cache
-from .model_turn import execute_model_call, run_stages
+from .model_turn import execute_model_call, render_attempt_messages, run_stages
 from .diagnostics import error_summary
 from .config import config
 from .llm_logger import start_call, finish_call
@@ -336,10 +336,11 @@ class ModelManager:
             if role == "planner" and not tools_enabled:
                 extra = {**(extra or {}), REQUEST_TIMEOUT_EXTRA_KEY: min(20.0, config.planner_total_timeout)}
 
+            attempt_messages = render_attempt_messages(messages) if role == "chat" else messages
             call = start_call(
                 role=role or "ad-hoc",
                 model=spec,
-                messages=messages,
+                messages=attempt_messages,
                 caller=caller,
                 session_id=session_id,
                 extra={"attempt": idx, "primary": primary},
@@ -347,7 +348,7 @@ class ModelManager:
             call_token = current_model_call.set((caller, call))
             try:
                 resp = await adapter.chat(
-                    messages,
+                    attempt_messages,
                     extra_body=extra,
                     tools_enabled=tools_enabled,
                     required_tool=required_tool,

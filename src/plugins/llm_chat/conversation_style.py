@@ -25,7 +25,8 @@ def _planning_style(*, group_formats: bool) -> str:
 【交接】
 输出 JSON
 {{"response_mode":"social|factual|mixed","verify_group_identity":false,"content":"结果、接话点及必要依据","reply_requirements":[],"reply_mode":"tiny|sentence|detailed",{format_field}"text_parts":1,"answer_draft":"","should_reply":true}}
-reply_requirements 写 0—3 条影响答案的条件。简单问答在 content 给结论和关键依据即可。需要展开的 factual/mixed 可另给 500 字内的 answer_draft。核验过程留在工具记录。
+旁听填 should_reply=false，content 可为空。reply_requirements 只写影响交付的条件，保留用户指定的篇幅和格式。
+content 交代结论和关键依据。长篇讲解或创作给紧凑提纲、关键细节和收束点，正文由 chat 一次写完。原文、数据和来源按需保留。仅需补充事实底稿时另给 500 字内的 answer_draft。
 闲聊通常 text_parts=1，两个独立短句或详细分段可用 2，配表情或收尾最多一条。媒体已答完用 0，另有问题或有用补充才用 1 并在 content 写出这句。
 
 """ + REPLY_MODE_GUIDANCE
@@ -34,7 +35,7 @@ reply_requirements 写 0—3 条影响答案的条件。简单问答在 content 
 PLANNING_STYLE = _planning_style(group_formats=False)
 GROUP_PLANNING_STYLE = _planning_style(group_formats=True)
 GROUP_REPLY_FORMAT_GUIDANCE = """拿到结果后按内容结构选择 reply_format，用户指定的形式优先。
-日常接话、单点结论用 text。分项调查、横向对比、榜单等便于扫读的结果优先 markdown_card，content 保留各项和完整来源 URL，链接在图外发送。需要复制长篇原文、代码或大量链接时用 forward。
+日常接话、单点结论用 text。分项调查、横向对比、榜单等便于扫读的结果优先 markdown_card，content 保留各项和完整来源 URL，链接在图外发送。长篇叙述、代码、原文或大量链接用 forward，方便阅读复制。
 卡片和合并转发设 text_parts=1，交给 chat 写一句简短结论和完整正文。"""
 
 RENDERING_STYLE = """
@@ -61,7 +62,7 @@ def build_rendering_handoff(content, *, response_mode, requirements, answer_draf
     )
 
 
-def unpack_plan(text, *, require_reply_decision=False):
+def unpack_plan(text, *, require_reply_decision=False, allow_silence=False):
     candidate = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
     try:
         value = json.loads(candidate)
@@ -81,11 +82,12 @@ def unpack_plan(text, *, require_reply_decision=False):
         return None
     if not isinstance(value.get("verify_group_identity"), bool):
         return None
-    if not isinstance(value.get("content"), str) or not value["content"].strip():
+    should_reply = value.get("should_reply")
+    silent = (allow_silence or require_reply_decision) and should_reply is False
+    if not isinstance(value.get("content"), str) or (not silent and not value["content"].strip()):
         return None
     # Older/plain plans still work; malformed optional metadata must not discard
     # the factual content or the identity-verification decision.
-    should_reply = value.get("should_reply")
     value["should_reply"] = (should_reply is True if require_reply_decision else should_reply is not False)
     requirements = value.get("reply_requirements", [])
     value["reply_requirements"] = [item.strip() for item in requirements

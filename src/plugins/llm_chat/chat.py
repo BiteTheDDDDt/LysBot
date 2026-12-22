@@ -450,7 +450,7 @@ async def _finalize_immediate_tool_turn(
         run = getattr(followup_text, "agent_run", None)
         followups.answered(
             group_id, "\n".join(filter(None, (sent_caption, summary))),
-            direct=direct, closed=closed, anchor_id=anchor_id,
+            direct=direct, closed=closed, anchor_id=anchor_id, source_ids=trace.source_ids,
             requested_image_from=getattr(run, "requested_image_from", None) if sent_caption else None,
             message_ids=tuple(mid for mid in (media_id, caption_id) if mid is not None),
         )
@@ -537,6 +537,7 @@ async def _finish_response_turn(bot, event, user_id, group_id, *, direct, respon
             anchor = sent_turn.text_for_memory or ("【我发了一张表情包】" + (sent_turn.sent_meme.get("description") or ""))
             from . import followups
             followups.answered(group_id, anchor, direct=direct, closed=closed, anchor_id=anchor_id, message_ids=sent_ids,
+                               source_ids=trace.source_ids,
                                requested_image_from=getattr(run, "requested_image_from", None)
                                if sent_turn.sent_texts and sent_turn.all_text_sent else None)
         history_text = _build_assistant_history_text(sent_turn.text_for_memory, sent_turn.sent_meme)
@@ -1636,14 +1637,18 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
     if not direct and not anchors:
         await _skip_group_events(group_id, current_events, "接话窗口已结束")
         return
-    combined = "\n".join(
-        f"【群员-{format_sender_name(pm.sender_name)} QQ:{pm.user_id}】 {_planner_message(pm.event, pm.message)}"
-        for pm in pending_messages
-    )
+    # Number the originals once so the QQ candidate list can refer back to
+    # them, even when two authors posted the very same words.
+    lines = []
+    for pm in pending_messages:
+        mid = _get_event_message_id(pm.event)
+        label = f"#{mid} " if mid is not None else ""
+        lines.append(f"{label}【群员-{format_sender_name(pm.sender_name)} QQ:{pm.user_id}】 "
+                     f"{_planner_message(pm.event, pm.message)}")
     proactive_manager.set_planner_cooldown(group_id)
     decision = await _plan_chat_request(
         bot, pending_messages[0].event,
-        session_id=f"group_{group_id}", group_id=group_id, current_message=combined,
+        session_id=f"group_{group_id}", group_id=group_id, current_message="\n".join(lines), numbered_current=True,
         mode="passive", is_direct=direct,
         current_targets=tuple(target for pm in pending_messages
                               for target in _event_message_targets(pm.event, pm.message, user_id=pm.user_id)),

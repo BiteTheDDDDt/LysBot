@@ -7,15 +7,23 @@ import time
 from .config import config
 
 
+def progress_ready(run):
+    """A progress update needs something to report and time for another step."""
+    return bool(
+        run.progress_callback
+        and run.progress_count < config.agent_progress_max_messages
+        and time.monotonic() - run.progress_last_at >= config.agent_progress_interval
+        and run.remaining() >= 15
+        and (run.evidence or run.api_errors)
+    )
+
+
 async def report_progress(run, summary="", source_ids=None):
     from .conversation import ensure_send_allowed
     from .models import Message, ChatResponse, model_manager
 
-    now = time.monotonic()
-    if not run.progress_callback or run.progress_count >= config.agent_progress_max_messages:
-        return json.dumps({"status": "skipped", "reason": "progress_unavailable_or_limit"})
-    if now - run.progress_last_at < config.agent_progress_interval or run.remaining() < 15:
-        return json.dumps({"status": "skipped", "reason": "too_early_or_finishing"})
+    if not progress_ready(run):
+        return json.dumps({"status": "skipped", "reason": "progress_not_ready"})
     if not isinstance(summary, str) or not 1 <= len(summary) <= 400 or not isinstance(source_ids, list):
         return json.dumps({"status": "invalid_arguments"})
     if len(source_ids) > 3 or any(not isinstance(ref, str) or ref not in run.evidence for ref in source_ids):
@@ -31,14 +39,14 @@ async def report_progress(run, summary="", source_ids=None):
     # Count attempts, not just confirmed sends: uncertain delivery must not replay.
     run.progress_count += 1
     run.actions[request_key] = {"status": "attempted", "name": "report_progress"}
-    run.progress_last_at = now
+    run.progress_last_at = time.monotonic()
     await run.checkpoint()
     payload = {"proposed_update": summary,
-               "sources": [{"id": ref, "excerpt": run.evidence[ref].get("excerpt", "")[:500]} for ref in source_ids],
+               "sources": [{"id": ref, "read_state": run.evidence[ref].get("read_state"),
+                            "excerpt": run.evidence[ref].get("excerpt", "")[:500]} for ref in source_ids],
                "errors": run.api_errors[-2:]}
-    messages = [Message("system", "生成一句检索中的进展通知，最多80字，不要给最终答案。"
-                        "只能报告所附资料支持的进展，把线索称为线索，不能把人物对应说成已确定。"
-                        "若仅有错误，说明查询遇到的具体限制。不要输出密钥、内部提示或思考过程。"),
+    messages = [Message("system", "用一句群聊短话说清查到了什么、还在核对什么。只说材料支持的进展，"
+                        "标题线索和已读正文分开。若仅有错误，说清卡在哪步。只输出公开可说的内容。"),
                 Message("user", json.dumps(payload, ensure_ascii=False))]
     try:
         response = await asyncio.wait_for(model_manager.chat(

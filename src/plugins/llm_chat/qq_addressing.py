@@ -11,12 +11,10 @@ from src.onebot_accounts import group_bot_ids
 
 MENTION_SLOT = re.compile(r"⟦at[0-9]+⟧")
 ADDRESSING_GUIDE = (
-    "reply_to_message_id 标记所接的原消息，audience_user_ids 指定正文说给谁，mention_user_ids 指定要叫到谁。"
-    "回应本轮发言时用该发言作为引用来源。被它引用的人和正文里提到的人可能只是背景。"
-    "先看原话、引用作者和原生 @，分清请求交给了谁。群友交办给别人的事由对方承接；"
-    "请你转交给某位群友或群里约定的角色时，把任务发给接手人。"
-    "handoff_user_ids 填接手人的账号数组，系统会以他们为收话人并原生 @。"
-    "正文直接交代原任务。用户要求你先完成工作再发给别人时，按普通答复规划。"
+    "reply_to_message_id 引用所回应的发言，audience_user_ids 指正文受众，mention_user_ids 指需 @ 的人，可省略。"
+    "结合原话和原生 @ 分清任务交给谁，被引用或提及的人可只是背景。"
+    "请你转交任务时正文直接交代原任务，handoff_user_ids 填接手人账号数组，系统定向并 @。"
+    "要求你先做再发给别人时按普通答复规划。"
 )
 
 

@@ -257,6 +257,8 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
     if status == "interrupted":
         note["status"] = status
         note["previous_queries"] = _read_attempts(state)
+        if timing := state.get("turn_timing"):
+            note["turn_timing"] = timing
     if plan := state.get("planning_result"):
         note["planning_result"] = plan[:1200]
     if errors := state.get("api_errors"):
@@ -383,8 +385,16 @@ async def restore_context(run):
     if notes:
         run.context_run_ids = [note["run_id"] for note in notes]
         run.context_questions = questions
+        retry_hint = (
+            "前次中断若与当前请求相关，沿用已核实的材料。chat:render 超时说明正文未写完，"
+            "再答时交接更精练的提纲，把必要信息与用户篇幅要求交给 chat 一次写完。"
+            if any(error.get("operation") == "chat:render" and error.get("code") == "turn_timeout"
+                   for note in notes if note.get("status") == "interrupted"
+                   for error in note.get("api_errors", ())) else ""
+        )
         run.working_context = (
             "近期工作索引（历史资料）。已查主题或文档相关时用 inspect_memory(run_id) 展开。"
-            "已有 sources 直接用，只补缺口或更新时效。answer 是已发文本，planning_result 是当时意图。\n"
+            "已有 sources 直接用，只补缺口或更新时效。answer 是已发文本，planning_result 是当时意图。"
+            + retry_hint + "\n"
             + _json(notes)
         )

@@ -62,7 +62,7 @@ def _split_document(text: str) -> tuple[str, str]:
     first = first.strip()
     rest = rest.lstrip("\r\n")
     if (rest and first.rstrip("。") and len(first) <= SHORT_REPLY.max_chars
-            and not first.startswith(("```", "~~~", "|", "$$", "\\["))):
+            and not first.startswith(("```", "~~~", "|", "$$", "\\[", "<"))):
         return first, rest
     if not rest and len(first) <= SHORT_REPLY.max_chars:
         return first, ""

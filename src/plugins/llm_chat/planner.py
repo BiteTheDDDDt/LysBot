@@ -72,6 +72,7 @@ class PlannerDecision:
     addressing: QQAddressing = field(default_factory=QQAddressing)
     media_unavailable: bool = False
     followup_anchor: int | None = None
+    requested_format: str | None = None
 
     def __post_init__(self) -> None:
         if self.action in NON_REPLY_ACTIONS | {"repeat"}:
@@ -285,6 +286,7 @@ async def _resolve_planner_context(
     current_source_ids: tuple[int, ...] = (),
     fallback_context: str,
     hide_image_observations: bool = False,
+    request_start: int | None = None,
     index=None,
 ) -> str:
     """Prefer persisted/in-memory conversation history over caller caches."""
@@ -294,6 +296,13 @@ async def _resolve_planner_context(
             session_id,
             limit=limit,
         )
+        # Followups already include the replies visible at message arrival.
+        # Keep every turn from the earliest associated request, including
+        # intervening messages by other speakers and unflushed messages.
+        if request_start is not None:
+            recent_messages = [
+                m for m in recent_messages if m.source_id is None or m.source_id >= request_start
+            ]
         history_context = _format_planner_history(
             recent_messages,
             current_source_ids=current_source_ids,
@@ -470,6 +479,7 @@ def _normalize_decision(data: Optional[dict], default_action: str) -> PlannerDec
         topic_state=topic_state,
         parts=parts,
         reply_mode=data.get("reply_mode") if data.get("reply_mode") in {"tiny", "sentence", "detailed"} else "sentence",
+        requested_format=data.get("requested_format") if data.get("requested_format") in ("text", "forward", "markdown_card") else None,
     )
 
 
@@ -527,6 +537,7 @@ async def plan_chat_action(
     trigger_kind: str = "message",
     bot_self_id: str = "",
     current_targets: tuple[MessageTarget, ...] = (),
+    numbered_current: bool = False,
     current_source_ids: tuple[int, ...] = (),
     unread_through: int | None = None,
     idle_meme_available: bool = True,
@@ -551,6 +562,9 @@ async def plan_chat_action(
             candidates[key] = row
     candidates = list(candidates.values())
     index = MessageIndex(candidates)
+    if numbered_current:
+        index.visible.update(row.message_id for row in current_targets
+                             if row.origin == "current" and row.message_id is not None)
     window = None
     if unread_through is not None and proactive and not idle:
         from .proactive import PLANNER_COOLDOWN_SECONDS
@@ -568,11 +582,13 @@ async def plan_chat_action(
         logger.debug(f"[planner] 主动窗口 session={session_id} through={unread_through} "
                      f"earlier={earlier_selected}/{earlier_count} tail={len(selected) - earlier_selected}")
     else:
+        from . import followups
         recent_context = await _resolve_planner_context(
             session_id=session_id,
             current_source_ids=current_source_ids,
             fallback_context=recent_context,
             hide_image_observations=mode == "proactive",
+            request_start=followups.request_start(group_id, followup_anchors) if followup_anchors else None,
             index=index,
         )
     from .image_observations import UNSOLICITED_IMAGE_POLICY, unsolicited_view
@@ -600,40 +616,41 @@ async def plan_chat_action(
             rules.append('{"action":"silent|reply","reason":"缘由","parts":[{"type":"text"}]}')
     else:
         rules.append(
-            "先看作者、引用和实际对象。群友互相打趣或争论未必在评价你。明确厌烦或希望你少说就少接，普通互损可接梗。"
-            "理解语气反馈，确有误解、冒犯或失误再回应那件事。"
-            "具体任务、纠正和认真追问应回应，连续召唤或刷屏即使指向你也可旁听。\n"
-            "reason 记录触发原话或互动，保留本轮交办的动作，区分请你直接做、请你转达和请你让别人做。"
-            f"没说完才 wait，最多 {config.planner_wait_max_seconds} 秒后重看。close 用一句 text 收尾。"
-            "这句没必要接时用 silent，后续仍可参与。silent、wait 的 parts 为 []。\n"
-            "parts 暂定最多两项，回答或补充信息用 text。媒体可单发或前后配一句文字。"
-            "找公开已有图片用 web_image，创作或改图用 image，能力询问、引用中的请求或讨论已有媒体用 text。\n"
+            "看清谁在对谁说。接住任务、纠正和追问。互损可接梗，刷屏或希望你少说时可旁听。"
+            "reason 简述触发点和交办动作，区分请你直接做、请你转达和请你让别人做。\n"
+            f"没说完才 wait，最多 {config.planner_wait_max_seconds} 秒。close 一句收尾。这句没必要接时用 silent。"
+            "silent、wait 用空 parts。其余最多两项，媒体可单发或前后配一句 text。"
+            "找现成图用 web_image，创作改图用 image，聊能力或已有媒体用 text。\n"
             + VOICE_INTENT_POLICY
         )
-        media = ", ".join(name for name, available in allowed_media.items() if available)
-        rules.append(f"可用媒体类型：{media or '无'}。需要不可用的媒体时用文字说明。")
-        part = '{"type":"text|image|web_image|voice"}'
+        types = ["text", *(name for name, available in allowed_media.items() if available)]
+        if not all(allowed_media.values()):
+            rules.append("未列出的媒体能力不可用，用文字说明。")
         if group_id:
             rules.extend((
                 GROUP_CHAT_STYLE,
-                "可按人读取当前 QQ 头像，改头像可规划 image。"
-                "接梗、震惊、无语、自嘲或庆祝优先发贴切反应图，单发即可，图文各有作用时按自然顺序组合。"
-                "meme 的 topic 选自 " + "、".join(sorted(ALLOWED_TOPICS)),
-                "poke 可独立或配合 parts。poke_target_id 填目标 QQ 号或 sender，主动模式只用 sender。被戳也可接话、发表情或沉默。",
+                "可按人读 QQ 头像。接梗或表达情绪优先贴切的 meme，可单发，topic 选自 " + "、".join(sorted(ALLOWED_TOPICS)),
+                "poke 可单独或配合 parts。poke_target_id 填 QQ 号或 sender，主动模式只用 sender。被戳自由回应或旁听。",
             ))
-            part = '{"type":"text|meme|image|web_image|voice","topic":"仅 meme 填"}'
+            types.append("meme")
+        part = {"type": "|".join(types)}
+        if group_id:
+            part["topic"] = "仅 meme 填"
         rules.append(
-            "reply_mode 只需反应选 tiny 一两个词，有具体意思要说选 sentence 一句短话，调查介绍讲解需展开用 detailed，追问只补缺口。\n"
+            "tiny 一两个词，sentence 一句短话，调查介绍需展开用 detailed，追问只补缺口。\n"
             '{"action":"可用动作","reason":"语境","reply_mode":"tiny|sentence|detailed",'
-            '"parts":[' + part + '],"topic_state":"active|closing|exhausted","wait_seconds":0}'
+            '"parts":[' + json.dumps(part, ensure_ascii=False, separators=(",", ":"))
+            + '],"topic_state":"active|closing|exhausted","wait_seconds":0}'
         )
         if candidates:
             rules.append(
-                "可选顶层 reply_hint 填最多三条相关 message_id 数组，让执行 planner 看到原话。"
-                + ("需要 QQ 引用时填 reply_to_message_id。" if config.enable_targeted_reply else "本群关闭 QQ 原生引用。")
+                "顶层可选 reply_hint（至多三条 message_id 数组，供回看原话）和送达字段。"
                 + ADDRESSING_GUIDE
-                + "送达字段放 JSON 顶层，普通接话可省略 @ 和收话人。current 待回应，quoted 是引用背景。ID 只用清单，不从正文猜。"
+                + ("本群关闭 QQ 原生引用。" if not config.enable_targeted_reply else "")
+                + "current 待回应，quoted 是背景。ID 只用清单。"
             )
+        if group_id and not proactive:
+            rules.append("群友明确指定投递方式才填 requested_format（text 纯文本、forward 合并转发、markdown_card 报告卡片）。")
         if proactive or not is_direct:
             rules.append(UNSOLICITED_IMAGE_POLICY)
         if proactive:
