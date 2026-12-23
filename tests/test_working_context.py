@@ -146,7 +146,7 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         from datetime import datetime
         await self.db.execute(
             "INSERT INTO persona_reflections VALUES(?,?,?,?)",
-            (config.persona_file, datetime.now().isoformat(), "我想给旧车站起个名字", "{}"),
+            (config.persona_file, datetime.now().isoformat(), "我想给旧车站起个名字", '{"format":"local_note"}'),
         )
         await self.db.commit()
         manager = models.ModelManager()

@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 from openai import AsyncOpenAI
 
-from .config import config, get_tool_usage_prompt, NO_TOOL_PROMPT
+from .config import config, get_tool_usage_prompt
 from .image_references import image_data_url
 from .llm_logger import native_usage
 from .openai_compat import chat_wire_message, normalize_chat_kwargs, requires_responses, tool_completion
@@ -177,20 +177,15 @@ class OpenAICompatibleAdapter(ModelAdapter):
                 f"模型 {self.model_name} 不支持 required_tool={required_tool}"
             )
         selected_tools = get_chat_tools(required_tool) if supports_tools else []
-        tool_addendum = (
-            get_tool_usage_prompt(
-                required_tool or "",
-                media_followup=media_followup,
-            )
-            if supports_tools
-            else NO_TOOL_PROMPT
-        )
-        # Execution planning starts with the reusable rules. Keep the tool guide
-        # there too, ahead of per-turn hints. Other roles keep their final hint.
-        for message in (formatted if supports_tools else reversed(formatted)):
-            if message.get("role") == "system" and isinstance(message.get("content"), str):
-                message["content"] += tool_addendum
-                break
+        # Tool-free callers own their output contract. Only the execution
+        # planner needs the tool guide in its reusable system prefix.
+        if supports_tools:
+            for message in formatted:
+                if message.get("role") == "system" and isinstance(message.get("content"), str):
+                    message["content"] += get_tool_usage_prompt(
+                        required_tool or "", media_followup=media_followup,
+                    )
+                    break
 
         kwargs: Dict[str, Any] = {
             "model": self.model_id,

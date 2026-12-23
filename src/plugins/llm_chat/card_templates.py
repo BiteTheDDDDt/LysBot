@@ -73,7 +73,10 @@ def journal_card(data, name):
     blocks = []
     for stamp, note in data["notes"]:
         active = stamp == data["active"]
-        mode = "群聊默认带入" if active else "话题相关时回顾"
+        if stamp in data.get("archived", ()):
+            mode = "旧版存档"
+        else:
+            mode = "群聊默认带入" if active else "话题相关时回顾"
         blocks.append(CardBlock(
             f"{stamp[5:16].replace('T', ' ')}   ·   {mode}", [" ".join(note.split())],
             accent=ACCENT_CYAN if active else ACCENT_BLUE,
