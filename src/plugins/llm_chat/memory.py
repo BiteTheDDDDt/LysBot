@@ -670,7 +670,7 @@ class MemoryManager:
         )
 
     async def reflection_context(self, session_id, *, before=None, query=""):
-        """Only the persona's finished writing can travel between groups."""
+        """Only the persona's dream fragments can travel between groups."""
         if not (config.enable_reflections and self._db is not None
                 and session_id.startswith("group_") and session_id[6:].isdecimal()):
             return ""
@@ -684,12 +684,12 @@ class MemoryManager:
         if group_id and (status := group_mute_context(group_id)):
             sections.append(status)
         if not live_only and (notes := await self.reflection_context(session_id, query=query)):
-            sections.append("自己的随笔（兴趣和想象，随话题自然发挥，不作事实依据）：\n" + notes)
+            sections.append("自己做过的梦（虚构，仅供联想，不作事实依据）：\n" + notes)
         if not live_only and self._db is not None and group_id:
             from .reflections import recent_dream
             dream = await recent_dream(self._db, config.persona_file, group_id, datetime.now())
             if dream:
-                sections.append(f"最近画过的梦（{dream[0]}，创作意象）：{dream[1]}")
+                sections.append(f"本群博物志封面（{dream[0]}，虚构画面）：{dream[1]}")
         return "【自己的近况】\n" + "\n".join(sections) if sections else ""
 
     async def _correction_cutoff(self, session_id):

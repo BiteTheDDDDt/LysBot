@@ -223,7 +223,7 @@ class BriefingDeliveryTests(unittest.IsolatedAsyncioTestCase):
         raw = BytesIO()
         Image.new("RGB", (1536, 1024), (255, 0, 0)).save(raw, format="PNG")
         motif = "显卡风扇转成了两朵向日葵"
-        for success, note in ((True, ""), (False, "我最近想养些会追着光跑的植物。")):
+        for success, note in ((True, ""), (False, "一拧开关花盆就开始转")):
             bot = SimpleNamespace(
                 self_id="999",
                 get_group_list=AsyncMock(return_value=[{"group_id": 123, "group_name": "测试群"}]),
@@ -269,9 +269,10 @@ class BriefingDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(motif, generator.await_args_list[0].args[0])
                 if note:
                     self.assertIn(note, prompt)
+                    self.assertIn("【梦的片段", prompt)
                     self.assertNotIn(note, json.dumps(saved_card, ensure_ascii=False))
                 else:
-                    self.assertNotIn("【角色随笔", prompt)
+                    self.assertNotIn("【梦的片段", prompt)
                 self.assertIn("#101", prompt)
                 self.assertTrue(prompt.endswith(briefing.digest_line(msg)))
                 self.assertIn("user_id=42", prompt)

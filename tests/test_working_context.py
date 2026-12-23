@@ -146,7 +146,7 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
         from datetime import datetime
         await self.db.execute(
             "INSERT INTO persona_reflections VALUES(?,?,?,?)",
-            (config.persona_file, datetime.now().isoformat(), "我想给旧车站起个名字", '{"format":"local_note"}'),
+            (config.persona_file, datetime.now().isoformat(), "旧车站里全是水", '{"format":"dream"}'),
         )
         await self.db.commit()
         manager = models.ModelManager()
@@ -165,6 +165,7 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual("R姐是谁" in planner, scene == "chat")
                 for stage in (planner, chat):
                     self.assertEqual("旧车站" in stage, scene == "chat")
+                    self.assertEqual("自己做过的梦" in stage, scene == "chat")
 
     async def test_restore_only_claims_confirmed_delivery(self):
         await self.save()

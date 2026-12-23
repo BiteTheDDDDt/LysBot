@@ -11,7 +11,7 @@ from PIL import Image, ImageDraw
 
 nonebot.init()
 
-from src.plugins.llm_chat.card_templates import build_card, render_card, usage_models
+from src.plugins.llm_chat.card_templates import build_card, journal_card, render_card, usage_models
 from src.plugins.llm_chat.briefing_activity import render_activity_chart
 from src.plugins.llm_chat.card_renderer import (
     CARD_BODY_WIDTH, _clamp_wrapped_lines, render_command_card, rounded_mask, save_card_image,
@@ -37,6 +37,27 @@ STATS = {
 
 
 class CardTemplateTests(unittest.TestCase):
+    def test_dream_card_shows_only_time_and_original_fragment(self):
+        fragment = "站在海面上。\n水底的火车  还在开。"
+        doc = journal_card({
+            "page": 1, "pages": 1, "archive_page": None, "notes": [("2026-05-26T08:01:23", fragment)],
+        }, "Lys")
+        self.assertEqual(doc.title, "Lys 的梦")
+        self.assertFalse(doc.label or doc.subtitle or doc.footer)
+        block, = doc.blocks
+        self.assertEqual((block.heading, block.entries), ("05-26 08:01", [fragment]))
+
+    def test_dream_archive_starts_on_a_separate_page_even_without_dreams(self):
+        data = {"page": 1, "pages": 3, "archive_page": 2, "notes": [], "enabled": True}
+        empty = journal_card(data, "Lys")
+        self.assertEqual(empty.blocks[0].heading, "最近没留下梦")
+        self.assertIn("旧随笔", empty.footer)
+        self.assertIn("/self 2", empty.footer)
+        archive = journal_card({**data, "page": 2, "notes": [("2026-05-25T08:00", "旧记录")]}, "Lys")
+        self.assertEqual(archive.title, "Lys 的旧随笔")
+        self.assertIn("下一页", archive.footer)
+        self.assertIn("/self 3", archive.footer)
+
     def test_long_panel_uses_antialiased_corners_and_opaque_interior(self):
         mask = rounded_mask((1008, 8000), 24)
         corner = mask.crop((0, 0, 24, 24))

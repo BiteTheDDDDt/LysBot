@@ -70,27 +70,21 @@ def format_usage_lines(stats):
 
 def journal_card(data, name):
     page, pages = data["page"], data["pages"]
-    blocks = []
-    for stamp, note in data["notes"]:
-        active = stamp == data["active"]
-        if stamp in data.get("archived", ()):
-            mode = "旧版存档"
-        else:
-            mode = "群聊默认带入" if active else "话题相关时回顾"
-        blocks.append(CardBlock(
-            f"{stamp[5:16].replace('T', ' ')}   ·   {mode}", [" ".join(note.split())],
-            accent=ACCENT_CYAN if active else ACCENT_BLUE,
-        ))
+    archive_page = data["archive_page"]
+    archived = archive_page is not None and page >= archive_page
+    title = f"{name} 的旧随笔" if archived else f"{name} 的梦"
+    accent = ACCENT_BLUE if archived else ACCENT_VIOLET
+    blocks = [
+        CardBlock(stamp[5:16].replace("T", " "), [note], accent=accent)
+        for stamp, note in data["notes"]
+    ]
     if not blocks:
-        blocks.append(CardBlock("暂时没有可用的随笔" if data["enabled"] else "角色随笔未开启"))
-    if data["dream"]:
-        date, motif = data["dream"]
-        blocks.append(CardBlock(f"本群梦境   ·   {date}", [motif], accent=ACCENT_VIOLET))
-    return CardDocument(
-        f"{name}的随笔", "自我认知", blocks,
-        subtitle=f"近 {data['days']} 天  ·  {data['total']} 篇  ·  第 {page} / {pages} 页",
-        footer=f"更早的随笔    /self {page + 1}" if page < pages else "",
-    )
+        blocks.append(CardBlock("最近没留下梦" if data["enabled"] else "做梦未开启"))
+    footer = f"{page} / {pages}" if pages > 1 else ""
+    if page < pages:
+        target = "旧随笔" if page + 1 == archive_page else "下一页"
+        footer += f"    ·    {target}    /self {page + 1}"
+    return CardDocument(title, "", blocks, footer=footer)
 
 
 def build_card(template, data, *, group_name, group_id, date_label, activity_text="", portrait=None,

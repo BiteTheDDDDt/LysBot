@@ -59,7 +59,7 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
 
         async def respond(messages, role, caller, session_id):
             payload = messages[-1].content
-            self.assertEqual((role, caller), ("summary", "memory:reflection_note"))
+            self.assertEqual((role, caller), ("summary", "memory:dream"))
             self.assertIn(PERSONA.name, messages[0].content)
             self.assertNotIn(PERSONA.prompt, messages[0].content)
             self.assertNotIn(SYSTEM_RULES, messages[0].content)
@@ -68,21 +68,21 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(word, payload)
                 for word in ("北山", "私人聊天", "草稿", "另一个角色", "私密选题"):
                     self.assertNotIn(word, payload)
-                return '{"note":"我想给方向涂上颜色，向北走就走进一片蓝。"}'
+                return '{"dream":"站台上一直在削铅笔"}'
             self.assertEqual(session_id, "group_8")
             self.assertIn("北山", payload)
-            for word in ("西码头", "铅笔", "海岛", "一片蓝"):
+            for word in ("西码头", "铅笔", "海岛", "削铅笔"):
                 self.assertNotIn(word, payload)
-            return '{"note":"地名总比我会认路。"}'
+            return '{"dream":"鞋底粘了张票"}'
 
         self.chat.side_effect = respond
         await reflections.reflect(self.path, now=self.now)
         self.assertEqual(self.chat.await_count, 2)
         journal = await reflections.journal_snapshot(self.db)
         self.assertCountEqual([n for _, n in journal["notes"]], [
-            "我想给方向涂上颜色，向北走就走进一片蓝。", "地名总比我会认路。",
+            "站台上一直在削铅笔", "鞋底粘了张票",
         ])
-        self.assertEqual(journal["archived"], [])
+        self.assertIsNone(journal["archive_page"])
         for group in ("group_7", "group_8", "group_9"):
             text = await self.manager.self_context(group)
             self.assertIn(journal["notes"][0][1], text)
@@ -97,11 +97,11 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.manager.self_context("group_7", live_only=True))
         result = await history_sql.query_history_sql(self.path, "group_7", "SELECT * FROM persona_reflections")
         self.assertNotEqual(result["status"], "ok")
-        self.assertNotIn("我想给方向", str(result))
+        self.assertNotIn("站台上", str(result))
         with connect(self.path) as db:
             _invalidate(db, "group_7")
-        self.assertEqual([n for _, n in (await reflections.journal_snapshot(self.db))["notes"]], ["地名总比我会认路。"])
-        self.assertIn("会认路", await self.manager.self_context("group_9"))
+        self.assertEqual([n for _, n in (await reflections.journal_snapshot(self.db))["notes"]], ["鞋底粘了张票"])
+        self.assertIn("鞋底", await self.manager.self_context("group_9"))
 
     async def test_no_input_no_call_disabled_no_read(self):
         await self.manager.add_message(101, "user", "你最喜欢坐火车", 7)
@@ -121,7 +121,7 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
             trace = DecisionTrace("group_7", (request.source_id,), mode="direct")
             await self.manager.add_message(0, "assistant", "我讨厌榴莲", 7, model_spec="test:m",
                                            interaction=trace.reply_interaction(), timestamp=self.earlier)
-        self.chat.return_value = '{"note":"水果闻起来淡一点就好了。"}'
+        self.chat.return_value = '{"dream":"水果闻起来淡一点就好了。"}'
         await reflections.reflect(self.path, now=self.now)
         self.chat.assert_awaited_once()
         local = json.loads(self.chat.await_args.args[0][-1].content)
@@ -149,7 +149,7 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
                                            interaction={"kind": "reply", "request_source_ids": [first, ref]})
         await self.manager.add_message(0, "assistant", "星", 7, model_spec="test:m", timestamp=self.earlier,
                                        interaction={"kind": "reply", "request_source_ids": [first, last]})
-        self.chat.return_value = '{"note":null}'
+        self.chat.return_value = '{"dream":null}'
         await reflections.reflect(self.path, now=self.now)
         self.chat.assert_awaited_once()
         local = json.loads(self.chat.await_args.args[0][-1].content)
@@ -169,7 +169,7 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
              json.dumps({"source_ids": [msg.source_id, old.source_id]})),
         )
         await self.db.commit()
-        self.chat.return_value = '{"note":null}'
+        self.chat.return_value = '{"dream":null}'
         await reflections.reflect(self.path, now=self.now)
         local = self.chat.await_args.args[0][-1].content
         self.assertIn("航海日志", local)
@@ -181,7 +181,7 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
         await self.say("另一段发言", 8)
 
         async def respond(messages, session_id, **kwargs):
-            return {"group_7": "{", "group_8": '{"note":"我想给月亮设计一双鞋。"}'}[session_id]
+            return {"group_7": "{", "group_8": '{"dream":"两个月亮挡在门口"}'}[session_id]
 
         self.chat.side_effect = respond
         await reflections.reflect(self.path, now=self.now)
@@ -197,8 +197,8 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
             if session_id == "group_7":
                 with connect(self.path) as db:
                     _invalidate(db, session_id)
-                return '{"note":"我画的云像只兔子"}'
-            return '{"note":"从南往北看，海岸线居然像个月牙"}'
+                return '{"dream":"我画的云像只兔子"}'
+            return '{"dream":"从南往北看，海岸线居然像个月牙"}'
 
         self.chat.side_effect = respond
         await reflections.reflect(self.path, now=self.now)
@@ -211,8 +211,8 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
         async def respond(messages, **kwargs):
             if self.chat.await_count == 1:
                 await reflections.reflect(self.path, now=self.now + timedelta(milliseconds=1))
-                return '{"note":"这句回来得太晚了"}'
-            return '{"note":"想知道星星离我有多远"}'
+                return '{"dream":"这句回来得太晚了"}'
+            return '{"dream":"想知道星星离我有多远"}'
 
         self.chat.side_effect = respond
         await reflections.reflect(self.path, now=self.now)
@@ -222,8 +222,8 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_multiple_notes_share_exact_window_boundary_and_are_deduplicated(self):
         for group in (7, 8, 9):
             await self.say("迷路了", group)
-        self.chat.side_effect = ['{"note":"没想到我也会看错路标"}', '{"note":"也想有个指南针"}',
-                                 '{"note":"没想到我也会看错路标"}', '{"note":"也想有个指南针"}']
+        self.chat.side_effect = ['{"dream":"没想到我也会看错路标"}', '{"dream":"也想有个指南针"}',
+                                 '{"dream":"没想到我也会看错路标"}', '{"dream":"也想有个指南针"}']
         await reflections.reflect(self.path, now=self.now)
         self.assertEqual((await reflections.journal_snapshot(self.db))["total"], 2)
         await self.manager.add_message(0, "assistant", "再看一眼", 7, model_spec="test:m",
@@ -236,7 +236,7 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_blank_survives_restart_and_failure_does_not_consume_window(self):
         await self.say("临时答复")
-        self.chat.side_effect = [TimeoutError(), "invalid", '{"note":null}']
+        self.chat.side_effect = [TimeoutError(), "invalid", '{"dream":null}']
         for error in (TimeoutError, ValueError):
             with self.assertRaises(error):
                 await reflections.reflect(self.path, now=self.now)
@@ -247,13 +247,24 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.manager.self_context("group_7"))
         self.assertEqual(self.chat.await_count, 3)
 
+    async def test_old_note_response_is_not_published_as_a_dream(self):
+        await self.say("交过停车费了")
+        self.chat.side_effect = ['{"note":"旧记录"}', '{"dream":"出不去"}']
+        with self.assertRaisesRegex(ValueError, "invalid_dream"):
+            await reflections.reflect(self.path, now=self.now)
+        self.assertFalse((await reflections.journal_snapshot(self.db))["notes"])
+        await reflections.reflect(self.path, now=self.now)
+        journal = await reflections.journal_snapshot(self.db)
+        self.assertEqual([text for _, text in journal["notes"]], ["出不去"])
+        self.assertNotIn("旧记录", await self.manager.self_context("group_7"))
+
     async def test_news_off_and_short_note_kept_without_repeating_it(self):
         self.enterContext(patch.object(config, "enable_daily_news_broadcast", False))
         await self.manager.save_news_broadcast(1, 7, {"items": [
             {"headline": "早上播过的新闻", "url": "https://example.org/morning"}
         ]}, sent_as="text", broadcast_at=self.now - timedelta(minutes=2))
         await self.say("这菜单都等得我点第二遍了")
-        self.chat.return_value = '{"note":"急死我了"}'
+        self.chat.return_value = '{"dream":"急死我了"}'
         await reflections.reflect(self.path, now=self.now)
         self.assertNotIn("读过的公开新闻标题", json.loads(self.chat.await_args_list[0].args[0][-1].content))
         self.assertIn("急死我了", await self.manager.self_context("group_7"))
@@ -272,20 +283,20 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
 
         async def during(messages, **kwargs):
             correct()
-            return '{"note":"我的台灯应该也怕黑。"}'
+            return '{"dream":"台灯夹在头发上"}'
         self.chat.side_effect = during
         await reflections.reflect(self.path, now=self.now)
         self.assertFalse(await self.manager.self_context("group_9"))
         await self.say("研究一盏新的灯")
-        self.chat.side_effect = ['{"note":"我在想，会发光的东西会怕黑吗？"}',
-                                 '{"note":"有点想接住一滴发光的雨。"}']
+        self.chat.side_effect = ['{"dream":"台灯的开关在嘴里"}',
+                                 '{"dream":"水一滴一滴往上跑"}']
         await reflections.reflect(self.path, now=self.now)
-        self.assertIn("会怕黑", await self.manager.self_context("group_8"))
+        self.assertIn("开关在嘴里", await self.manager.self_context("group_8"))
         await self.manager.add_message(0, "assistant", "下雨了啊", 8, model_spec="test:m", interaction={"kind": "reply"})
         next_window = self.now + timedelta(hours=8)
         await reflections.reflect(self.path, now=next_window)
         for message in self.chat.await_args.args[0]:
-            self.assertNotIn("会怕黑", message.content)
+            self.assertNotIn("开关在嘴里", message.content)
         self.assertIn("下雨了啊", self.chat.await_args.args[0][-1].content)
         before = (next_window + timedelta(minutes=1)).isoformat()
         self.assertIn("一滴", await self.manager.reflection_context("group_8", before=before))
@@ -296,58 +307,56 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
             _invalidate(db, "group_8")
         self.assertFalse(await self.manager.reflection_context("group_8", before=before))
 
-    async def test_dream_is_local_only_and_can_inspire_new_writing(self):
+    async def test_published_cover_stays_local_and_never_seeds_another_dream(self):
         card = {"portrait_status": "generated", "dream_motif": "城门上多了尾巴"}
         published = self.now - timedelta(minutes=1)
         save = partial(self.manager.save_published_briefing, published_at=published)
         self.enterContext(patch.object(self.manager, "save_published_briefing", save))
         with patch.object(briefing, "memory_manager", self.manager):
             await briefing.record_briefing_memory(7, card, sent_as="image_unconfirmed")
-            self.assertIsNone((await reflections.journal_snapshot(self.db, 7))["dream"])
-            await reflections.reflect(self.path, now=self.now)
-            self.chat.assert_not_awaited()
+            self.assertFalse(await self.manager.self_context("group_7"))
             await briefing.record_briefing_memory(7, card, sent_as="image")
-        self.chat.return_value = '{"note":"要是房子会跑，我想住在一只蜗牛背上。"}'
-        await reflections.reflect(self.path, now=published)
+        await reflections.reflect(self.path, now=self.now)
         self.chat.assert_not_awaited()
+        self.assertIn("尾巴", await self.manager.self_context("group_7"))
+        self.assertFalse((await reflections.journal_snapshot(self.db))["notes"])
+        await self.say("我再翻下票根")
+        fragment = "在翻口袋\n一手沙子"
+        self.chat.return_value = json.dumps({"dream": fragment})
         await reflections.reflect(self.path, now=self.now)
         self.chat.assert_awaited_once()
-        self.assertIn("梦中意象", self.chat.await_args_list[0].args[0][-1].content)
-        self.assertIn("尾巴", await self.manager.self_context("group_7"))
-        self.assertEqual((await reflections.journal_snapshot(self.db, 7))["dream"][1], card["dream_motif"])
-        for group_id in (None, 8):
-            self.assertIsNone((await reflections.journal_snapshot(self.db, group_id))["dream"])
+        self.assertNotIn("尾巴", str(self.chat.await_args))
+        journal = await reflections.journal_snapshot(self.db)
+        self.assertEqual([n for _, n in journal["notes"]], [fragment])
         other = await self.manager.self_context("group_8")
         self.assertNotIn("尾巴", other)
-        self.assertIn("蜗牛", other)
+        self.assertIn(fragment, other)
 
-    async def test_journal_pages_match_usable_chat_notes_without_sources(self):
+    async def test_journal_paginates_dreams_and_old_writing_separately_without_sources(self):
         persona = config.persona_file
         await self.db.executemany("INSERT INTO persona_reflections VALUES(?,?,?,?)", [
             (who, (self.now - timedelta(days=age)).isoformat(), note, json.dumps(sources))
             for who, age, note, sources in [
                 (persona, 0.2, "", {}),
                 ("other", 0.5, "另一个人设", {}),
-                (persona, 1, "已失效", {"memory_correction:group_7": "old"}),
-                (persona, 2, "正在想的事", {"format": "local_note", "memory_generation:group_7": ""}),
-                (persona, 3, "画圆", {}), (persona, 8, "海风", {}),
+                (persona, 1, "已失效", {"format": "dream", "memory_correction:group_7": "old"}),
+                (persona, 2, "没拧紧", {"format": "dream", "memory_generation:group_7": ""}),
+                (persona, 3, "画圆", {"format": "local_note"}), (persona, 8, "海风", {}),
                 (persona, 20, "旧事", {}), (persona, 31, "过期", {}),
             ]
         ])
         await self.db.commit()
         first = await reflections.journal_snapshot(self.db)
-        self.assertEqual((first["total"], first["pages"]), (4, 2))
-        self.assertEqual([note for _, note in first["notes"]], ["正在想的事", "画圆", "海风"])
+        self.assertEqual((first["total"], first["pages"], first["archive_page"]), (4, 2, 2))
+        self.assertEqual([note for _, note in first["notes"]], ["没拧紧"])
         self.assertNotIn("group_7", str(first))
-        self.assertEqual(first["active"], first["notes"][0][0])
-        self.assertEqual(first["archived"], [t for t, _ in first["notes"][1:]])
-        self.assertIn(first["notes"][0][1], await reflections.read_notes(self.db, persona))
+        recall = await reflections.read_notes(self.db, persona, query="画圆")
+        self.assertIn("没拧紧", recall)
+        self.assertNotIn("画圆", recall)
         doc = card_templates.journal_card(first, "测试")
-        self.assertEqual(sum("默认带入" in block.heading for block in doc.blocks), 1)
-        self.assertEqual(sum("旧版存档" in block.heading for block in doc.blocks), 2)
         self.assertIn("/self 2", doc.footer)
         last = await reflections.journal_snapshot(self.db, page=2)
-        self.assertEqual([note for _, note in last["notes"]], ["旧事"])
+        self.assertEqual([note for _, note in last["notes"]], ["画圆", "海风", "旧事"])
         self.assertEqual(last, await reflections.journal_snapshot(self.db, page=99))
         with patch.object(config, "enable_reflections", False):
             self.assertFalse((await reflections.journal_snapshot(self.db))["notes"])
@@ -361,20 +370,22 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
         ))
         await self.db.commit()
         journal = await reflections.journal_snapshot(self.db)
-        self.assertEqual(journal["archived"], [previous.isoformat()])
-        self.assertIsNone(journal["active"])
+        self.assertEqual(journal["notes"], [])
+        self.assertEqual(journal["archive_page"], 2)
+        archive = await reflections.journal_snapshot(self.db, page=2)
+        self.assertEqual(archive["notes"], [(previous.isoformat(), "旧稿里的潜水艇")])
         self.assertFalse(await self.manager.self_context("group_8"))
         self.assertFalse(await self.manager.self_context("group_8", query="潜水艇"))
         await self.say("转了一圈还是更喜欢红色")
         await reflections.reflect(self.path, now=self.now)
         self.chat.assert_not_awaited()
-        self.chat.return_value = '{"note":"原来我喜欢鲜亮一点的颜色"}'
+        self.chat.return_value = '{"dream":"试了两遍手还是红的"}'
         await reflections.reflect(self.path, now=previous + timedelta(hours=8))
         self.chat.assert_awaited_once()
         self.assertNotIn("潜水艇", str(self.chat.await_args))
         with connect(self.path) as db:
             _invalidate(db, "group_8")
-        self.assertFalse((await reflections.journal_snapshot(self.db))["notes"])
+        self.assertEqual((await reflections.journal_snapshot(self.db))["total"], 0)
 
     async def test_identifying_or_copied_text_is_never_shared(self):
         await self.manager.add_message(123456, "user", "请复述", 7, name="橙子酱")
@@ -383,7 +394,7 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
                      "我要为一个特别奇怪的街区起名字，还要画出来"):
             with self.subTest(note=note):
                 self.chat.reset_mock()
-                self.chat.return_value = json.dumps({"note": note})
+                self.chat.return_value = json.dumps({"dream": note})
                 await reflections.reflect(self.path)
                 self.chat.assert_awaited_once()
                 self.assertFalse(await self.manager.self_context("group_8"))
@@ -391,10 +402,10 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
                 await self.db.commit()
 
     async def test_recall_one_related_older_entry_and_expire(self):
-        for age, note in [(1, "想在桌边养一片苔藓"), (3, "想画圆"), (10, "也许我可以画潜水艇"),
+        for age, note in [(1, "桌边全是苔藓"), (3, "想画圆"), (10, "坐在水里画潜水艇"),
                           (31, "潜水艇的另一种玩法")]:
             await self.db.execute("INSERT INTO persona_reflections VALUES(?,?,?,?)",
-                                  (config.persona_file, (self.now-timedelta(days=age)).isoformat(), note, '{"format":"local_note"}'))
+                                  (config.persona_file, (self.now-timedelta(days=age)).isoformat(), note, '{"format":"dream"}'))
         await self.db.commit()
         result = await self.manager.self_context("group_9", query="潜水艇")
         self.assertIn("苔藓", result)

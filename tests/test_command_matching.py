@@ -59,6 +59,7 @@ class CommandMatchingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("/" + name, public)
             for name in ("help", "model", "summary", "usage", "meme", "self"):
                 self.assertIn("/" + name, admin)
+            self.assertIn("/self [页码]　查看梦境", admin)
             commands.config.trigger_words = ["小助手"]
             await commands.handle_help(message_event("/help", user_id=42))
             self.assertIn("小助手", finish.await_args.args[2])
@@ -117,7 +118,7 @@ class CommandMatchingTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await self.matches(matcher, message_event(name + arg, user_id=42)))
             self.assertTrue(await self.matches(matcher, message_event(name + " " + arg, user_id=42)))
 
-    async def test_journal_only_goes_to_master_in_private(self):
+    async def test_dreams_only_go_to_master_in_private(self):
         from src.plugins.llm_chat import reflections
         from nonebot.adapters.onebot.v11 import MessageEvent
         sender = SimpleNamespace(send_private_msg=AsyncMock(return_value={"message_id": 20}))
@@ -128,27 +129,26 @@ class CommandMatchingTests(unittest.IsolatedAsyncioTestCase):
             patch.object(commands, "_finish_card", AsyncMock()) as notice,
             patch("lysbot.get_service_bot", return_value=sender),
             patch.object(reflections, "journal_snapshot", AsyncMock(return_value={
-                "page": 2, "pages": 2, "days": 30, "total": 4, "notes": [("2026-05-26T08:00", "私密随笔")],
-                "active": None, "dream": None,
+                "page": 2, "pages": 2, "archive_page": None, "notes": [("2026-05-26T08:00", "私密梦境")],
             })) as read,
         ):
             await commands.handle_self(message_event("/self 2", private=True, user_id=42), Message("2"))
-            read.assert_awaited_once_with(db, None, page=2)
+            read.assert_awaited_once_with(db, page=2)
             self.assertEqual(sender.send_private_msg.await_args.kwargs["message"].type, "image")
             sender.send_private_msg.reset_mock()
             group = message_event("/self", user_id=42)
             await commands.handle_self(MessageEvent(**dict(group)), Message())
             sender.send_private_msg.assert_not_awaited()
             await commands.handle_self(group, Message())
-            read.assert_awaited_with(db, 7, page=1)
+            read.assert_awaited_with(db, page=1)
             sent = sender.send_private_msg.await_args.kwargs
             self.assertEqual((sent["user_id"], sent["message"].type), (42, "image"))
             notice.assert_not_awaited()
-            sender.send_private_msg.side_effect = [{}, RuntimeError("私密随笔")]
+            sender.send_private_msg.side_effect = [{}, RuntimeError("私密梦境")]
             for _ in range(2):
                 await commands.handle_self(group, Message())
                 notice.assert_awaited_once()
-                self.assertNotIn("私密随笔", str(notice.await_args))
+                self.assertNotIn("私密梦境", str(notice.await_args))
                 notice.reset_mock()
             finish.assert_not_awaited()
 
