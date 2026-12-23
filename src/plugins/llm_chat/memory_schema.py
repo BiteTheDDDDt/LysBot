@@ -144,6 +144,16 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
         "ON messages_detail(session_id, CAST(sender_id AS TEXT), timestamp DESC) "
         "WHERE COALESCE(is_thinking,0)=0"
     )
+    # Compare per-session and per-sender selectivity. Without statistics,
+    # ORDER BY id can favor scanning the whole session over sorting one
+    # sender's matches. Bound startup work even when upgrading a large archive.
+    previous = await db.execute_fetchall("PRAGMA analysis_limit")
+    if previous:
+        try:
+            await db.execute("PRAGMA analysis_limit=65536")
+            await db.execute("ANALYZE messages_detail")
+        finally:
+            await db.execute(f"PRAGMA analysis_limit={previous[0][0]}")
     await db.execute(
         "CREATE INDEX IF NOT EXISTS idx_daily_briefings_group_time "
         "ON daily_briefings(group_id, published_at DESC)"

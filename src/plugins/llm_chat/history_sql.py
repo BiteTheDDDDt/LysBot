@@ -376,8 +376,13 @@ async def query_history_sql(path, sid, sql="", parameters=None, limit=30):
         raise
     except (sqlite3.Error, OverflowError, MemoryError) as error:
         message = str(error)
-        if "interrupted" in message:
-            return failure("query_budget_exhausted_refine_sql", retryable=False)
+        if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+            payload = failure("query_budget_exhausted_refine_sql", retryable=False)
+            payload["error"]["message"] = (
+                "查询超时，未取得完整结果。找原话可先用 recall_history 定位；"
+                "统计可按时间分段或限定发言人，保留原问题的范围。"
+            )
+            return payload
         denied = "prohibited" in message or "not authorized" in message
         payload = failure("sql_access_denied" if denied else "invalid_sql", invalid=True)
         payload["error"]["message"] = (

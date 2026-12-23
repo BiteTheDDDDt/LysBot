@@ -77,6 +77,29 @@ class HistorySQLTests(unittest.IsolatedAsyncioTestCase):
                                   "ON m.sender_id=f.user_id GROUP BY m.sender_id")
         self.assertEqual(joined["rows"], [["101", 2]])
 
+    async def test_sender_search_in_id_order_uses_existing_index_after_upgrade(self):
+        async with aiosqlite.connect(self.path) as db:
+            await initialize_schema(db)
+            # Reinitialize a populated database which already has both the session
+            # and text sender indexes. A rare match makes a reverse scan costly.
+            await db.executemany(
+                "INSERT INTO messages_detail(session_id,sender_id,role,content,timestamp) "
+                "VALUES('group_7',?,'user','其他发言','2026-09-11')",
+                ((i % 100 + 300,) for i in range(2000)),
+            )
+            await db.commit()
+            await db.execute("PRAGMA analysis_limit=500")
+            await initialize_schema(db)
+            self.assertEqual(await db.execute_fetchall("PRAGMA analysis_limit"), [(500,)])
+        sql = """SELECT id, content FROM messages WHERE sender_id=:author
+                 AND (content LIKE :topic OR content LIKE :other) AND length(content)<90
+                 ORDER BY id DESC LIMIT 25"""
+        for author in ("101", 101):
+            args = {"author": author, "topic": "%显卡%", "other": "%秘密%"}
+            self.assertEqual((await self.query(sql, parameters=args))["rows"], [[2, "新显卡"], [1, "旧显卡"]])
+            plan = await self.query("EXPLAIN QUERY PLAN " + sql, parameters=args)
+            self.assertTrue(any("idx_md_sender_text" in row[3] for row in plan["rows"]), plan)
+
     async def test_sql_snapshot_survives_new_messages_but_not_edits_or_deletions(self):
         async with aiosqlite.connect(self.path) as db:
             await initialize_schema(db)
@@ -184,6 +207,8 @@ class HistorySQLTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(history_sql, "SQL_TIMEOUT", 0.03):
             found = await self.query(sql)
         self.assertEqual(found["error"]["code"], "query_budget_exhausted_refine_sql")
+        self.assertIn("recall_history", found["error"]["message"])
+        self.assertFalse(found["error"]["retryable"])
         task = asyncio.create_task(self.query(sql))
         await asyncio.sleep(0.03)
         started = time.monotonic()
