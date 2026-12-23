@@ -19,6 +19,7 @@ from .diagnostics import error_summary
 from .config import config
 from .llm_logger import start_call, finish_call
 from .logging_setup import general_logger
+from .network_retry import prefer_fallback
 from .roles import model_allowed_for_role, resolve_role
 from .providers import (
     PROVIDERS,
@@ -51,15 +52,18 @@ from .model_adapters import (
     _strip_fake_tool_calls as _strip_fake_tool_calls,
 )
 
-def _quota_reset_delay(error: Exception) -> float:
-    """Use structured provider cooldowns, never guess from error text."""
+def _model_reset_delay(error: Exception) -> float:
+    """Use structured provider errors only. A missing route can reappear."""
     current = error
     seen = set()
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         body = getattr(current, "body", None)
         detail = body.get("error", body) if isinstance(body, dict) else None
-        if getattr(current, "status_code", None) == 429 and isinstance(detail, dict) and detail.get("code") == "model_cooldown":
+        status = getattr(current, "status_code", None)
+        if status in (400, 404) and isinstance(detail, dict) and detail.get("code") == "model_not_found":
+            return 300.0
+        if status == 429 and isinstance(detail, dict) and detail.get("code") == "model_cooldown":
             seconds = detail.get("reset_seconds")
             if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and math.isfinite(seconds) and seconds > 0:
                 return float(seconds)
@@ -210,6 +214,18 @@ class ModelManager:
             candidates.append(spec)
         return primary, candidates
 
+    def _cooling(self, spec):
+        entry = self._model_cooldowns.get(spec)
+        if entry and entry[0] > time.monotonic():
+            return RuntimeError(entry[1])
+        self._model_cooldowns.pop(spec, None)
+        return None
+
+    def _record_cooldown(self, spec, error):
+        if delay := _model_reset_delay(error):
+            # Avoid retaining the SDK traceback, request and possible images.
+            self._model_cooldowns[spec] = (time.monotonic() + delay, error_summary(error))
+
     # -------- 主入口：chat --------
     async def run_turn(self, messages: List[Message], **kwargs) -> str:
         """Execute a conversational turn: planner owns tools; chat owns wording."""
@@ -295,12 +311,10 @@ class ModelManager:
                 if run and run.planning_remaining() <= 0:
                     last_err = last_err or TimeoutError("planner budget exhausted; final reply time is reserved")
                     break
-            cooldown = self._model_cooldowns.get(spec)
-            if cooldown and cooldown[0] > time.monotonic():
-                last_err = cooldown[1]
-                log.info(f"[fallback] spec={spec} 仍在接口声明的冷却期，跳过")
+            if cooldown := self._cooling(spec):
+                last_err = cooldown
+                log.info(f"[fallback] spec={spec} 仍在冷却期，跳过")
                 continue
-            self._model_cooldowns.pop(spec, None)
             if role == "search" and web_search_backend(spec) == "openai_responses":
                 from .native_search import native_search
                 try:
@@ -347,13 +361,18 @@ class ModelManager:
             )
             call_token = current_model_call.set((caller, call))
             try:
-                resp = await adapter.chat(
-                    attempt_messages,
-                    extra_body=extra,
-                    tools_enabled=tools_enabled,
-                    required_tool=required_tool,
-                    media_followup=media_followup,
-                )
+                # Short, tool-free planning and memory jobs must leave time
+                # for a working alternative. Tool rounds own their own retries.
+                use_next = (not tools_enabled and role in {"planner", "summary"}
+                            and any(not self._cooling(s) for s in candidates[idx + 1:]))
+                with prefer_fallback(use_next):
+                    resp = await adapter.chat(
+                        attempt_messages,
+                        extra_body=extra,
+                        tools_enabled=tools_enabled,
+                        required_tool=required_tool,
+                        media_followup=media_followup,
+                    )
                 finish_call(
                     call,
                     response=resp,
@@ -383,9 +402,7 @@ class ModelManager:
                 raise
             except Exception as e:
                 last_err = e
-                reset_delay = _quota_reset_delay(e)
-                if reset_delay:
-                    self._model_cooldowns[spec] = (time.monotonic() + reset_delay, e)
+                self._record_cooldown(spec, e)
                 finish_call(call, error=e, usage=getattr(e,"usage",None), fallback_attempt=idx)
                 log.warning(
                     f"[fallback] role={role or '-'} spec={spec} 失败: {error_summary(e)}, "
@@ -703,6 +720,9 @@ class ModelManager:
             last_err: Optional[Exception] = None
             log = general_logger.bind(category="llm")
             for idx, spec in enumerate(candidates):
+                if cooldown := self._cooling(spec):
+                    last_err = cooldown
+                    continue
                 try:
                     adapter = self.get_or_build_adapter(spec)
                 except Exception as e:
@@ -721,13 +741,14 @@ class ModelManager:
                 )
                 remaining = min(deadline - time.monotonic(), remaining_retry_budget())
                 # Keep one full request for the next configured candidate.
-                reserve = min(float(config.vision_request_timeout), remaining / 2) if idx + 1 < len(candidates) else 0
+                use_next = any(not self._cooling(s) for s in candidates[idx + 1:])
+                reserve = min(float(config.vision_request_timeout), remaining / 2) if use_next else 0
                 candidate_budget = max(0.001, min(retry_budget(config.vision_request_timeout), remaining - reserve))
                 log.debug(f"[vision_budget] spec={spec} remaining={remaining:.2f}s "
                           f"candidate={candidate_budget:.2f}s reserved={reserve:.2f}s")
                 call_token = current_model_call.set((caller, call))
                 try:
-                    with retry_scope(candidate_budget):
+                    with retry_scope(candidate_budget), prefer_fallback(use_next):
                         resp = await asyncio.wait_for(
                             adapter.chat_with_images(
                                 messages, images, extra_body=extra, tools_enabled=False,
@@ -758,6 +779,7 @@ class ModelManager:
                     return resp
                 except Exception as e:
                     last_err = e
+                    self._record_cooldown(spec, e)
                     finish_call(call, error=e, usage=getattr(e, "usage", None), fallback_attempt=idx)
                     log.warning(
                         f"[fallback] role={role} vision spec={spec} 失败: {error_summary(e)}, "

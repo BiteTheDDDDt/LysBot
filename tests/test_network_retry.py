@@ -21,6 +21,47 @@ class NetworkRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.await_count, 2)
         self.sleep.assert_awaited_once_with(25)
 
+    async def test_server_request_timeout_retries_only_replay_safe_requests(self):
+        error = retry.ResponseError('HTTP 408', status_code=408)
+        self.assertEqual(retry.api_failure(error, operation='vision')['code'], 'timeout')
+        submitted = AsyncMock(side_effect=error)
+        with self.assertRaises(retry.ResponseError):
+            await retry.request_with_retry(submitted, operation='image', replay_safe=False)
+        submitted.assert_awaited_once()
+        request = AsyncMock(side_effect=[error, 'ok'])
+        self.assertEqual(await retry.request_with_retry(request, operation='vision'), 'ok')
+        self.sleep.assert_awaited_once_with(25)
+
+    async def test_short_calls_move_to_next_route_and_last_route_can_retry(self):
+        from src.plugins.llm_chat import models
+        manager = models.ModelManager()
+        for role in ('planner', 'summary', 'vision'):
+            with self.subTest(role=role):
+                self.sleep.reset_mock()
+                first, last = AsyncMock(), AsyncMock()
+                error = retry.ResponseError('unavailable', status_code=503)
+                attempt = AsyncMock(side_effect=[error, error, models.ChatResponse('ok')])
+
+                async def send(*args, **kwargs):
+                    return await retry.request_with_retry(attempt, operation='test')
+
+                api = 'chat_with_images' if role == 'vision' else 'chat'
+                getattr(first, api).side_effect = send
+                getattr(last, api).side_effect = send
+                with (
+                    patch.object(manager, '_model_cooldowns', {}),
+                    patch.object(manager, '_resolve_candidates', return_value=('openai:a', ['openai:a', 'openai:b'])),
+                    patch.object(manager, 'get_or_build_adapter', side_effect=[first, last]),
+                ):
+                    if role == 'vision':
+                        answer = await manager._chat_with_images_impl([], ['img'])
+                    else:
+                        answer = await manager.chat([], role=role)
+                self.assertEqual(str(answer), 'ok')
+                self.assertEqual(answer.model_spec, 'openai:b')
+                self.assertEqual(attempt.await_count, 3)
+                self.sleep.assert_awaited_once_with(25)
+
     async def test_server_retry_after_takes_precedence(self):
         request = AsyncMock(side_effect=[retry.ResponseError('HTTP 429', status_code=429, headers={'Retry-After': '32'}), 'ok'])
         await retry.request_with_retry(request, operation='test')

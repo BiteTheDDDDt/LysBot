@@ -66,6 +66,9 @@ def api_failure(error, *, operation):
     if any(getattr(item, "code", None) == "tts_content_filtered" for item in chain):
         return {"operation": operation, "code": "tts_content_filtered", "message": "语音服务拦截了这段音频生成",
                 "http_status": status, "retryable": False, "observed_at": time.time()}
+    if status in (400, 404) and any(_code(item) == "model_not_found" for item in chain):
+        return {"operation": operation, "code": "model_not_found", "message": "上游当前找不到指定模型",
+                "http_status": status, "retryable": False, "observed_at": time.time()}
     for markers, values in (
         (("gemini 没有返回音频",), ("empty_audio", "语音服务没有返回音频", False)),
         (("localprotocolerror", "invalidurl", "unsupportedprotocol"),
@@ -87,7 +90,9 @@ def api_failure(error, *, operation):
             code, reason, retryable = values
             break
     else:
-        if status == 429:
+        if status == 408:
+            code, reason, retryable = "timeout", "上游等待请求超时", True
+        elif status == 429:
             code, reason, retryable = "rate_limited", "服务端限流", True
         elif status in {401, 403}:
             code, reason = "access_denied", "服务端拒绝访问"

@@ -12,6 +12,17 @@ from .diagnostics import api_failure, provider_error_code
 from .logging_setup import general_logger
 
 _deadline = ContextVar('network_retry_deadline', default=None)
+_fallback_available = ContextVar('network_fallback_available', default=False)
+
+
+@contextmanager
+def prefer_fallback(available: bool):
+    """Try another configured model before spending a limited budget on retry sleeps."""
+    token = _fallback_available.set(available)
+    try:
+        yield
+    finally:
+        _fallback_available.reset(token)
 
 
 class ResponseError(RuntimeError):
@@ -84,13 +95,13 @@ def retry_delay(error, *, replay_safe=True):
     statuses = [getattr(e, 'status_code', None) or getattr(getattr(e, 'response', None), 'status_code', None) for e in chain]
     status = next((value for value in statuses if isinstance(value, int)), None)
     names = {type(e).__name__ for e in chain}
-    if status is not None and 400 <= status < 500 and status != 429:
+    if status is not None and 400 <= status < 500 and status not in (408, 429):
         return None
     connect = bool(names & {'ConnectError', 'ConnectTimeout', 'ConnectionRefusedError'})
     incomplete = isinstance(error, RetryableResponseError)
     transient = status in {429, 500, 502, 503, 504} or connect or incomplete
     if replay_safe:
-        transient |= bool(names & {'APIConnectionError', 'APITimeoutError', 'ReadTimeout', 'ReadError', 'RemoteProtocolError', 'ConnectionResetError', 'TimeoutError'})
+        transient |= status == 408 or bool(names & {'APIConnectionError', 'APITimeoutError', 'ReadTimeout', 'ReadError', 'RemoteProtocolError', 'ConnectionResetError', 'TimeoutError'})
     elif not incomplete and not connect and status != 429:
         return None  # A submitted image/send request may already have taken effect.
     if not transient:
@@ -126,7 +137,7 @@ def retry_delay(error, *, replay_safe=True):
 
 async def request_with_retry(request, *, operation, replay_safe=True, remaining=None, on_retry=None):
     from .conversation import ensure_current_session
-    retries = max(0, min(2, int(config.network_max_retries)))
+    retries = 0 if _fallback_available.get() else max(0, min(2, int(config.network_max_retries)))
     for attempt in range(retries + 1):
         ensure_current_session()
         try:

@@ -181,13 +181,39 @@ class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(str(await manager.chat([], role="chat")), "恢复")
             self.assertEqual(primary.chat.await_count, 2)
 
+    async def test_missing_model_cools_only_that_route_then_recovers(self):
+        from src.plugins.llm_chat.diagnostics import api_failure
+
+        manager = models.ModelManager()
+        error = RuntimeError("upstream error")
+        error.status_code = 400
+        error.body = {"error": {"code": "model_not_found", "param": "model"}}
+        wrapped = RuntimeError("wrapper")
+        wrapped.__cause__ = error
+        self.assertEqual(api_failure(wrapped, operation="text")["code"], "model_not_found")
+        route, backup = AsyncMock(), AsyncMock()
+        route.chat.side_effect = [wrapped, models.ChatResponse("恢复")]
+        backup.chat.return_value = models.ChatResponse("备用")
+        with (
+            patch.object(manager, "_model_cooldowns", {}),
+            patch.object(models.time, "monotonic", return_value=100) as clock,
+            patch.object(manager, "_resolve_candidates", return_value=("openai:a", ["openai:a", "google:a"])),
+            patch.object(manager, "get_or_build_adapter", side_effect=[route, backup, backup, route]),
+        ):
+            self.assertEqual(str(await manager.chat([], role="planner")), "备用")
+            self.assertEqual(str(await manager.chat([], role="planner")), "备用")
+            self.assertEqual(route.chat.await_count, 1)
+            clock.return_value += 301
+            self.assertEqual(str(await manager.chat([], role="planner")), "恢复")
+
     def test_quota_cooldown_does_not_guess_from_generic_errors(self):
-        self.assertEqual(models._quota_reset_delay(RuntimeError("429 reset_seconds: 60")), 0)
+        self.assertEqual(models._model_reset_delay(RuntimeError("model_not_found")), 0)
+        self.assertEqual(models._model_reset_delay(RuntimeError("429 reset_seconds: 60")), 0)
         error = RuntimeError("quota")
         error.status_code = 429
         for code, delay in (("rate_limit", 60), ("model_cooldown", -1), ("model_cooldown", "60"), ("model_cooldown", float("nan"))):
             error.body = {"error": {"code": code, "reset_seconds": delay}}
-            self.assertEqual(models._quota_reset_delay(error), 0)
+            self.assertEqual(models._model_reset_delay(error), 0)
 
     async def test_execution_can_decline_optional_participation_but_direct_question_still_renders(self):
         from src.plugins.llm_chat.agent_runner import current_run
