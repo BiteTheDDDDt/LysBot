@@ -585,14 +585,16 @@ class ModelReliabilityTests(unittest.IsolatedAsyncioTestCase):
 class OperationalTests(unittest.TestCase):
     def test_config_loads_process_environment_without_dotenv_file(self):
         import nonebot
+        from nonebot.config import Config as DriverConfig
         from src.plugins.llm_chat.config import Config, RuntimeConfig
-        driver_config = nonebot.get_driver().config
-        with patch.object(driver_config, "_env_file", None), patch.dict(os.environ, {
+        # Create the driver config before injecting plugin settings so that
+        # get_plugin_config has to load them from the process environment.
+        with patch.dict(os.environ, {}, clear=True):
+            driver_config = DriverConfig(_env_file=None)
+        with patch.object(nonebot.get_driver(), "config", driver_config), patch.dict(os.environ, {
             "OPENAI_API_KEY": "isolated-key", "CONTEXT_MAX_CHARS": "7654", "CHAT_TURN_TIMEOUT": "123",
-        }):
-            # The global NoneBot config does not declare these plugin fields.
-            with patch("nonebot.plugin.model_dump", return_value={}):
-                value = nonebot.get_plugin_config(Config)
+        }, clear=True):
+            value = nonebot.get_plugin_config(Config)
         self.assertEqual(value.openai_api_key, "isolated-key")
         self.assertEqual(value.chat_turn_timeout, 123)
         runtime = RuntimeConfig(**value.model_dump(exclude_unset=True))
