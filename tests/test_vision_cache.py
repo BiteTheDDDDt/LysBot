@@ -96,6 +96,17 @@ class VisionCacheTests(unittest.IsolatedAsyncioTestCase):
         self.path.write_bytes(b"not a database")
         self.assertEqual(await models.ModelManager().describe_image("same", "group_1"), "一只猫。")
 
+    async def test_background_can_reuse_a_full_result_after_restart(self):
+        manager = models.ModelManager()
+        await manager.describe_image("full", "group_1")
+        models.ModelManager._instance = None
+        with patch.object(vision_cache, "compact_preview", return_value=True):
+            found = await models.ModelManager()._get_image_analysis(
+                "full", session_id="group_1", caller="test", background=True,
+            )
+        self.assertEqual(found["description"], "一只猫。")
+        self.generate.assert_awaited_once()
+
 
 class VisionPreviewTests(unittest.IsolatedAsyncioTestCase):
     def encoded(self, size, fmt="JPEG"):
@@ -113,9 +124,35 @@ class VisionPreviewTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(image.size, (2304, 1296))
             await manager._chat_with_images_impl([], [original])
             self.assertEqual(send.await_args.args[1], [original])
-        for source in (self.encoded((600, 450)), self.encoded((600, 3500)), self.encoded((3200, 1800), "PNG")):
+        for source in (self.encoded((600, 450)), self.encoded((600, 3500)), self.encoded((900, 4500), "PNG")):
             self.assertEqual(vision_cache.recognition_copy(source), source)
             self.assertFalse(vision_cache.compact_preview(source))
+
+    async def test_large_screenshots_are_reduced_only_in_the_background(self):
+        for fmt, size in (("PNG", (3200, 1800)), ("JPEG", (1440, 5760)), ("PNG", (4300, 1200))):
+            with self.subTest(fmt=fmt, size=size):
+                source = self.encoded(size, fmt)
+                self.assertTrue(vision_cache.compact_preview(source))
+                self.assertEqual(vision_cache.recognition_copy(source), source)
+                with patch.object(models.ModelManager, "_instance", None):
+                    manager = models.ModelManager()
+                with patch.object(manager, "_chat_with_images_candidates", AsyncMock(return_value=_REPLY)) as send:
+                    await manager._get_image_analysis(source, session_id="private_2", caller="test", background=True)
+                    reduced = send.await_args.args[1][0]
+                    with Image.open(BytesIO(base64.b64decode(reduced))) as image:
+                        self.assertEqual(image.format, fmt)
+                        self.assertLess(max(image.size), max(size))
+                        self.assertGreaterEqual(min(image.size), 960)
+                        self.assertAlmostEqual(image.width / image.height, size[0] / size[1], places=2)
+                    await manager._get_image_analysis(source, session_id="private_2", caller="test")
+                    self.assertEqual(send.await_args.args[1], [source])
+
+    async def test_animated_png_is_never_flattened(self):
+        with Image.new("RGB", (2400, 1350)) as first, Image.new("RGB", first.size, "blue") as second, BytesIO() as buf:
+            first.save(buf, "PNG", save_all=True, append_images=[second])
+            source = base64.b64encode(buf.getvalue()).decode()
+        self.assertFalse(vision_cache.compact_preview(source))
+        self.assertEqual(vision_cache.recognition_copy(source, compact=True), source)
 
     async def test_background_photo_does_not_replace_interactive_input_or_cache(self):
         original = self.encoded((2560, 1440))

@@ -6,6 +6,11 @@ Search projections continue to be installed by memory_index.
 import aiosqlite
 
 
+def interaction_id_sql(field: str) -> str:
+    """Use the exact indexed expression in the scoped history view as well."""
+    return f"CASE WHEN json_valid(interaction_json) THEN json_extract(interaction_json, '$.{field}') END"
+
+
 async def initialize_schema(db: aiosqlite.Connection) -> None:
     await db.execute("PRAGMA journal_mode=WAL")
     await db.execute("PRAGMA busy_timeout=30000")
@@ -144,6 +149,21 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
         "ON messages_detail(session_id, CAST(sender_id AS TEXT), timestamp DESC) "
         "WHERE COALESCE(is_thinking,0)=0"
     )
+    # The history reader disables trusted_schema. Only index JSON expressions
+    # when SQLite marks both functions SQLITE_INNOCUOUS, including on upgrades.
+    safe_json = await db.execute_fetchall(
+        "SELECT DISTINCT name FROM pragma_function_list "
+        "WHERE name IN ('json_valid','json_extract') AND flags & 0x200000"
+    )
+    if len(safe_json) == 2:
+        # Older messages have no interaction metadata. Keep them out of both
+        # indexes. The implicit rowid gives newest-first lookups for free.
+        for field in ("message_id", "quoted_user_id"):
+            expr = interaction_id_sql(field)
+            await db.execute(
+                f"CREATE INDEX IF NOT EXISTS idx_md_{field} ON messages_detail(session_id, {expr}) "
+                f"WHERE COALESCE(is_thinking,0)=0 AND {expr} IS NOT NULL"
+            )
     # Compare per-session and per-sender selectivity. Without statistics,
     # ORDER BY id can favor scanning the whole session over sorting one
     # sender's matches. Bound startup work even when upgrading a large archive.

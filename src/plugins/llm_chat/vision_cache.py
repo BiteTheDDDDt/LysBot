@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import time
@@ -82,30 +83,52 @@ def write(key: str, expires: float, value: dict) -> None:
         general_logger.warning(f"[vision_cache] 写入失败 type={type(exc).__name__}")
 
 
+def _background_bound(image: Image.Image) -> int | None:
+    """Limit the area of a background preview without squeezing narrow text columns."""
+    if image.mode not in ("RGB", "RGBA") or getattr(image, "is_animated", False):
+        return None
+    short, long = sorted(image.size)
+    # Unlike JPEG draft decoding, a PNG needs its full pixel buffer in memory.
+    if image.format == "PNG" and short * long > 16 * 1024 * 1024:
+        return None
+    if long <= short * 1.8:
+        return 1792 if long >= 2304 else None
+    # Keep at least 960 pixels across a long screenshot. Never upscale.
+    if short <= 960 or short * long <= 1792**2:
+        return None
+    return max(math.isqrt(1792**2 * long // short), math.ceil(long * 960 / short))
+
+
 def compact_preview(encoded: str) -> bool:
-    """Read only the JPEG header before sharing a recognition cache entry."""
-    if not encoded.startswith("/9j/"):
+    """Read only the header before choosing a separate background cache entry."""
+    if not encoded.startswith(("/9j/", "iVBORw0KGgo")):
         return False
     try:
-        with Image.open(BytesIO(base64.b64decode(encoded[:65536], validate=True)), formats=["JPEG"]) as image:
-            short, long = sorted(image.size)
-            return long >= 2304 and long <= short * 1.8 and image.mode == "RGB"
+        with Image.open(BytesIO(base64.b64decode(encoded[:65536], validate=True)), formats=["JPEG", "PNG"]) as image:
+            return _background_bound(image) is not None
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
         return False
 
 
 def recognition_copy(encoded: str, *, compact: bool = False) -> str:
-    """Reduce oversized JPEGs only. Preserve tall screenshots, animations and all reference originals."""
+    """Make a disposable preview. Only background jobs downsize screenshots."""
     try:
-        with Image.open(BytesIO(base64.b64decode(encoded, validate=True)), formats=["JPEG"]) as image:
+        formats = ["JPEG", "PNG"] if compact else ["JPEG"]
+        with Image.open(BytesIO(base64.b64decode(encoded, validate=True)), formats=formats) as image:
             short, long = sorted(image.size)
-            if long < (2304 if compact else 3000) or long > short * 1.8 or image.mode != "RGB":
+            if compact:
+                target = _background_bound(image)
+                if target is None:
+                    return encoded
+            elif long >= 3000 and long <= short * 1.8 and image.mode == "RGB":
+                target = 2304
+            else:
                 return encoded
-            target = 1792 if compact else 2304
-            image.draft("RGB", tuple(round(side * target / long) for side in image.size))
+            if image.format == "JPEG":
+                image.draft("RGB", tuple(round(side * target / long) for side in image.size))
             image.thumbnail((target, target), Image.Resampling.LANCZOS)
             preview = BytesIO()
-            ImageOps.exif_transpose(image).save(preview, "JPEG", quality=90)
+            ImageOps.exif_transpose(image).save(preview, image.format, quality=90)
             return base64.b64encode(preview.getvalue()).decode("ascii")
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
         return encoded

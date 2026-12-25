@@ -38,6 +38,21 @@ class CaseRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(next(iter(run.actions.values()))["status"], "unknown")
         self.assertEqual(agent_runner.confirmed_reply({"actions": run.actions}), "")
 
+    async def test_only_an_explicit_rejection_is_marked_failed(self):
+        for detail, expected in (("QQ returned no message receipt", "unknown"), ("message rejected", "failed")):
+            error = RuntimeError()
+            error.info = {"retcode": 100, "status": "failed", "message": detail}
+            send = AsyncMock(side_effect=error)
+            run = agent_runner.AgentRunner("group_17")
+            with self.assertRaises(RuntimeError) as caught:
+                await run.deliver("回答", send)
+            self.assertEqual(isinstance(caught.exception, agent_runner.DeliveryUncertain), expected == "unknown")
+            with self.assertRaises(agent_runner.DeliveryUncertain):
+                await run.deliver("回答", send)
+            send.assert_awaited_once()
+            self.assertEqual(next(iter(run.actions.values()))["status"], expected)
+            self.assertFalse(agent_runner.confirmed_reply({"actions": run.actions}))
+
     async def test_post_send_timeout_keeps_media_receipt_before_tool_returns(self):
         run = agent_runner.AgentRunner("group_17")
         run.authorized_media_tool = "generate_image"

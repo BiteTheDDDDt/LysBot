@@ -59,6 +59,31 @@ class HistorySQLTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(found["rows"], [[3, 2]])
         self.assertEqual(found["effective_scope"]["generation"], 3)
 
+    async def test_qq_message_and_reply_lookups_use_sparse_indexes_within_the_group(self):
+        meta = json.dumps({"message_id": 63, "quoted_user_id": 77})
+        async with aiosqlite.connect(self.path) as db:
+            await db.execute("UPDATE messages_detail SET interaction_json=? WHERE id IN (1,4,5)", (meta,))
+            await db.execute("UPDATE messages_detail SET interaction_json='broken' WHERE id=2")
+            await db.commit()
+            await initialize_schema(db)
+            await db.execute("UPDATE messages_detail SET interaction_json=? WHERE id=3",
+                             (json.dumps({"message_id": 64, "quoted_user_id": 77}),))
+            await db.commit()
+            flags = await db.execute_fetchall(
+                "SELECT DISTINCT name FROM pragma_function_list "
+                "WHERE name IN ('json_valid','json_extract') AND flags & 0x200000"
+            )
+        for column, index, value, expected in (
+            ("qq_message_id", "idx_md_message_id", 63, [[1]]),
+            ("quoted_user_id", "idx_md_quoted_user_id", 77, [[3], [1]]),
+        ):
+            sql = f"SELECT id FROM messages WHERE {column}=:id ORDER BY id DESC LIMIT 10"
+            found = await self.query(sql, parameters={"id": value})
+            self.assertEqual(found.get("rows"), expected, found)
+            if len(flags) == 2:
+                plan = await self.query("EXPLAIN QUERY PLAN " + sql, parameters={"id": value})
+                self.assertTrue(any(index in row[3] and "<expr>=?" in row[3] for row in plan["rows"]), plan)
+
     async def test_monthly_sender_aggregation_seeks_by_text_id_without_changing_its_type(self):
         async with aiosqlite.connect(self.path) as db:
             await initialize_schema(db)

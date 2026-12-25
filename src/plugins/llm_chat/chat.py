@@ -123,6 +123,13 @@ class AggregationBuffer:
     first_received_at: float = 0.0
     last_received_at: float = 0.0
     wakeup: asyncio.Event = field(default_factory=asyncio.Event)
+    pending_images: set[tuple[float, int]] = field(default_factory=set)
+
+    def update_window(self):
+        if self.messages:
+            now = asyncio.get_running_loop().time()
+            self.first_received_at = getattr(self.messages[0].event, "_llm_received_at", now)
+            self.last_received_at = getattr(self.messages[-1].event, "_llm_received_at", now)
 
     def first_requested(self) -> int | None:
         return next((i for i, item in enumerate(self.messages) if item.requested), None)
@@ -130,6 +137,31 @@ class AggregationBuffer:
 
 # 群消息聚合缓冲区：{group_id: AggregationBuffer}
 aggregation_buffers: dict[int, AggregationBuffer] = {}
+
+
+def _release_image_slot(group_id, slot):
+    buffer = aggregation_buffers.get(group_id)
+    if not buffer or slot not in buffer.pending_images:
+        return
+    buffer.pending_images.remove(slot)
+    buffer.wakeup.set()
+    if not buffer.messages and not buffer.pending_images and buffer.task is None:
+        aggregation_buffers.pop(group_id, None)
+
+
+def _reserve_image_slot(event):
+    # The listener and the reply matcher run separately. Keep an in-flight
+    # image in the same window as ready text, even if the text finished first.
+    group_id, arrival = event.group_id, event._llm_received_at
+    buffer = aggregation_buffers.setdefault(group_id, AggregationBuffer())
+    slot = (arrival, id(event))
+    buffer.pending_images.add(slot)
+    buffer.wakeup.set()
+    # The matcher may not run (e.g. a mute). Never retain an orphaned slot.
+    asyncio.get_running_loop().call_at(arrival + config.aggregation_max_wait_seconds,
+                                      _release_image_slot, group_id, slot)
+
+
 # A new request can replace its own wait, not another speaker's.
 WaitKey = tuple[int, frozenset[int]]
 planner_wait_tasks: dict[WaitKey, asyncio.Task] = {}
@@ -593,8 +625,7 @@ async def process_aggregated_messages(bot: Bot, group_id: int):
              if getattr(item.event, "_llm_generation", generation) == generation]
     # Preserve chronological order, including A -> B -> A exchanges.
     batch.sort(key=lambda item: item.group_message_order)
-    if buffer.messages:
-        buffer.first_received_at = asyncio.get_running_loop().time()
+    buffer.update_window()
     if batch:
         # The long-lived worker may have inherited a previous event's scope.
         # Each accepted batch retains its own arrival generation instead.
@@ -612,7 +643,8 @@ async def delayed_process(bot: Bot, group_id: int):
             while True:
                 quiet_deadline = buffer.last_received_at + max(0, float(config.aggregation_window))
                 hard_deadline = buffer.first_received_at + max(0.1, float(config.aggregation_max_wait_seconds))
-                delay = min(quiet_deadline, hard_deadline) - loop.time()
+                waiting = any(arrival <= quiet_deadline for arrival, _ in buffer.pending_images)
+                delay = (hard_deadline if waiting else min(quiet_deadline, hard_deadline)) - loop.time()
                 if delay <= 0:
                     break
                 buffer.wakeup.clear()
@@ -629,7 +661,7 @@ async def delayed_process(bot: Bot, group_id: int):
     finally:
         if buffer.task is asyncio.current_task():
             buffer.task = None
-        if aggregation_buffers.get(group_id) is buffer and not buffer.messages:
+        if aggregation_buffers.get(group_id) is buffer and not buffer.messages and not buffer.pending_images:
             aggregation_buffers.pop(group_id, None)
 
 
@@ -653,10 +685,9 @@ async def add_to_aggregation_buffer(bot: Bot, event: GroupMessageEvent,
     if not hasattr(event, "_llm_generation"):
         event._llm_generation = current_generation(session_key(event.user_id, group_id))
     buffer = aggregation_buffers.setdefault(group_id, AggregationBuffer())
-    now = asyncio.get_running_loop().time()
-    if not buffer.messages:
-        buffer.first_received_at = now
-    buffer.last_received_at = now
+    if not hasattr(event, "_llm_received_at"):
+        event._llm_received_at = asyncio.get_running_loop().time()
+    buffer.pending_images.discard((event._llm_received_at, id(event)))
     buffer.messages.append(PendingMessage(
         user_id=event.user_id,
         sender_name=event.sender.card or event.sender.nickname or str(event.user_id),
@@ -665,6 +696,8 @@ async def add_to_aggregation_buffer(bot: Bot, event: GroupMessageEvent,
         # Plan the complete batch after collecting it.
         planner_decision=None,
     ))
+    # Apply both the capacity limit and the batch limit in arrival order.
+    buffer.messages.sort(key=lambda pm: (pm.event._llm_received_at, pm.group_message_order))
     hard_cap = max(config.aggregation_max_messages * 3, 30)
     dropped = None
     if len(buffer.messages) > hard_cap:
@@ -672,6 +705,7 @@ async def add_to_aggregation_buffer(bot: Bot, event: GroupMessageEvent,
         index = next((i for i, item in enumerate(buffer.messages) if not item.requested), 0)
         dropped = buffer.messages.pop(index)
         logger.warning(f"[消息聚合] 群 {group_id} 缓冲区达到上限 {hard_cap}")
+    buffer.update_window()
     buffer.wakeup.set()
     if buffer.task is None or buffer.task.done():
         buffer.task = asyncio.create_task(delayed_process(bot, group_id), name=f"aggregation-{group_id}")
@@ -913,6 +947,8 @@ async def _record_group_message(bot: Bot, event: GroupMessageEvent):
             _complete_group_record(bot, event, resolved, stored_message, sender_name), image_work=True,
         )
         return
+    if image_urls and not await _listen_only(event):
+        _reserve_image_slot(event)
     await _complete_group_record(bot, event, resolved, stored_message, sender_name)
 
 

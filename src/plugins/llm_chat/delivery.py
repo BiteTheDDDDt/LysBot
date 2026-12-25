@@ -98,7 +98,12 @@ def is_definite_send_failure(error: Exception) -> bool:
     if is_ambiguous_image_send_error(error) or not isinstance(info, dict):
         return False
     detail = " ".join(str(info.get(key) or "") for key in ("message", "wording")).lower()
-    if any(marker in detail for marker in ("timeout", "timed out", "超时", "connection", "disconnect", "连接")):
+    # A gateway can return a nonzero retcode even after QQ accepted the
+    # request, when it couldn't obtain the message sequence / receipt.
+    if any(marker in detail for marker in (
+        "timeout", "timed out", "超时", "connection", "disconnect", "连接",
+        "no message receipt", "delivery was not confirmed",
+    )):
         return False
     retcode = info.get("retcode")
     return type(retcode) is int and retcode != 0 and info.get("status", "failed") == "failed"

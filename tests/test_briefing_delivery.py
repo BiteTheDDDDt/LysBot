@@ -246,6 +246,7 @@ class BriefingDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 tempfile.TemporaryDirectory() as directory,
                 patch.object(briefing, "BRIEFING_IMAGE_DIR", Path(directory)),
                 patch.object(briefing, "memory_manager", memory),
+                patch.object(briefing, "logger") as log,
                 patch.object(briefing, "get_bots", return_value={"bot": bot}),
                 patch.object(briefing, "ensure_send_allowed"),
                 patch.object(briefing, "hour", 0),
@@ -262,6 +263,9 @@ class BriefingDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(briefing.asyncio, "sleep", AsyncMock()),
             ):
                 await briefing._send_daily_briefing_impl(now=datetime(2026, 10, 13, 2, 0))
+                self.assertNotIn(msg.content, str(log.mock_calls))
+                await briefing._send_daily_briefing_impl(now=datetime(2026, 10, 13, 2, 10), reason="recovery")
+                memory.has_published_briefing_for_date.assert_awaited_once()
                 model.assert_awaited_once()
                 prompt = model.await_args.args[0][-1].content
                 memory.reflection_context.assert_awaited_once_with("group_123", before="2026-10-13T00:00:00")
@@ -335,10 +339,10 @@ class BriefingDeliveryTests(unittest.IsolatedAsyncioTestCase):
             messages.return_value = ([msg], 1000)
             # Insufficient messages did not consume a generation attempt.
             await briefing._send_daily_briefing_impl(now=now)
-            await briefing._send_daily_briefing_impl(now=now + timedelta(minutes=10))
+            await briefing._send_daily_briefing_impl(now=now + timedelta(minutes=10), reason="recovery")
             self.assertEqual(model.await_count, 1)
             portrait.assert_not_awaited()
-            await briefing._send_daily_briefing_impl(now=now + timedelta(minutes=30))
+            await briefing._send_daily_briefing_impl(now=now + timedelta(minutes=30), reason="recovery")
             # Even with a missing structured snapshot, the durable outbox blocks duplicates.
             await briefing._send_daily_briefing_impl(now=now + timedelta(hours=3))
         self.assertEqual(model.await_count, 2)
@@ -397,6 +401,7 @@ class BriefingDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("显卡", mock.await_args.args[0])
 
     def setUp(self):
+        self.enterContext(patch.object(briefing, "_settled_windows", {}))
         self.outbox_temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.outbox_temp.cleanup)
         patcher = patch.object(briefing.memory_manager, "_db_path", Path(self.outbox_temp.name) / "history.db")
@@ -530,12 +535,38 @@ class BriefingDeliveryTests(unittest.IsolatedAsyncioTestCase):
         end = datetime(2026, 8, 27, 23, 30)
         messages.assert_awaited_once_with("group_123", end - timedelta(days=1), end, minimum_users=200)
 
+    async def test_published_window_follows_group_across_accounts_without_hiding_new_groups(self):
+        route = (object(), [{"group_id": 123}])
+
+        async def groups(_):
+            yield route
+
+        with (
+            patch.object(briefing.config, "enable_daily_briefing", True),
+            patch.object(briefing, "hour", 23), patch.object(briefing, "minute", 30),
+            patch.object(briefing, "get_bots", return_value={"bot": object()}),
+            patch.object(briefing, "owned_group_lists", groups),
+            patch.object(briefing, "ensure_send_allowed"),
+            patch.object(briefing.memory_manager, "has_published_briefing_for_date",
+                         AsyncMock(side_effect=lambda group, day: group == 123)) as sent,
+            patch.object(briefing.DeliveryOutbox, "blocked", AsyncMock(return_value=False)),
+            patch.object(briefing.memory_manager, "get_digest_messages", AsyncMock(return_value=([], 0))) as messages,
+        ):
+            slot = datetime(2026, 8, 27, 23, 30)
+            await briefing._send_daily_briefing_impl(now=slot, reason="recovery")
+            route = (object(), [{"group_id": "123"}, {"group_id": 456}])
+            await briefing._send_daily_briefing_impl(now=slot + timedelta(minutes=35), reason="recovery")
+            await briefing._send_daily_briefing_impl(now=slot + timedelta(minutes=45), reason="recovery")
+            self.assertEqual([call.args[0] for call in sent.await_args_list], [123, 456])
+            messages.assert_awaited_once_with("group_456", slot - timedelta(days=1), slot, minimum_users=200)
+            await briefing._send_daily_briefing_impl(now=slot + timedelta(days=1), reason="recovery")
+            self.assertEqual([call.args[0] for call in sent.await_args_list], [123, 456, 123, 456])
+
     async def test_quiet_window_rechecked_once_after_grace_and_next_date_unaffected(self):
         async def groups(_):
             yield object(), [{"group_id": 123}]
 
         with (
-            patch.object(briefing, "_quiet_windows", {}),
             patch.object(briefing.config, "enable_daily_briefing", True),
             patch.object(briefing, "hour", 23), patch.object(briefing, "minute", 30),
             patch.object(briefing, "get_bots", return_value={"bot": object()}),

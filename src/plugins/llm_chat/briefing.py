@@ -43,8 +43,9 @@ TOPIC_LIMIT = 5
 BRIEFING_ART_SIZE = (1600, 900)
 BRIEFING_MAX_ATTEMPTS = 3
 BRIEFING_RETRY_MINUTES = 30
-# One late count per quiet window, reset on restart. Failed deliveries still retry.
-_quiet_windows: dict[int, datetime] = {}
+# Skip recovery only after confirmed publication or a final quiet-window check.
+# This is per group, independent of which account currently owns it.
+_settled_windows: dict[int, datetime] = {}
 
 DAILY_PERSONALITY_GUIDE = """【今日群友画像】
 以本人聊天资料为依据，提炼这个人鲜明的特质、气质或性格反差，再动态创造一个简短鲜明的人格标签，personality_tag 使用这个标签。
@@ -546,7 +547,6 @@ async def _send_daily_briefing_impl(
     effective_now = now or datetime.now()
     # A late cron tick can still be inside its grace period after midnight.
     target_date = run_for_date or latest_briefing_schedule_slot(effective_now).date()
-    logger.info(f"[每日简报] 开始生成每日简报: date={target_date}, reason={reason}")
     bots = get_bots()
     if not bots:
         logger.warning("[每日简报] 当前没有可用的 Bot 实例")
@@ -557,35 +557,34 @@ async def _send_daily_briefing_impl(
     # 获取过去24小时的时间戳
     window_end = datetime.combine(target_date, time(hour=hour, minute=minute))
     cutoff_time = window_end - timedelta(hours=24)
-    for group_id, checked_end in list(_quiet_windows.items()):
+    for group_id, checked_end in list(_settled_windows.items()):
         if checked_end < window_end:
-            del _quiet_windows[group_id]
+            del _settled_windows[group_id]
     avatar_cache: dict[int, bytes | None] = {}
 
     for bot, group_info in routed:
         group_id = group_info.get("group_id")
         if not group_id:
             continue
-        if reason == "recovery" and _quiet_windows.get(group_id) == window_end:
-            continue
 
         try:
+            group_id = int(group_id)
+            if reason == "recovery" and _settled_windows.get(group_id) == window_end:
+                continue
             with session_scope(f"group_{group_id}"):
-                ensure_send_allowed(int(group_id))
-                if await memory_manager.has_published_briefing_for_date(
-                    int(group_id),
-                    target_date,
-                ):
+                ensure_send_allowed(group_id)
+                if await memory_manager.has_published_briefing_for_date(group_id, target_date):
+                    _settled_windows[group_id] = window_end
                     logger.info(
                         f"[每日简报] 群 {group_id} 的 {target_date} 简报已发布，跳过去重"
                     )
                     continue
                 if await DeliveryOutbox(memory_manager._db_path).blocked(
-                    briefing_delivery_key(int(group_id), target_date),
+                    briefing_delivery_key(group_id, target_date),
                 ):
                     logger.info(f"[每日简报] 群 {group_id} 的投递已尝试，停止自动重发")
                     continue
-                logger.info(f"[每日简报] 正在处理群 {group_id} 的简报...")
+                logger.info(f"[每日简报] 正在处理群 {group_id} 的简报 date={target_date} reason={reason}")
                 current_session_id = f"group_{group_id}"
                 recent_msgs, total_content_count = await memory_manager.get_digest_messages(
                     current_session_id, cutoff_time, window_end, minimum_users=BRIEFING_MIN_MESSAGES,
@@ -593,27 +592,17 @@ async def _send_daily_briefing_impl(
                 if total_content_count < BRIEFING_MIN_MESSAGES or not recent_msgs:
                     if (reason == "recovery" and total_content_count < BRIEFING_MIN_MESSAGES
                             and effective_now >= window_end + timedelta(minutes=BRIEFING_RETRY_MINUTES)):
-                        _quiet_windows[group_id] = window_end
+                        _settled_windows[group_id] = window_end
                     logger.info(f"[每日简报] 群 {group_id} 消息不足 {total_content_count}/{BRIEFING_MIN_MESSAGES}")
                     continue
                 attempt = await asyncio.to_thread(
-                    _claim_briefing_attempt, memory_manager._db_path, int(group_id), target_date, effective_now,
+                    _claim_briefing_attempt, memory_manager._db_path, group_id, target_date, effective_now,
                 )
                 if attempt is None:
                     logger.info(f"[每日简报] 群 {group_id} 的 {target_date} 生成已达上限或仍在退避，跳过")
                     continue
                 logger.info(f"[每日简报] 群 {group_id} 生成尝试 {attempt}/{BRIEFING_MAX_ATTEMPTS}")
                 conversation_text = "\n".join(map(digest_line, recent_msgs))
-
-                # 调试：检查conversation_text是否包含正确的群信息
-                logger.debug(f"[每日简报] 群 {group_id} 的conversation_text前100字: {conversation_text[:100]}")
-                # 检查是否包含其他群的ID（简单的交叉污染检测）
-                # 查找看起来像群ID的数字（假设群ID是数字）
-                all_group_ids = re.findall(r'group_(\d+)', conversation_text)
-                current_group_id_str = str(group_id)
-                other_group_ids = [gid for gid in all_group_ids if gid != current_group_id_str]
-                if other_group_ids:
-                    logger.warning(f"[每日简报] 警告：群 {group_id} 的conversation_text中包含其他群ID: {set(other_group_ids)}")
 
                 group_name = str(group_info.get("group_name") or group_id)
                 message_count_text = f"{total_content_count:,} 条群聊消息"
@@ -669,7 +658,7 @@ async def _send_daily_briefing_impl(
                     logger.error(f"[每日简报] 全部模型生成简报失败: {e}")
 
                 if response:
-                    ensure_send_allowed(int(group_id))
+                    ensure_send_allowed(group_id)
                     await refresh_proxy_model_identity()
                     briefing_model = format_model_spec_label(getattr(response, "model_spec", None))
                     card_data = parse_briefing_payload(response, source_messages=recent_msgs)
@@ -701,7 +690,9 @@ async def _send_daily_briefing_impl(
                             portrait=portrait, member_portraits=member_portraits, avatars=avatars,
                         ), lambda image: image.close())
                         image_path = await resources.create(lambda: save_briefing_image(image, group_id), cleanup_briefing_image)
-                        await deliver_briefing(bot, group_id, card_data, image_path, briefing_date=target_date)
+                        outcome = await deliver_briefing(bot, group_id, card_data, image_path, briefing_date=target_date)
+                        if outcome in {"image", "text"}:
+                            _settled_windows[group_id] = window_end
                 else:
                     logger.warning(f"[每日简报] 群 {group_id} 生成简报失败，响应为空")
 
@@ -712,8 +703,6 @@ async def _send_daily_briefing_impl(
             continue
         except Exception as e:
             logger.error(f"[每日简报] 处理群 {group_id} 时发生未捕获异常: {e}")
-
-    logger.info("[每日简报] 简报任务执行完成")
 
 
 _briefing_run_lock = asyncio.Lock()
@@ -767,10 +756,6 @@ async def recover_missed_daily_briefing(now: datetime | None = None) -> None:
     max_age = timedelta(hours=max(1, int(config.briefing_recovery_max_age_hours)))
     if age > max_age:
         return
-    logger.info(
-        f"[每日简报] 补偿检查: slot={slot.isoformat(timespec='minutes')}, "
-        f"age={age}, max_age={max_age}"
-    )
     await send_daily_briefing(
         run_for_date=slot.date(),
         now=effective_now,

@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 
 from .config import config
-from .delivery import has_message_receipt
+from .delivery import has_message_receipt, is_definite_send_failure
 from .logging_setup import general_logger
 from .model_types import _step_tokens, current_model_call
 from .response_safety import INVALID_REPLY, is_tool_call_text
@@ -398,10 +398,13 @@ class AgentRunner:
         try:
             receipt = await send()
         except BaseException as error:
-            self.actions[key]["status"] = "unknown"
+            rejected = isinstance(error, Exception) and is_definite_send_failure(error)
+            self.actions[key]["status"] = "failed" if rejected else "unknown"
             await self.checkpoint()
             if isinstance(error, asyncio.CancelledError):
                 raise
+            if rejected:
+                raise RuntimeError("QQ 拒绝了本次发送") from error
             raise DeliveryUncertain("发送结果未知，已保留记录且不自动重发") from error
         if not has_message_receipt(receipt):
             self.actions[key]["status"] = "unknown"

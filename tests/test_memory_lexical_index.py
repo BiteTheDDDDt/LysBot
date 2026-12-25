@@ -351,7 +351,7 @@ class LexicalIndexTests(unittest.IsolatedAsyncioTestCase):
                 opts = dict(query="quartz", author_ids=authors, since="2026-10-01T09:00:00",
                             sender_names=["Finch"], exclude_message_ids=[5])
                 found = await search.search("group_7", **opts)
-                with patch.object(search, "_author_candidates", return_value=("", [])):
+                with patch.object(search, "_message_candidates", return_value=("", [])):
                     reference = await search.search("group_7", **opts)
                 self.assertEqual(found["items"], reference["items"])
                 self.assertEqual(found["warnings"], [], found)
@@ -359,6 +359,28 @@ class LexicalIndexTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(found["metrics"]["candidate_counts"][key], len(expected))
                 self.assertCountEqual([ref for item in found["items"] for ref in item["source_ids"]],
                                       [f"h:0:messages:{mid}" for mid in expected])
+
+    async def test_recent_message_shortlist_matches_full_scan_without_dropping_boundary_hits(self):
+        self.seed()
+        self.worker._prepare_vectors()
+        rows = self.worker._pending_vectors()
+        self.worker._commit_vectors(rows, [VECTOR] * len(rows))
+        search = HistorySearch(self.path)
+        search.lexical_sources = {"fts"}
+        with patch("src.plugins.llm_chat.retrieval.embed", AsyncMock(return_value=[VECTOR])):
+            for scope in ({"roles": ["user"]}, {"sources": ["messages"]}, {"author_ids": [7654321]}):
+                opts = dict(query="second", since="2026-10-01T11:00:00", until="2026-10-01T11:00:00", **scope)
+                found = await search.search("group_7", **opts)
+                with patch.object(search, "_message_candidates", return_value=("", [])):
+                    full = await search.search("group_7", **opts)
+                self.assertEqual(found["items"], full["items"])
+                self.assertEqual(found["items"][0]["source_ids"], ["h:0:messages:2"])
+                for key in ("fts", "vector"):
+                    self.assertEqual(found["metrics"]["candidate_counts"][key], 1)
+                prefix, params = search._message_candidates("group_7", found["effective_filters"])
+                with index.connect(self.path) as db:
+                    candidates = list(db.execute(f"SELECT source_id FROM memory_items m WHERE {prefix} 1", params))
+                self.assertEqual(len(candidates), 1)
 
     async def test_fts_deadline_leaves_time_for_original_scan(self):
         self.seed()

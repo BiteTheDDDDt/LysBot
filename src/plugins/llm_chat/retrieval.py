@@ -550,21 +550,33 @@ class HistorySearch:
         ), params
 
     @staticmethod
-    def _author_candidates(sid, filters, *, fts=False):
-        """Seed with the sender index. The full projection scope still verifies each hit."""
+    def _message_candidates(sid, filters, *, fts=False):
+        """Shortlist message windows without dropping eligible summaries or facts."""
         authors = filters["author_ids"]
-        if not authors:
+        messages_only = (
+            filters["roles"] or filters["sender_names"] or set(filters["sources"]) <= {"messages", "generated_media"}
+        )
+        # An upper bound alone typically includes almost the entire group.
+        if not authors and not (messages_only and filters["since"]):
             return "", []
+        index = "idx_md_session_sender" if authors else "idx_md_session_ts"
+        clauses, args = ["s.session_id=?"], [sid]
+        if authors:
+            clauses.append("s.sender_id IN (" + ",".join("?" for _ in authors) + ")")
+            args.extend(authors)
+        for bound, operator in (("since", ">="), ("until", "<=")):
+            if filters[bound]:
+                clauses.append(f"s.timestamp{operator}?")
+                args.append(filters[bound])
         # Unary + keeps FTS5 on its MATCH cursor instead of opening one per rowid.
         key = "(+f.rowid)" if fts else "m.id"
-        marks = ",".join("?" for _ in authors)
         return (
             f"""{key} IN (
-                SELECT l.item_id FROM messages_detail s INDEXED BY idx_md_session_sender
+                SELECT l.item_id FROM messages_detail s INDEXED BY {index}
                 CROSS JOIN memory_links l ON l.source_kind='messages' AND l.source_id=s.id
-                WHERE s.session_id=? AND s.sender_id IN ({marks}) AND l.relation='derived_from'
+                WHERE {" AND ".join(clauses)} AND l.relation='derived_from'
             ) AND """,
-            [sid, *authors],
+            args,
         )
 
     def _lexical(self, db, sid, gen, query, mode, filters, metrics, warnings, limit, deadline):
@@ -583,9 +595,9 @@ class HistorySearch:
             match = op.join('"' + t.replace('"', '""') + '"' for t in words)
             if match:
                 scoped, args = self._projection_where(sid, gen, filters, " ".join(words))
-                prefix, authors = self._author_candidates(sid, filters, fts=True)
+                prefix, candidates = self._message_candidates(sid, filters, fts=True)
                 # FTS5 can stream BM25-ranked hits until enough pass scope
-                # checks. For a sender shortlist, score only the survivors.
+                # checks. For a message shortlist, score only the survivors.
                 ranking = ("ORDER BY bm25(memory_fts,1.0,0.4),m.id" if prefix else
                            "AND f.rank MATCH 'bm25(1.0,0.4)' ORDER BY f.rank")
                 try:
@@ -593,7 +605,7 @@ class HistorySearch:
                         for (item_id,) in db.execute(
                             f"""SELECT m.id FROM memory_fts f CROSS JOIN memory_items m ON m.id=f.rowid
                             WHERE memory_fts MATCH ? AND {prefix}{scoped}
-                            {ranking} LIMIT 301""", (match, *authors, *args)):
+                            {ranking} LIMIT 301""", (match, *candidates, *args)):
                             indexed.append(item_id)
                     counts["fts"] = len(indexed)
                 except sqlite3.OperationalError:
@@ -629,6 +641,8 @@ class HistorySearch:
                 table += " NOT INDEXED"
             elif kind == "messages" and filters["author_ids"]:
                 table += " INDEXED BY idx_md_session_sender"
+            elif kind == "messages" and filters["since"]:
+                table += " INDEXED BY idx_md_session_ts"
             direction = "ASC" if filters["sort"] == "oldest" else "DESC"
             order = f"id {direction}"
             if kind == "messages" and (mode == "timeline" or filters["sort"] != "relevance"):
@@ -652,7 +666,7 @@ class HistorySearch:
         broad = set(filters["sources"]) == set(SOURCE_TABLES) and not any(
             filters[k] for k in ("author_ids", "subject_ids", "sender_names", "roles", "since", "until")
         )
-        prefix, authors = self._author_candidates(sid, filters)
+        prefix, candidates = self._message_candidates(sid, filters)
         # For a selective ID set, seek by rowid rather than scanning every item
         # in the session index. Ordinary full-group searches keep their plan.
         table = "memory_items m NOT INDEXED" if prefix else "memory_items m"
@@ -665,7 +679,7 @@ class HistorySearch:
             f"""SELECT v.item_id, m.content_hash=v.content_hash AS valid
                 FROM memory_vec_{version} v LEFT JOIN memory_items m ON m.id=v.item_id {post}
                 WHERE v.embedding MATCH ? AND v.k=301 AND v.session_id=? {pre} ORDER BY v.distance""",
-            (*args, vector, sid) if broad else (vector, sid, *authors, *args),
+            (*args, vector, sid) if broad else (vector, sid, *candidates, *args),
         )
         matches = []
         try:

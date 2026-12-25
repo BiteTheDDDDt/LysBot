@@ -494,6 +494,39 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await chat.should_respond(event))
         await self.finish_background()
 
+    async def test_slow_requested_picture_and_later_text_are_planned_together(self):
+        followups.answered(self.group_id, "请补图", direct=True, requested_image_from=123)
+        image = self.event(MessageSegment.image(self.image_url), message_id=2, direct=False)
+        request = self.event("看上面的图", message_id=3)
+        started, release = asyncio.Event(), asyncio.Event()
+        self.gates.append(release)
+
+        async def vision(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return {"description": "测试图片", "is_meme": False}
+
+        with (
+            patch.object(chat.config, "aggregation_window", 0.01),
+            patch.object(chat.model_manager, "analyze_image_for_meme", side_effect=vision),
+            patch.object(chat, "handle_merged_chat", AsyncMock()) as handle,
+        ):
+            recording = self.spawn_record(image)
+            await asyncio.wait_for(started.wait(), timeout=2)
+            await chat.record_group_message(self.bot, request)
+            await chat.handle_chat(self.bot, request)
+            worker = chat.aggregation_buffers[self.group_id].task
+            self.tasks.append(worker)
+            await asyncio.sleep(0.05)
+            handle.assert_not_awaited()
+            release.set()
+            await recording
+            await chat.handle_chat(self.bot, image)
+            await asyncio.wait_for(worker, timeout=2)
+        handle.assert_awaited_once()
+        self.assertEqual([item.event.message_id for item in handle.await_args.args[2]], [2, 3])
+        self.assertNotIn(self.group_id, chat.aggregation_buffers)
+
     async def test_requested_upload_and_same_sender_direct_text_share_images_and_sources(self):
         followups.answered(self.group_id, "请补图", direct=True, requested_image_from=123, message_ids=(55,))
         image = self.event(MessageSegment.image(self.image_url), message_id=2, direct=False)

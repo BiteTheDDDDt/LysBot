@@ -529,7 +529,7 @@ class ModelManager:
 
         sid = session_id or current_session_id.get() or "_unknown_"
         durable = sid.startswith("group_") and sid[6:].isdecimal()
-        key = vision_cache.cache_key(image_base64, sid)
+        full_key = key = vision_cache.cache_key(image_base64, sid)
         if compact and key not in self._vision_pending and not self._get_cached_vision_analysis(key):
             # A full-size result can serve background work, never the reverse.
             key = "preview1792:" + key
@@ -548,7 +548,9 @@ class ModelManager:
 
         async def analyze():
             try:
-                stored = await asyncio.to_thread(vision_cache.read, key) if durable else None
+                stored = await asyncio.to_thread(vision_cache.read, full_key) if durable else None
+                if durable and not stored and key != full_key:
+                    stored = await asyncio.to_thread(vision_cache.read, key)
                 if stored:
                     expires, result = stored
                     general_logger.bind(category="llm").debug(f"[vision_cache] 命中持久缓存 caller={caller}")
@@ -667,7 +669,7 @@ class ModelManager:
         async def limited():
             async with slots.claim():
                 inputs = images
-                if recognition and len(images) == 1 and images[0].startswith("/9j/"):
+                if recognition and len(images) == 1 and (compact or images[0].startswith("/9j/")):
                     preview = await asyncio.to_thread(vision_cache.recognition_copy, images[0], compact=compact)
                     inputs = [preview]
                     general_logger.bind(category="llm").debug(

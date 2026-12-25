@@ -65,6 +65,37 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
                     handle.assert_awaited_once()
                     handle.reset_mock()
 
+    async def test_arrival_order_and_elapsed_wait_survive_enrichment_and_batch_split(self):
+        now = asyncio.get_running_loop().time()
+        sender = SimpleNamespace(card="甲", nickname="甲")
+        with (
+            patch.object(chat.config, "aggregation_max_messages", 1),
+            patch.object(chat.config, "aggregation_window", 10),
+            patch.object(chat.config, "aggregation_max_wait_seconds", 15),
+            patch.object(chat, "handle_merged_chat", AsyncMock()) as handle,
+        ):
+            for message, age in (("后来补充", 11), ("识图较慢", 12)):
+                event = SimpleNamespace(group_id=912, user_id=42, sender=sender, to_me=True,
+                                        _llm_received_at=now - age)
+                await chat.add_to_aggregation_buffer(None, event, message, [], [])
+            await asyncio.wait_for(chat.aggregation_buffers[912].task, timeout=1)
+        self.assertEqual([call.args[2][0].message for call in handle.await_args_list], ["识图较慢", "后来补充"])
+        self.assertEqual(handle.await_args_list[0].kwargs["_collected_until"], now - 11)
+
+    async def test_unready_image_does_not_extend_batch_past_hard_deadline(self):
+        now = asyncio.get_running_loop().time()
+        sender = SimpleNamespace(card="甲", nickname="甲")
+        event = SimpleNamespace(group_id=913, user_id=42, sender=sender, to_me=True, _llm_received_at=now - 16)
+        with (
+            patch.object(chat.config, "aggregation_window", 10),
+            patch.object(chat.config, "aggregation_max_wait_seconds", 15),
+            patch.object(chat, "handle_merged_chat", AsyncMock()) as handle,
+        ):
+            chat._reserve_image_slot(SimpleNamespace(group_id=913, _llm_received_at=now - 8))
+            await chat.add_to_aggregation_buffer(None, event, "先发的请求", [], [])
+            await asyncio.wait_for(chat.aggregation_buffers[913].task, timeout=1)
+        handle.assert_awaited_once()
+
     async def test_busy_implicit_window_uses_one_decision_and_requested_turns_keep_their_budget(self):
         items = [self._pending_message(42, "甲", str(i)) for i in range(9)]
         for item in items:

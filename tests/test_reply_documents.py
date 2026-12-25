@@ -158,6 +158,19 @@ class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.trace.data["message_ids"], [61])
         self.assertEqual(self.trace.data["sent_parts"], ["text"])
 
+    async def test_negative_gateway_response_for_missing_sequence_is_still_unconfirmed(self):
+        error = RuntimeError()
+        error.info = {"retcode": 100, "status": "failed", "wording":
+                      "group message delivery was not confirmed: QQ returned no message receipt"}
+        self.bot.send_group_forward_msg.side_effect = error
+        await self.finish("看这两条\n\n完整时刻表")
+        self.assertEqual(self.trace.data["delivery"], "partial")
+        self.assertEqual(self.trace.data["unconfirmed_parts"], ["forward"])
+        self.assertNotIn("failed_parts", self.trace.data)
+        self.assertEqual(self.history.await_args.args[2], "看这两条")
+        self.bot.send_group_forward_msg.assert_awaited_once()
+        self.bot.send.assert_awaited_once()
+
     async def test_rejected_forward_keeps_lead_and_distinguishes_rejection_from_missing_receipt(self):
         rejection = RuntimeError()
         rejection.info = {"retcode": 100, "status": "failed"}

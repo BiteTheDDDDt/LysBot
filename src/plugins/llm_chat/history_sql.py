@@ -189,6 +189,7 @@ def _scope(db, sid):
 def _views(db, sid, gen, sql):
     from .memory_changes import supported_sql
     from .memory_index import digest
+    from .memory_schema import interaction_id_sql
     db.create_function("memory_digest", 1, digest, deterministic=True)
     while True:
         prefix = "scope_" + secrets.token_hex(16)
@@ -200,10 +201,10 @@ def _views(db, sid, gen, sql):
             "messages_detail",
             f"""id, 'h:{gen}:messages:'||id AS source_id, CAST(sender_id AS TEXT) AS sender_id,
             name, role, content, timestamp,
-            json_extract(interaction_json, '$.message_id') AS qq_message_id,
+            {interaction_id_sql("message_id")} AS qq_message_id,
             json_extract(interaction_json, '$.mentioned_user_ids') AS mentioned_user_ids,
             json_extract(interaction_json, '$.quoted_message_id') AS quoted_message_id,
-            json_extract(interaction_json, '$.quoted_user_id') AS quoted_user_id,
+            {interaction_id_sql("quoted_user_id")} AS quoted_user_id,
             json_extract(interaction_json, '$.mentioned_bot') AS mentioned_bot,
             json_extract(interaction_json, '$.quoted_bot') AS quoted_bot,
             json_extract(interaction_json, '$.directed_to_bot') AS directed_to_bot,
