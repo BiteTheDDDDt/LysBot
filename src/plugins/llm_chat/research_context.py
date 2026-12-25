@@ -1,8 +1,8 @@
 """Projections for the model only. Keep verified evidence and tool receipts intact."""
 import json
 
-_REPLAYABLE = {"query_history", "recall_history", "read_history", "search_web", "search_knowledge", "read_knowledge",
-               "search_community", "read_community"}
+_REPLAYABLE = {"query_history", "recall_history", "read_history", "search_web", "read_web",
+               "search_knowledge", "read_knowledge", "search_community", "read_community"}
 
 
 def research_hint(run, tools):
@@ -95,6 +95,46 @@ def compact_answer(summary, field):
         summary["truncated"] = True
 
 
+def _deduplicate_pages(messages, newest):
+    """Focus and cursor reads can overlap. Give the newest read the full text."""
+    seen = {}
+    for i in reversed(range(len(messages))):
+        message = messages[i]
+        if message.get("role") != "tool" or message.get("name") != "read_web":
+            continue
+        try:
+            result = json.loads(message["content"])
+            if result["status"] != "ok" or result.get("error"):
+                continue
+            item, = result["items"]
+            start, end = item["location"]["start"], item["location"]["end"]
+            text = item["excerpt"]
+            if not item["id"] or type(start) is not int or type(end) is not int or start < 0:
+                continue
+            if not isinstance(text, str) or end - start != len(text):
+                continue
+            pages = seen.setdefault((item["id"], item.get("fetched_at")), [])
+        except (KeyError, TypeError, ValueError):
+            continue
+        left, right = start, end
+        if i < newest:
+            for a, b, other in pages:
+                lo, hi = max(a, left), min(b, right)
+                if lo >= hi or text[lo - start:hi - start] != other[lo - a:hi - a]:
+                    continue
+                if lo == left:
+                    left = hi
+                elif hi == right:
+                    right = lo
+        pages.append((start, end, text))
+        if (left, right) == (start, end):
+            continue
+        item["excerpt"] = text[left - start:right - start]
+        item["excerpt_location"] = {"start": left, "end": right}
+        result["preview"] = "与后续同来源阅读重合的部分已省略，原参数可回读"
+        messages[i] = {**message, "content": _encode(result)}
+
+
 def _earlier_result(message):
     # All entries here are replayable read tools. Never shorten a delivery,
     # error, aggregate, SQL row or the newest batch the model has yet to see.
@@ -105,7 +145,7 @@ def _earlier_result(message):
         result = json.loads(content)
     except ValueError:
         return message
-    if not isinstance(result, dict) or result.get("status") not in ("ok", "partial"):
+    if not isinstance(result, dict) or result.get("status") not in ("ok", "partial") or result.get("error"):
         return message
     for item in result.get("items") or []:
         if not isinstance(item, dict) or not item.get("id"):
@@ -116,7 +156,7 @@ def _earlier_result(message):
     summary = result.get("search_summary")
     if isinstance(summary, dict):
         compact_answer(summary, "content")
-    result["preview"] = "旧轮摘录，按来源 ID 回读，或复用原查询参数取完整结果"
+    result["preview"] = "旧轮摘录，复用原查询参数取完整结果"
     brief = _encode(result)
     return {**message, "content": brief} if len(brief) < len(content) else message
 
@@ -126,6 +166,7 @@ def bound_research(messages, evidence, *, measure, budget):
     starts = [i for i, m in enumerate(messages) if m.get("role") == "assistant" and m.get("tool_calls")]
     if len(starts) < 2:
         return
+    _deduplicate_pages(messages, starts[-1])
     size = measure(messages)
     # Repack only under pressure so normal small turns can reuse the original cached prefix.
     if size > budget or sum(len(m.get("content") or "") for m in messages if m["role"] == "tool") > budget // 4:
@@ -149,31 +190,40 @@ def bound_research(messages, evidence, *, measure, budget):
         group = messages[start + 1:end]
         if not group or any(m.get("name") not in _REPLAYABLE for m in group):
             continue
-        for message in group:
-            try:
-                result = json.loads(message["content"])
-            except (ValueError, TypeError):
-                result = {}
-            if isinstance(result, dict):
-                summary = result.get("search_summary")
-                items = result.get("items") or []
-                if isinstance(summary, dict) and summary.get("id") in evidence:
-                    items = [summary]
-                for item in items:
-                    if isinstance(item, dict) and item.get("id") in evidence:
-                        dropped_ids[item["id"]] = evidence[item["id"]]
+        try:
+            results = [json.loads(m["content"]) for m in group]
+        except (ValueError, TypeError):
+            continue
+        if any(not isinstance(r, dict) or r.get("error") or r.get("status") not in ("ok", "partial", "empty")
+               for r in results):
+            continue
+        for message, result in zip(group, results):
+            summary = result.get("search_summary")
+            items = result.get("items") or []
+            if isinstance(summary, dict) and summary.get("id") in evidence:
+                items = [summary]
+            for item in items:
+                if isinstance(item, dict) and item.get("id") in evidence:
+                    key = item["id"]
+                    # One URL has a single evidence record but many distinct pages.
+                    if message["name"] == "read_web":
+                        location = item.get("excerpt_location") or item.get("location") or {}
+                        dropped_ids[key, location.get("start")] = {**item, "location": location}
+                    else:
+                        dropped_ids[key, None] = evidence[key]
         removed.update(range(start, end))
         size -= measure(messages[start:end])
     messages[:] = [m for i, m in enumerate(messages) if i not in removed]
     label = "已读来源摘记，仅作证据线索，可按 ID 回读："
     remaining = budget - size - len(label) - 2
     notes = []
-    for key in reversed(dropped_ids):
-        item = dropped_ids[key]
+    for (key, start), item in reversed(dropped_ids.items()):
         excerpt = item.get("excerpt")
         if not excerpt or remaining <= 0:
             continue
         brief = {"id": key, "excerpt": excerpt[:350], "source_ids": item.get("source_ids", [])}
+        if start is not None:
+            brief["location"] = item["location"]
         cost = len(_encode(brief)) + 1
         if cost <= remaining:
             notes.append(brief)
