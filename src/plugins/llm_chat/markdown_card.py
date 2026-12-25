@@ -274,4 +274,4 @@ def render_markdown_card(text: str) -> bytes:
             band.paint(image, draw, y)
             y += band.height
         y += _PANEL_BOTTOM
-    return card_png(image.convert("RGB"))
+    return card_png(image.convert("RGB"), text=text)

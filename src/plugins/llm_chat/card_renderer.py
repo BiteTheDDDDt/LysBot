@@ -143,13 +143,23 @@ def render_document(document: CardDocument) -> Image.Image:
         draw.text((SVG_WIDTH - SVG_HORIZONTAL_PADDING - width, y), text,
                   font=_get_font(18), fill=TEXT_MUTED)
         y += 26
-    return image.convert("RGB")
+    rendered = image.convert("RGB")
+    # Only text that actually made it onto this page. No metadata is embedded in the PNG.
+    visible = [*labels, *titles, *subtitles, *activity]
+    for _, headings, body, meta, *_ in prepared:
+        visible.extend((*headings, *body, *meta))
+    rendered.info["card_text"] = "\n".join(visible + footer)
+    return rendered
 
 
-def card_png(image: Image.Image) -> bytes:
+def card_png(image: Image.Image, *, text: str = "") -> bytes:
+    from .sent_cards import rendered
+
     output = BytesIO()
     image.save(output, format="PNG", optimize=True)
-    return output.getvalue()
+    png = output.getvalue()
+    rendered(png, text or image.info.get("card_text") or "我发的卡片")
+    return png
 
 
 def render_command_card(title: str, text: str, *, page: int = 1, more: str = "") -> bytes | None:

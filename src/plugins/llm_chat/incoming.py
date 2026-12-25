@@ -55,6 +55,7 @@ class ResolvedIncomingMessage:
 class _ExpansionBudget:
     group_id: Optional[int] = None
     self_id: str = ""
+    session_id: str = ""
     mention_calls_left: int = 2
     known_names: dict[str, str] = field(default_factory=dict)
     unavailable_images: bool = False
@@ -353,6 +354,26 @@ async def _render_forward_payload(
     return "\n".join(lines), image_urls
 
 
+async def _quoted_message(info, budget, fallback_id=None):
+    """Replace only the confirmed card image. A nested reply can contain unrelated images."""
+    message = object_value(info, "message", None)
+    sender = object_value(info, "sender", {}) or {}
+    if str(object_value(sender, "user_id", "")) not in _message_bot_ids(budget):
+        return message
+    try:
+        mid = int(object_value(info, "message_id", None) or fallback_id)
+    except (ValueError, TypeError):
+        return message
+    segments = as_segment_list(message)
+    images = [i for i, seg in enumerate(segments) if segment_type_and_data(seg)[0] == "image"]
+    if mid and len(images) == 1:
+        from .sent_cards import by_receipt
+        if card := await by_receipt(budget.session_id, mid):
+            segments[images[0]] = {"type": "text", "data": {"text": f"\n[我发的卡片]\n{card}\n"}}
+            return segments
+    return message
+
+
 async def _render_message_value(
     bot: Bot,
     message: Any,
@@ -419,7 +440,7 @@ async def _render_message_value(
                 )
                 quoted, nested_images = await _render_message_value(
                     bot,
-                    object_value(info, "message", None),
+                    await _quoted_message(info, budget, reply_id),
                     budget,
                     depth=depth + 1,
                 )
@@ -521,7 +542,7 @@ async def _resolve_reply_context(
     name = _sender_label(sender, event)
     quoted, image_urls = await _render_message_value(
         bot,
-        object_value(reply_info, "message", None),
+        await _quoted_message(reply_info, budget, reply_id),
         budget,
         depth=0,
     )
@@ -612,7 +633,10 @@ async def resolve_incoming_message(
     if isinstance(cached, ResolvedIncomingMessage):
         return cached
 
-    budget = _ExpansionBudget(group_id=getattr(event, "group_id", None), self_id=str(event.self_id))
+    from .conversation import session_key
+    group = getattr(event, "group_id", None)
+    budget = _ExpansionBudget(group_id=group, self_id=str(event.self_id),
+                              session_id=session_key(getattr(event, "user_id", 0), group))
     _remember_sender(getattr(event, "sender", {}), budget, cache=True)
     reply_block, reply_images, reply_info = await _resolve_reply_context(bot, event, budget)
     forward_blocks, forward_images = await _resolve_forward_contexts(

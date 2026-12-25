@@ -514,6 +514,11 @@ class ModelManager:
         caller: str,
         background: bool = False,
     ) -> dict:
+        from .sent_cards import by_image
+
+        sid = session_id or current_session_id.get() or "_unknown_"
+        if card := by_image(sid, image_base64):
+            return {"description": f"我发过的卡片：{card}", "is_meme": False, "topic": None}
         slots = self._vision_limiter()
         compact = background and vision_cache.compact_preview(image_base64)
         if self._vision_cache_limit() <= 0:
@@ -527,7 +532,6 @@ class ModelManager:
             finally:
                 slots.background.discard(task)
 
-        sid = session_id or current_session_id.get() or "_unknown_"
         durable = sid.startswith("group_") and sid[6:].isdecimal()
         full_key = key = vision_cache.cache_key(image_base64, sid)
         if compact and key not in self._vision_pending and not self._get_cached_vision_analysis(key):

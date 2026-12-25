@@ -265,4 +265,13 @@ def render_status_card(data) -> bytes:
         _path(image, data, top)
     _draw_translucent_panel(image, (28, table, 1052, height - 28), accent=(102, 109, 168))
     _routes(image, data, table)
-    return card_png(image.convert("RGB"))
+    accounts = "，".join(f"尾号{row['suffix']} {STATUS.get(row['status'], '未知')}" for row in data["accounts"])
+    lines = ["运行状态卡（发送时）", accounts]
+    if path := data["path"]:
+        lines.append("最近成功链路 " + " → ".join(_model(stage["spec"])[0] for stage in path["stages"]))
+    for route in data["routes"]:
+        if success := route["success"]:
+            model, provider = _model(success["spec"])
+            lines.append(f"{route['label']}最近成功 {model} · {provider} · "
+                         + _slot(success["attempt"], success.get("global_slot", 0)))
+    return card_png(image.convert("RGB"), text="\n".join(lines))

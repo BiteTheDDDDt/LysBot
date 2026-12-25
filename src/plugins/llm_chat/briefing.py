@@ -512,8 +512,12 @@ def render_briefing_image(card_data: dict, group_name: str, group_id: int, date_
                    activity_text=activity_text, portrait=portrait, member_portraits=member_portraits)
     if days := card_data.get("activity_days"):
         with render_activity_chart(days, avatars or {}) as chart:
-            return render_card("briefing", card_data, activity_chart=chart, **context)
-    return render_card("briefing", card_data, **context)
+            image = render_card("briefing", card_data, activity_chart=chart, **context)
+    else:
+        image = render_card("briefing", card_data, **context)
+    # The chart and member panels can be images with no text in the layout.
+    image.info["card_text"] = build_briefing_text(card_data)
+    return image
 
 
 def save_briefing_image(image: Image.Image, group_id: int) -> Path:

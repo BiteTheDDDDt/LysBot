@@ -205,6 +205,8 @@ class BriefingRenderTests(unittest.TestCase):
         )
 
         self.assertEqual(image.mode, "RGB")
+        self.assertIn("群友甲", image.info["card_text"])
+        self.assertIn("10-12 · 120 条", image.info["card_text"])
         self.assertEqual(image.width, card_renderer.SVG_WIDTH)
         self.assertGreater(image.height, 600)
 
