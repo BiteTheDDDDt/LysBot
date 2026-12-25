@@ -119,12 +119,11 @@ def get_chat_tools(required_tool: Optional[str] = None):
         fields = function["parameters"].get("properties", {})
         if name == "search_community" or (name == "search_web" and combined):
             choices = [*platforms, "web"] if combined else platforms
-            platform = {"type": "string", "enum": choices,
-                        "description": "。".join(community.SOURCE_FOCUS[p] for p in choices)}
+            # The reusable system guide already describes each configured source.
+            platform = {"type": "string", "enum": choices}
             if combined:
                 function["description"] = (
-                    "公开检索。按问题选最合适的来源，每个独立需求搜一次。社区用发帖短语，"
-                    "只传 platform、query 和可选 limit（最多10）。有 expand 可用 read_community。"
+                    "社区用发帖短语，仅传 platform、query 和可选 limit（≤10）。expand 用 read_community。"
                 )
                 function["parameters"]["properties"] = {"platform": platform, **fields}
                 function["parameters"]["required"] = ["platform", "query"]
@@ -402,7 +401,7 @@ def format_meme_selection_failure() -> str:
             "用户追问失败原因时按上述实际状态说明，不能编造图库不足或假装已发送。")
 
 
-def format_planned_meme_for_prompt(planned: Optional[Dict[str, Any]]) -> str:
+def format_planned_meme_for_prompt(planned: Optional[Dict[str, Any]], *, planning=False) -> str:
     if not planned:
         return ""
     topic = planned.get("topic") or "?"
@@ -414,6 +413,8 @@ def format_planned_meme_for_prompt(planned: Optional[Dict[str, Any]]) -> str:
         parts.append(f"内容={description}")
     if reason:
         parts.append(f"原因={reason}")
+    if planning:
+        return "预选表情包，尚未发送：" + "，".join(parts)
     return (
         "【本轮预选表情包-内部参考】\n"
         + "，".join(parts)

@@ -60,7 +60,7 @@ class DecisionIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.chat.assert_not_awaited()
         self.advance.assert_awaited_once_with("group_7", 41)
 
-    async def test_text_decisions_only_authorize_an_optional_planning_turn(self):
+    async def test_only_a_pure_reaction_can_skip_execution_planning(self):
         from src.plugins.llm_chat.reply_policy import select_reply_policy
 
         for choice, mode in (("tiny", "tiny"), ("reply", "sentence")):
@@ -73,6 +73,10 @@ class DecisionIntegrationTests(unittest.IsolatedAsyncioTestCase):
             policy = select_reply_policy(scene="proactive", decision=decision)
             self.assertTrue(policy.optional_participation)
             self.assertEqual(policy.tiny, choice == "tiny")
+            if choice == "tiny":
+                self.assertEqual(policy.social_reply.stage, {"spec": "openai:gpt-6-luna", "attempt": 0})
+            else:
+                self.assertIsNone(policy.social_reply)
         self.assertEqual(self.advance.await_count, 2)
         self.chat.assert_not_awaited()
 
@@ -124,7 +128,7 @@ class DecisionIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.chat.await_args.kwargs["caller"], "planner:repeat")
         self.advance.assert_not_awaited()
 
-    async def test_direct_followup_idle_and_wait_replan_bypass_gate(self):
+    async def test_direct_incomplete_followup_idle_and_wait_replan_bypass_gate(self):
         cases = {
             "direct": {"is_direct": True},
             "private": {"session_id": "private_1", "group_id": 0, "is_direct": True},

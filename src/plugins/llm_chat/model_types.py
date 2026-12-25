@@ -61,9 +61,10 @@ class Message:
     memory_refs: Optional[List[dict]] = None
     model_spec: Optional[str] = None  # Actual text producer, not the configured role default.
     context_section: str | None = None  # Local size accounting only, never sent to the provider.
+    planning_content: str | None = None  # Alternate system instructions for execution planning only.
 
     def __post_init__(self):
-        for field in ("role", "content", "name", "images", "timestamp", "reasoning_details"):
+        for field in ("role", "content", "name", "images", "timestamp", "reasoning_details", "planning_content"):
             setattr(self, field, unicode_safe(getattr(self, field)))
 
 
@@ -103,6 +104,16 @@ class ChatResponse(str):
             except ValueError:
                 pass
         return obj
+
+
+def response_stage(result) -> dict | None:
+    """Record only the model actually used, including its fallback position."""
+    if not (spec := getattr(result, "model_spec", None)):
+        return None
+    stage = {"spec": spec, "attempt": getattr(result, "fallback_attempt", 0)}
+    if count := getattr(result, "candidate_count", None):
+        stage["count"] = count
+    return stage
 
 
 class MediaFailureResponse(ChatResponse):

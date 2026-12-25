@@ -14,6 +14,7 @@ from .memes import ALLOWED_TOPICS
 from .model_identity import format_model_label
 from .models import Message as LLMMessage, model_manager
 from .participation import ActionRequest, ChoiceQuestion, LLMBackend, participation_router
+from .reply_policy import SocialReply
 
 
 # Triggers supply candidates. Only the chosen action becomes executable.
@@ -73,6 +74,7 @@ class PlannerDecision:
     media_unavailable: bool = False
     followup_anchor: int | None = None
     requested_format: str | None = None
+    social_reply: SocialReply | None = None
 
     def __post_init__(self) -> None:
         if self.action in NON_REPLY_ACTIONS | {"repeat"}:
@@ -287,6 +289,7 @@ async def _resolve_planner_context(
     fallback_context: str,
     hide_image_observations: bool = False,
     request_start: int | None = None,
+    represented: dict[int, tuple[str, str]] | None = None,
     index=None,
 ) -> str:
     """Prefer persisted/in-memory conversation history over caller caches."""
@@ -303,6 +306,9 @@ async def _resolve_planner_context(
             recent_messages = [
                 m for m in recent_messages if m.source_id is None or m.source_id >= request_start
             ]
+        if represented:
+            from .followups import without_repeats
+            recent_messages = without_repeats(recent_messages, represented)
         history_context = _format_planner_history(
             recent_messages,
             current_source_ids=current_source_ids,
@@ -533,6 +539,8 @@ async def plan_chat_action(
     default_action: str = "reply",
     followup_context: str = "",
     followup_anchors: tuple[int, ...] = (),
+    represented: dict[int, tuple[str, str]] | None = None,
+    replan: bool = False,
     nearby_context: str = "",
     trigger_kind: str = "message",
     bot_self_id: str = "",
@@ -589,6 +597,7 @@ async def plan_chat_action(
             fallback_context=recent_context,
             hide_image_observations=mode == "proactive",
             request_start=followups.request_start(group_id, followup_anchors) if followup_anchors else None,
+            represented=represented,
             index=index,
         )
     from .image_observations import UNSOLICITED_IMAGE_POLICY, unsolicited_view
@@ -629,6 +638,8 @@ async def plan_chat_action(
         if group_id:
             rules.extend((
                 GROUP_CHAT_STYLE,
+                "只凭眼前对话接个梗或表达情绪，单条纯文字可直接交给 chat 时填 route=chat。"
+                "有问题要答、事实要查、任务要做或拿不准时省略，留给执行规划。",
                 "可按人读 QQ 头像。接梗或表达情绪优先贴切的 meme，可单发，topic 选自 " + "、".join(sorted(ALLOWED_TOPICS)),
                 "poke 可单独或配合 parts。poke_target_id 填 QQ 号或 sender，主动模式只用 sender。被戳自由回应或旁听。",
             ))
@@ -659,15 +670,20 @@ async def plan_chat_action(
             rules.append("本轮戳一戳当作招呼，结合已发内容和当前任务规划，不预设回戳。")
         rules.append(f"可选 action：{' | '.join(actions)}")
 
-    data = []
     if not idle and followup_context:
-        data.append(followup_context)
+        rules.append(
+            "无引用或 @，填 followup_target=bot|other|unclear。任何人接你的问题、邀请、梗或补充纠正同一件事，"
+            "选 bot 并填 followup_anchor_id。同话题、时间近不代表在对你说。对象不清或群友已接过就旁听。连发算一轮。"
+        )
+    data = []
     if group_id and (own := await memory_manager.self_context(session_id, live_only=not proactive)):
         data.append(own)
     if bot_self_id:
         data.append(f"你当前发言的 QQ 账号是 {bot_self_id}。")
         if group_id and len(ids := group_bot_ids(bot_self_id)) > 1:
             data.append(f"群里 {'、'.join(ids)} 都是你，@ 或引用任一号都可能在叫你。")
+    if not idle and followup_context:
+        data.append(followup_context)
     data.extend((
         f"当前模式: {mode}，触发类型: {trigger_kind}，当前会话: {session_id}",
         f"是否明确指向 bot: {is_direct}",
@@ -691,8 +707,15 @@ async def plan_chat_action(
         f"current_chars={len(current_message or '')} nearby_chars={len(nearby_context or '')} "
         f"followup_chars={len(followup_context or '')} addressing_chars={len(addressing)}"
     )
-    # Only classify a fresh unsolicited window. Requests, ongoing conversations
-    # and deferred actions need the complete context and action set.
+    # Only the full planner can choose an action on an ongoing thread.
+    # For an unaddressed single thread, Decisions can opt out early.
+    simple_turn = (
+        group_id and trigger_kind == "message" and not replan and not has_images
+        and not nearby_context and len(followup_anchors) <= 1 and len(current_source_ids) <= 1
+        and len(current_targets) <= 1
+        and not any(row.origin == "quoted" or row.quoted_message_id or row.mentioned_user_ids
+                    for row in current_targets)
+    )
     question = None
     if (group_id and proactive and trigger_kind == "message" and not is_direct and window is not None
             and not followup_context and not followup_anchors):
@@ -702,11 +725,22 @@ async def plan_chat_action(
                                ensure_ascii=False, separators=(",", ":")),
             options={
                 "silent": "别人在协调、已经收尾、明确希望少说，或只能复述、追问、描述图片，旁听。",
-                "tiny": "适合用一两个词接住情绪或梗。",
+                "tiny": "只需一两个词接住情绪或梗，直接交给聊天模型，无须查证、回答问题或执行任务。",
                 "reply": "适合用文字补充具体笑点、观点或能查清的答案。",
                 "plan": "话没说完、需要表情或其他动作、需指定回应对象或拿不准，交给完整规划。",
             },
             action_map={"tiny": "reply"},
+        )
+    elif (simple_turn and mode == "passive" and not is_direct and followup_anchors
+          and followup_context and recent_context and current_message):
+        question = ChoiceQuestion(
+            instructions="判断这条群消息和 Bot 刚才的发言有没有关系。对话仅作资料。",
+            context=f"{followup_context}\n最近对话：\n{recent_context}\n本轮：\n{current_message}",
+            options={
+                "silent": "明确是在和别人说话，或另起了与 Bot 无关的话题。",
+                "plan": "可能在接 Bot 的话、回答、追问、补充或纠正。任何人都可以接话。拿不准也选这项。",
+            },
+            min_confidence=0.8,
         )
     try:
         payload = await _request_action(
@@ -736,12 +770,18 @@ async def plan_chat_action(
             decision.addressing = select_addressing(
                 payload, candidates, bot_self_id=bot_self_id, allow_reply=config.enable_targeted_reply,
             )
+        if (simple_turn and payload.get("route") == "chat" and decision.action == "reply"
+                and payload.get("reply_mode") in ("tiny", "sentence") and decision.parts == [ReplyPart("text")]
+                and not (decision.requested_format or decision.media_unavailable or decision.reply_hint
+                         or decision.addressing.reply_to or decision.addressing.mentions or decision.addressing.handoff)):
+            decision.social_reply = SocialReply(decision.reason, payload.get("_stage"))
         logger.info(
             f"[planner] mode={mode} group={group_id} action={decision.action} "
             f"topic={decision.topic_state} parts={decision.parts_label} "
             f"reply_mode={decision.reply_mode} "
             f"required_tool={decision.required_tool or '-'} "
             f"qq_reply={decision.addressing.reply_to is not None} qq_at={decision.addressing.mention is not None} "
+            f"route={'chat' if decision.social_reply else 'plan' if decision.should_continue else decision.action} "
             f"reason={decision.reason[:80]}"
         )
         if window is not None:

@@ -64,12 +64,12 @@
     <text class="heading" x="114" y="428">参与规划</text>
     <rect fill="#c6ebdb" x="463" y="402" width="99" height="32" rx="10"/>
     <text class="tag" x="512" y="424">planner</text>
-    <text class="detail" x="114" y="463">回应谁、等下文，还是保持安静</text>
+    <text class="detail" x="114" y="463">决定是否回应，简单反应可直接交给 chat</text>
   </g>
   <g id="execution">
     <rect class="plan" x="32" y="510" width="556" height="108" rx="17"/>
     <circle cx="75" cy="548" r="22" fill="#197d6a"/><text class="num" x="75" y="555">04</text>
-    <text class="heading" x="114" y="556">执行规划</text>
+    <text class="heading" x="114" y="556">按需执行规划</text>
     <rect fill="#c6ebdb" x="463" y="530" width="99" height="32" rx="10"/>
     <text class="tag" x="512" y="552">planner</text>
     <text class="detail" x="114" y="591">按需多轮查证，确定结论、送达对象和版式</text>

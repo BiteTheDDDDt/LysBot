@@ -49,8 +49,7 @@ class CommunitySearchTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("platform", params["required"])
                     self.assertEqual(platform["enum"], community.platforms() + (["web"] if web else []))
                     for name in platform["enum"]:
-                        self.assertIn(community.SOURCE_FOCUS[name], platform["description"])
-                        self.assertIn(community.SOURCE_FOCUS[name], guide)
+                        self.assertEqual((guide + str(schemas)).count(community.SOURCE_FOCUS[name]), 1)
                 for label, topic, enabled in (("小红书", "非官方传闻", xhs), ("知乎", "时政", zhihu)):
                     self.assertEqual(label in guide, enabled)
                     self.assertEqual(topic in guide, enabled)

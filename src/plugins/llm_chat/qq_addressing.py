@@ -97,10 +97,7 @@ class QQAddressing:
                 **({"handoff_user_ids": list(self.handoff)} if self.handoff else {})}
 
     def system_hint(self) -> str:
-        return ("【参与规划的暂定送达】\n" + json.dumps(self.as_payload(), ensure_ascii=False)
-                + "\n audience_user_ids 是正文主要对谁说，空列表表示面向当前话题或群体。"
-                "引用用于承接原话，@用于叫到人，两者不等于正文的全部受众。"
-                "把任务交给某人时直接对他说；评论某人时可以说他。程序添加引用和@，正文无需拼QQ标签。")
+        return "暂定送达（空受众面向群体）\n" + json.dumps(self.as_payload(), separators=(",", ":"))
 
     def mention_slots(self) -> dict[str, int]:
         return {f"⟦at{index}⟧": user_id for index, user_id in enumerate(self.mentions, 1)}

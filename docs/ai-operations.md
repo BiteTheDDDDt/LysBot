@@ -148,6 +148,8 @@ docker compose exec bot python scripts/token_usage.py --since 2026-10-20T12:00:0
 
 按 `llm_usage.caller` 区分参与判断和执行规划（如 `chat:reply:plan`）。参与判断分为群聊明确请求 `planner:passive:direct`、隐式接话 `planner:passive:followup`、私聊 `planner:passive:private` 和主动参与 `planner:proactive`。旧记录的被动判断统一为 `planner:passive`。日志 `[planner] input` 按规则、历史、当前消息、同批消息、接话和送达候选记录字符数。一次执行可能经历多次模型请求。该行已经累计本次模型尝试的多步用量，不要再叠加分步数据。
 
+评估接话开销时合计 `planner:passive:followup:decision` 和 `planner:passive:followup` 的用量。前者是可选的预判，后者是完整参与判断。`[planner] input` 显示完整候选提示的长度，分类器只取其中部分信息。轻量文字反应记为 `chat:reply:social` 或 `proactive:speak:social`，该轮没有额外的 `:plan`，实际参与模型和聊天模型仍随投递记录保存。
+
 `agent_runs.state_json.tool_metrics` 按次记录实际执行的只读工具、状态、错误码和耗时。搜索和社区展开按 `platform` 区分实际来源。模型看到的 `search_web` 可以选择社区，统计时应查看工具记录中的实际平台。总耗时 `elapsed_ms` 已含工具排队 `queue_ms`。社区请求实际发起后才有 `request_ms`。排队超时也会记入工具结果。取得槽位时返还排队占用的请求时间，仍为最终回复保留时间。小红书浏览器继续串行访问。
 
 同一任务的 `turn_timing` 记录会话锁等待 `queue_ms`、含检索与工具的规划耗时 `plan_ms`、聊天成文耗时 `render_ms`。不要再把工具耗时加到规划时间上。消息聚合、参与判断和最终 QQ 投递另计。整轮超时在 `api_errors` 中记录 `turn_timeout` 及当时的阶段，供后续请求参考。多轮检索有可报告的发现或错误且已过间隔时，规划器可调用 `report_progress`，后续独立查询仍可并行。

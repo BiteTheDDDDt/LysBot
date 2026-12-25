@@ -390,6 +390,7 @@ class ProactiveManager:
                 current_message=message,
                 recent_context=recent_context,
                 mode="proactive",
+                replan=_deferred,
                 unread_through=None if _deferred else source_id,
                 bot_self_id=str(bot.self_id),
                 is_direct=False,
@@ -519,9 +520,11 @@ class ProactiveManager:
                             if message_id is not None:
                                 sent_ids.append(message_id)
                             anchor_text = anchor_text or ("【我发了一张表情包】" + (sent_turn.sent_meme.get("description") or ""))
-                        followups.answered(group_id, anchor_text, direct=True, source_ids=trace.source_ids,
-                                           requested_image_from=requested_image_from if sent_turn.sent_texts and sent_turn.all_text_sent else None,
-                                           closed=planner_decision.action == "close", message_ids=sent_ids)
+                        anchor_window = followups.answered(
+                            group_id, anchor_text, direct=True, source_ids=trace.source_ids,
+                            requested_image_from=requested_image_from if sent_turn.sent_texts and sent_turn.all_text_sent else None,
+                            closed=planner_decision.action == "close", message_ids=sent_ids,
+                        )
                         self.set_cooldown(group_id)
 
                         # 记录到历史
@@ -529,11 +532,13 @@ class ProactiveManager:
                         history_text = "\n".join(
                             part for part in [meme_memory, sent_turn.text_for_memory] if part
                         )
-                        await memory_manager.add_message(
+                        stored = await memory_manager.add_message(
                             0, "assistant", history_text, group_id,
                             model_spec=getattr(response, "model_spec", None) if sent_turn.text_for_memory else None,
                             interaction=trace.reply_interaction(media=bool(sent_turn.sent_meme)),
                         )
+                        if anchor_window:
+                            anchor_window.answer_source_id = getattr(stored, "source_id", None)
                         return True
                     trace.finish("failed", run_id=run_id)
                     return poke_sent

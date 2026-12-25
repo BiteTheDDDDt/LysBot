@@ -3,13 +3,16 @@ import json
 from typing import Any, Dict, List, Optional
 from dataclasses import replace
 
-from .config import PERSONA_PROMPT, config
+from .config import PERSONA_PROMPT, PLANNER_PERSONA, config
 from .conversation_style import GROUP_CHAT_STYLE
 from .memory import memory_manager
 from .model_types import Message as LLMMessage
 from .planner import PlannerDecision
 from .reply_policy import ReplyPolicy, SHORT_REPLY, constrain_plan
-from .tools import format_planned_meme_for_prompt, format_sent_meme_for_prompt, format_meme_selection_failure
+from .tools import (
+    format_planned_meme_for_prompt, format_sent_meme_for_prompt, format_meme_selection_failure,
+    format_sent_meme_for_memory,
+)
 
 
 def history_prefix(msg: LLMMessage) -> str:
@@ -50,6 +53,35 @@ def bound_context(messages: List[LLMMessage]) -> List[LLMMessage]:
     return [first, *reversed(middle), last]
 
 
+def turn_system(policy: ReplyPolicy, *, group=False, extra_system="", decision=None, planned_meme=None, sent_meme=None):
+    """Share identity and turn facts, keeping final prose instructions out of planning."""
+    chat = [policy.system_hint(), PERSONA_PROMPT.strip()]
+    plan = [PLANNER_PERSONA]
+    if group:
+        chat.append(GROUP_CHAT_STYLE)
+    if extra_system:
+        chat.append(extra_system.strip())
+        plan.append(extra_system.strip())
+    if decision:
+        chat.append(decision.system_hint(include_reasoning=False))
+        plan.append(f"暂定动作 {decision.action}，顺序 {decision.parts_label}。")
+        if decision.media_unavailable:
+            plan.append("请求的媒体能力未配置，交接给文字回复。")
+        if decision.action == "poke":
+            plan.append(f"已尝试戳一戳 {decision.poke_target_id or 'sender'}。")
+    if sent_meme:
+        chat.append(format_sent_meme_for_prompt(sent_meme))
+        plan.append(format_sent_meme_for_memory(sent_meme))
+    if planned_meme:
+        chat.append(format_planned_meme_for_prompt(planned_meme))
+        plan.append(format_planned_meme_for_prompt(planned_meme, planning=True))
+    elif decision and decision.meme_part:
+        failure = format_meme_selection_failure()
+        chat.append(failure)
+        plan.append(failure)
+    return LLMMessage("system", "\n\n".join(chat), planning_content="\n".join(plan))
+
+
 async def build_context_messages(
     *,
     history: List[LLMMessage],
@@ -68,30 +100,9 @@ async def build_context_messages(
     reply_policy: ReplyPolicy = SHORT_REPLY,
 ) -> List[LLMMessage]:
     """Build the full message list used by chat generation."""
-    system_parts = [reply_policy.system_hint(), PERSONA_PROMPT.strip()]
-    if group_id:
-        system_parts.append(GROUP_CHAT_STYLE)
-
-    if extra_system:
-        system_parts.append(extra_system.strip())
-
-    if planner_decision:
-        planner_decision = constrain_plan(planner_decision, reply_policy)
-        system_parts.append(planner_decision.system_hint(include_reasoning=False))
-
-    sent_meme_hint = format_sent_meme_for_prompt(sent_meme)
-    if sent_meme_hint:
-        system_parts.append(sent_meme_hint)
-
-    planned_meme_hint = format_planned_meme_for_prompt(planned_meme)
-    if planned_meme_hint:
-        system_parts.append(planned_meme_hint)
-    elif planner_decision and planner_decision.meme_part:
-        system_parts.append(format_meme_selection_failure())
-
-    messages: List[LLMMessage] = [
-        LLMMessage(role="system", content="\n\n".join(part for part in system_parts if part))
-    ]
+    planner_decision = constrain_plan(planner_decision, reply_policy)
+    messages = [turn_system(reply_policy, group=bool(group_id), extra_system=extra_system,
+                            decision=planner_decision, planned_meme=planned_meme, sent_meme=sent_meme)]
 
     references = [("最近群聊", recent_context), ("规划思考", think_context)]
     if planner_decision:

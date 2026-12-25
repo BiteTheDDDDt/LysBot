@@ -162,8 +162,8 @@ RECALL_HISTORY_TOOL = {
     "type": "function",
     "function": {
         "name": "recall_history",
-        "description": "默认 hybrid、any、relevance、8 条。keyword 查原话，semantic 近义，timeline/aggregate 可省 query。"
-        "author_ids 发言人，subject_ids 事实所属人，sender_names 模糊查名。时间用 24h、7d 或 ISO，媒体须指定。",
+        "description": "默认 hybrid/any/relevance/8。keyword 原话，semantic 近义，timeline/aggregate 可省 query。"
+        "author_ids 发言人，subject_ids 事实所属，sender_names 模糊。24h/7d/ISO，媒体须指定。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -197,7 +197,7 @@ READ_HISTORY_TOOL = {
     "type": "function",
     "function": {
         "name": "read_history",
-        "description": "读原文、来源及互动（@、引用、决策、投递）。传完整 source_id，anchor_id 展开前后文。",
+        "description": "完整 source_id 回读原文、来源、@、引用、决策和投递，anchor_id 展开前后文。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -272,8 +272,8 @@ MEMORY_TOOLS = [
         "type": "function",
         "function": {
             "name": "revise_memory",
-            "description": "按本人或管理员请求纠正记忆。preview 指定 important_info 引用和改动，展示差异和 confirm_text。用户发口令后方可 apply。"
-            "undo 需操作 ID 和撤销口令。转述不算本人确认。",
+            "description": "本人或管理员纠错。preview 指定 important_info 引用和改动，展示差异和 confirm_text。用户亲发口令才 apply。"
+            "undo 需操作 ID 和撤销口令。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -339,7 +339,7 @@ GROUP_FACTS_TOOL = {
     "type": "function",
     "function": {
         "name": "get_group_facts",
-        "description": "实时群资料。leadership 查群主和管理，members 搜名片、昵称、QQ 或角色。next_offset 翻页。"
+        "description": "leadership 查群主和管理，members 搜名片、昵称、QQ 或角色，next_offset 翻页。"
         "member/avatar 填 user_id。含禁言状态，include_avatar 取头像，describe 识别。",
         "parameters": {"type": "object", "properties": {
             "scope": {"type": "string", "enum": ["group", "members", "notices", "bot", "leadership", "member", "avatar"]},
@@ -384,7 +384,6 @@ CAPABILITIES = {
     for cap in (
         Capability(SEARCH_COMMUNITY_TOOL, read_only=True, agentic_only=True),
         Capability(SEARCH_WEB_TOOL, read_only=True),
-        Capability(READ_COMMUNITY_TOOL, read_only=True, agentic_only=True),
         Capability(FACT_CHECK_TOOL, read_only=True, memory_scoped=True),
         Capability(DAILY_LUCK_TOOL, read_only=True),
         Capability(RECALL_HISTORY_TOOL, read_only=True, memory_scoped=True),
@@ -397,6 +396,7 @@ CAPABILITIES = {
         Capability(GROUP_FACTS_TOOL, read_only=True),
         Capability(POKE_TOOL),
         Capability(MEMORY_TOOLS[1], agentic_only=True),
+        Capability(READ_COMMUNITY_TOOL, read_only=True, agentic_only=True),
         Capability(PROGRESS_TOOL, runner_managed=True),
         Capability(READ_WEB_TOOL, read_only=True, agentic_only=True),
         Capability(_image_lookup_tool("search_web_images", "搜公开图片，返回标题和 ID。只填公开对象和画面特征。", "query"), read_only=True),

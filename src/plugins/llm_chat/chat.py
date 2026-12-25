@@ -58,6 +58,7 @@ async def _send_request_notice(bot, event, group_id, text, *, requests_image=Fal
             from . import followups
             message_id = _get_event_message_id(receipt)
             followups.answered(group_id, text, direct=True, requested_image_from=event.user_id,
+                               source_ids=_current_source_ids([event]),
                                message_ids=(message_id,) if message_id is not None else ())
         return _get_event_message_id(receipt)
     except Exception as error:
@@ -239,7 +240,7 @@ async def _resume_after_planner_wait(
                 REPLY_JUDGE_WINDOW_SECONDS,
             )
             direct, elsewhere = _group_message_direction(event, event.get_plaintext())
-            anchors, followup_context = _followup_inputs(group_id, [event]) if not direct else ((), "")
+            anchors, followup_context, represented = _followup_inputs(group_id, [event]) if not direct else ((), "", {})
             if not direct and (elsewhere or not anchors):
                 await _skip_group_events(group_id, [event], "等待期间接话窗口已结束或另有对象")
                 return
@@ -255,6 +256,7 @@ async def _resume_after_planner_wait(
                 is_direct=direct,
                 followup_context=followup_context,
                 followup_anchors=anchors,
+                represented=represented, replan=True,
                 current_source_ids=_current_source_ids([event]),
                 has_images=bool(images_base64),
                 faces=faces,
@@ -562,20 +564,27 @@ async def _finish_response_turn(bot, event, user_id, group_id, *, direct, respon
     if not sent_turn.sent_anything:
         return
     try:
+        window = None
         if group_id:
             meme_id = _get_event_message_id(sent_turn.sent_meme)
             if meme_id is not None:
                 sent_ids.append(meme_id)
             anchor = sent_turn.text_for_memory or ("【我发了一张表情包】" + (sent_turn.sent_meme.get("description") or ""))
             from . import followups
-            followups.answered(group_id, anchor, direct=direct, closed=closed, anchor_id=anchor_id, message_ids=sent_ids,
-                               source_ids=trace.source_ids,
-                               requested_image_from=getattr(run, "requested_image_from", None)
-                               if sent_turn.sent_texts and sent_turn.all_text_sent else None)
+            window = followups.answered(
+                group_id, anchor, direct=direct, closed=closed, anchor_id=anchor_id, message_ids=sent_ids,
+                source_ids=trace.source_ids,
+                requested_image_from=getattr(run, "requested_image_from", None)
+                if sent_turn.sent_texts and sent_turn.all_text_sent else None,
+            )
         history_text = _build_assistant_history_text(sent_turn.text_for_memory, sent_turn.sent_meme)
-        await memory_manager.add_message(0 if group_id else user_id, "assistant", history_text, group_id,
-                                         model_spec=model_spec if sent_turn.text_for_memory else None,
-                                         interaction=trace.reply_interaction(media=bool(sent_turn.sent_meme)))
+        stored = await memory_manager.add_message(
+            0 if group_id else user_id, "assistant", history_text, group_id,
+            model_spec=model_spec if sent_turn.text_for_memory else None,
+            interaction=trace.reply_interaction(media=bool(sent_turn.sent_meme)),
+        )
+        if window:
+            window.answer_source_id = getattr(stored, "source_id", None)
     except Exception as error:
         logger.error(f"回复已发送，后续记忆记录失败: {error}")
 
@@ -891,6 +900,7 @@ async def _record_group_message(bot: Bot, event: GroupMessageEvent):
     # A proactive reply to this event must not make the same event its own followup.
     from . import followups
     event._llm_followup_snapshot = followups.snapshot(group_id)
+    event._llm_followup_sources = followups.answer_sources(group_id)
     requested_images = followups.snapshot(group_id, requested_image_from=user_id)
     event._llm_received_at = asyncio.get_running_loop().time()
 
@@ -1172,9 +1182,11 @@ def _event_followups(event):
 def _followup_inputs(group_id, events):
     from . import followups
     records = {}
+    sources = {}
     for event in events:
         message_id = _get_event_message_id(event)
         for key, text in _event_followups(event).items():
+            sources[key, text] = getattr(event, "_llm_followup_sources", {}).get(key)
             record = records.setdefault((key, text), {
                 "followup_anchor_id": key, "text": text, "candidate_message_ids": [],
             })
@@ -1189,10 +1201,25 @@ def _followup_inputs(group_id, events):
             break
         selected.append(record)
     anchors = tuple(dict.fromkeys(record["followup_anchor_id"] for record in selected))
-    return anchors, followups.context(group_id, selected)
+    represented = {}
+    for record in selected:
+        key, text = record["followup_anchor_id"], record["text"]
+        if (source := sources[key, text]) is not None:
+            represented[source] = (text, f"[接话#{key}]")
+    return anchors, followups.context(group_id, selected), represented
 
 
-def _format_nearby_context(pending, directed, collected_until) -> str:
+def _selected_followup(events, decision):
+    key = decision.followup_anchor if decision else None
+    if key is not None:
+        for event in events:
+            if text := _event_followups(event).get(key):
+                source = getattr(event, "_llm_followup_sources", {}).get(key)
+                return f"本轮接的是这条 Bot 发言：{text}", {source: (text, "[接话原句]")} if source is not None else {}
+    return "", {}
+
+
+def _format_nearby_context(pending, directed, collected_until):
     known = {_get_event_message_id(pm.event) for pm in directed}
     arrived_at = [value for pm in directed
                   if (value := getattr(pm.event, "_llm_received_at", None)) is not None]
@@ -1201,29 +1228,34 @@ def _format_nearby_context(pending, directed, collected_until) -> str:
         group_id = directed[0].event.group_id
         for row in proactive_manager.get_nearby_unaddressed(group_id, min(arrived_at), collected_until):
             if row.message_id not in known:
-                nearby[row.message_id] = {"message_id": row.message_id, "user_id": row.user_id,
-                                          "name": row.sender_name, "text": row.content}
+                nearby[row.message_id] = (getattr(row, "source_id", None), {
+                    "message_id": row.message_id, "user_id": row.user_id, "name": row.sender_name, "text": row.content,
+                })
     for pm in pending:
         targets_bot, elsewhere = _group_message_direction(pm.event, current_request_text(pm.event, pm.message))
         if not targets_bot and not elsewhere and not getattr(pm.event, "_llm_image_followups", None):
             message_id = _get_event_message_id(pm.event)
-            nearby[message_id if message_id is not None else id(pm.event)] = {
-                "message_id": message_id, "user_id": pm.user_id, "name": pm.sender_name, "text": pm.message,
-            }
+            nearby[message_id if message_id is not None else id(pm.event)] = (
+                getattr(pm.event, "_llm_memory_source_id", None),
+                {"message_id": message_id, "user_id": pm.user_id, "name": pm.sender_name, "text": pm.message},
+            )
     if not nearby:
-        return ""
+        return "", {}
     budget = int(config.planner_context_max_chars)
     selected = []
-    for row in reversed(nearby.values()):
+    represented = {}
+    for source, row in reversed(nearby.values()):
         excerpt = {**row, "text": row["text"][: max(0, budget)]}
         width = len(json.dumps(excerpt, ensure_ascii=False))
         if selected and width > budget:
             continue
         selected.append(excerpt)
+        if source is not None and excerpt["text"] == row["text"]:
+            represented[source] = (row["text"], "[同批补充]")
         budget -= width
         if budget <= 0:
             break
-    return json.dumps(list(reversed(selected)), ensure_ascii=False)
+    return json.dumps(list(reversed(selected)), ensure_ascii=False), represented
 
 
 # 消息响应器
@@ -1397,7 +1429,7 @@ async def handle_single_chat(bot: Bot, event: MessageEvent, message: str,
     group_id = event.group_id if isinstance(event, GroupMessageEvent) else None
     from . import followups
     direct = not group_id or _group_message_direction(event, event.get_plaintext())[0]
-    anchors, followup_context = _followup_inputs(group_id, [event]) if not direct else ((), "")
+    anchors, followup_context, represented = _followup_inputs(group_id, [event]) if not direct else ((), "", {})
     if not direct and (not anchors or _group_message_direction(event, event.get_plaintext())[1]):
         await _skip_group_events(group_id, [event], "接话对象或上下文已变化")
         return
@@ -1411,6 +1443,7 @@ async def handle_single_chat(bot: Bot, event: MessageEvent, message: str,
             has_images=bool(images_base64), faces=faces, default_action="reply" if direct else "silent",
             followup_context=followup_context,
             followup_anchors=anchors,
+            represented=represented,
             current_source_ids=_current_source_ids([event]),
         )
         if planner_decision is None:
@@ -1584,7 +1617,8 @@ async def _do_handle_single_chat(bot: Bot, event: MessageEvent, message: str,
             history,
             [event],
         )
-    selected_text = _event_followups(event).get(planner_decision.followup_anchor) if group_id and planner_decision else None
+    from .followups import without_repeats
+    recent_context, represented = _selected_followup([event], planner_decision) if group_id else ("", {})
     messages = await build_context_messages(
         history=context_history,
         session_id=sid,
@@ -1596,9 +1630,10 @@ async def _do_handle_single_chat(bot: Bot, event: MessageEvent, message: str,
         extra_system=image_guidance,
         reply_policy=reply_policy,
         planner_decision=planner_decision,
-        recent_context=f"本轮接的是这条 Bot 发言：{selected_text}" if selected_text else "",
+        recent_context=recent_context,
         planned_meme=planned_meme,
     )
+    messages = without_repeats(messages, represented, reference=recent_context)
 
     try:
         if planned_meme and is_meme_only(planner_decision):
@@ -1638,6 +1673,7 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
     directed = [pm for pm in pending_messages if pm.directed_to_bot]
     direct = bool(directed)
     nearby_context = ""
+    represented = {}
     if direct:
         # A picture we requested is a pending answer in its own right. Keep it
         # with the sender's instructions and out of other people's tool inputs.
@@ -1655,7 +1691,7 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
             directed = requests
         # Nearby group messages can clarify the request. Keep them separate
         # from current instructions and from the event used for tool effects.
-        nearby_context = _format_nearby_context(pending_messages, directed, _collected_until)
+        nearby_context, represented = _format_nearby_context(pending_messages, directed, _collected_until)
         pending_messages = directed
     else:
         pending_messages = [pm for pm in pending_messages if _eligible_event_followup(
@@ -1669,7 +1705,9 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
     current_events = [pm.event for pm in pending_messages]
     key = (group_id, frozenset(pm.user_id for pm in pending_messages))
     current_source_ids = _current_source_ids(current_events)
-    anchors, followup_context = _followup_inputs(group_id, current_events) if not direct else ((), "")
+    anchors, followup_context = (), ""
+    if not direct:
+        anchors, followup_context, represented = _followup_inputs(group_id, current_events)
     if not direct and not anchors:
         await _skip_group_events(group_id, current_events, "接话窗口已结束")
         return
@@ -1692,6 +1730,7 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
         followup_context=followup_context,
         followup_anchors=anchors,
         nearby_context=nearby_context,
+        represented=represented, replan=bool(_wait_replans),
         current_source_ids=current_source_ids,
         has_images=any(pm.images_base64 for pm in pending_messages),
         faces=[face for pm in pending_messages for face in pm.faces], default_action="reply" if direct else "silent",
@@ -1788,7 +1827,7 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
             trace.plan(decision)
             await _do_handle_merged_chat(
                 bot, group_id, pending_messages, primary_user_id=primary_user_id,
-                nearby_context=nearby_context, trace=trace,
+                nearby_context=nearby_context, represented=represented, trace=trace,
             )
     finally:
         # 清理工具上下文
@@ -1805,6 +1844,7 @@ async def _do_handle_merged_chat(
     *,
     primary_user_id: int,
     nearby_context: str = "",
+    represented=None,
     trace=None,
 ):
     """实际处理合并后的多条消息的逻辑"""
@@ -1867,12 +1907,11 @@ async def _do_handle_merged_chat(
         history,
         [pm.event for pm in pending_messages],
     )
-    recent_context = f"本轮收集期间的未点名消息（只用于理解补充条件）：\n{nearby_context}" if nearby_context else ""
-    if planner_decision and planner_decision.followup_anchor is not None:
-        selected_text = next((text for pm in pending_messages
-                              if (text := _event_followups(pm.event).get(planner_decision.followup_anchor))), "")
-        if selected_text:
-            recent_context = f"本轮接的是这条 Bot 发言：{selected_text}"
+    from .followups import without_repeats
+    if nearby_context:
+        recent_context = f"本轮收集期间的未点名消息（只用于理解补充条件）：\n{nearby_context}"
+    else:
+        recent_context, represented = _selected_followup((pm.event for pm in pending_messages), planner_decision)
     messages = await build_context_messages(
         history=context_history,
         session_id=sid,
@@ -1886,6 +1925,7 @@ async def _do_handle_merged_chat(
         planned_meme=planned_meme,
         recent_context=recent_context,
     )
+    messages = without_repeats(messages, represented, reference=recent_context)
 
     event = pending_messages[0].event
     try:

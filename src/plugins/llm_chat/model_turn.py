@@ -14,7 +14,7 @@ from .logging_setup import general_logger
 from .response_safety import INVALID_REPLY
 from .model_types import (
     Message, ChatResponse, MediaFailureResponse, ModelTurnTimeout, current_session_id, current_user_message,
-    _add_usage,
+    _add_usage, response_stage,
 )
 
 
@@ -184,6 +184,50 @@ def render_attempt_messages(messages):
     ]
 
 
+def _social_history(background, *, handoff=False):
+    from .image_observations import unsolicited_view
+
+    recent = [m for m in background if m.role in {"user", "assistant"} and not m.is_summary and not m.is_reference][-6:]
+    if not recent:
+        return []
+    label = "最近对话，用于理解指代、语气和梗" + ("，事实依据见本轮交接" if handoff else "")
+    return [Message(role="user", is_reference=True,
+                    content=label + "。\n" +
+                            "\n".join(f"{m.role}: {unsolicited_view(m.content)[:400]}" for m in recent))]
+
+
+async def _render_social(manager, runner, instructions, background, request, *, model, caller, allow_fallback):
+    """Render a completed participation plan without a second planner or a tool catalog."""
+    from .memory import memory_manager
+
+    policy = runner.reply_policy
+    plan = policy.social_reply
+    runner.response_mode = "social"
+    runner.planning_result = plan.reason
+    runner.reply_mode = "tiny" if policy.tiny else "sentence"
+    runner.text_parts = 1
+    runner.reply_policy = replace(policy, text_parts=1)
+    prompts = list(instructions)
+    if policy.addressing and policy.addressing.audience:
+        prompts.append(Message("system", policy.addressing.rendering_hint()))
+    own = await memory_manager.self_context(runner.session_id, live_only=not runner.memory_path, query=request.content)
+    if own:
+        prompts.append(Message("user", own, is_reference=True, context_section="self"))
+    prompts.extend(_social_history(background))
+    # Keep the participation reason, thread anchors and nearby corrections as data.
+    prompts.extend(m for m in background if m.is_reference and not m.is_summary)
+    prompts.append(request)
+    await runner.validate_scope()
+    runner.render_started_at = time.monotonic()
+    result = await manager._chat_impl(
+        prompts, model=model, role="chat", caller=caller + ":social", session_id=runner.session_id,
+        allow_fallback=allow_fallback, required_tool=None, media_followup=False,
+    )
+    if plan.stage and result and (stage := response_stage(result)):
+        runner.model_path = [plan.stage, stage]
+    return result
+
+
 async def run_stages(manager, messages, *, model, role, caller, session_id,
                       allow_fallback, required_tool, media_followup):
     from .agent_runner import current_run
@@ -201,6 +245,10 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     background = [m for m in messages if m is not request and m.role != "system" and not m.is_thinking
                   and not (m.role == "user" and m.source_id in current_ids and not m.images and not m.is_reference)]
     policy = runner.reply_policy
+    if (getattr(policy, "social_reply", None) and request and not request.images
+            and not required_tool and policy.text_only and session_id.startswith("group_")):
+        return await _render_social(manager, runner, instructions, background, request,
+                                    model=model, caller=caller, allow_fallback=allow_fallback)
     optional_participation = policy and policy.optional_participation
     addressing = getattr(policy, "addressing", None)
     allow_format = (
@@ -218,39 +266,36 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     timeline = _planning_background(background, index,
                                     generation=runner.memory_generation if config.agentic_search_enabled else None,
                                     protected_ids=protected_ids) if background else None
-    if addressing is not None and addressing.candidates:
-        planning_address_message = Message(role="system", content=(
-            "最终 JSON 的 addressing 用于指定送达。暂定送达符合本轮原请求时可以沿用，空数组或 null 清除对应选择。"
-            + ADDRESSING_GUIDE
-            + "若本轮最终回复确实请一位群友补图，在最终 JSON 顶层填 requested_image_from 为该人的候选 QQ 号，收到图时可以接回本轮。其余情况省略。"
-            + "按原请求分别处理自己要完成和要转交的部分。"
-            "媒体工具沿用参与规划的送达，媒体已经发送后本轮送达保持不变。引用仅选QQ候选；收话人和 @ 也可以用本轮 get_group_facts(scope=member) 确认在本群的成员。"
-        ))
+    # Keep shared policy, tool guide and addressing protocol ahead of all turn data.
     planning_messages = [Message(role="system", content=GROUP_PLANNING_STYLE if allow_format else PLANNING_STYLE)]
-    planning_instructions = instructions
     if allow_format:
         planning_messages.append(Message(role="system", content=GROUP_REPLY_FORMAT_GUIDANCE))
-        # The provisional chat length rules would bias format selection before tool results arrive.
-        mode = "tiny" if policy.tiny else "detailed" if policy.detailed else "sentence"
-        provisional = policy.system_hint()
-        intent = f"参与规划暂定 reply_mode={mode}。"
-        if policy.requested_format:
-            intent += f"群友指定投递方式 {policy.requested_format}。"
-        if policy.tiny:
-            intent += "简单接梗就保持 tiny，让 chat 用一两个词接住。"
-        planning_instructions = [
-            replace(m, content=m.content.replace(provisional, intent, 1))
-            for m in instructions
-        ]
+    if addressing is not None and addressing.candidates:
+        planning_messages.append(Message("system", (
+            "JSON 的 addressing 可修正暂定送达，空数组或 null 清除对应选择。"
+            + ADDRESSING_GUIDE
+            + "引用限 QQ 候选，收话人和 @ 还可选本轮 get_group_facts(scope=member) 确认的群成员。"
+            "媒体送达沿用原计划。只在请人补图时在顶层填 requested_image_from 为该人的候选 QQ 号。"
+        )))
     if runner.reply_policy and runner.reply_policy.scene == "fact_check":
         planning_messages.append(Message(role="system", content=(
             "按指定主题或引用直接查证。只有调查对象还不明确时，用 start_fact_check 回看对话，挑一句值得查的。"
             "同一批资料读过即可，后续查询针对尚有疑问的部分。"
             "直接说查到什么，顺手带上依据。"
         )))
-    if addressing is not None and addressing.candidates:
-        planning_messages.append(planning_address_message)
-    planning_messages.extend(planning_instructions)
+    for instruction in instructions:
+        body = instruction.planning_content
+        if body is None:
+            # Direct callers may supply a single legacy policy-prefixed system message.
+            body = instruction.content.removeprefix(policy.system_hint()) if policy else instruction.content
+        if body:
+            planning_messages.append(replace(instruction, content=body, planning_content=None))
+    if policy:
+        mode = "tiny" if policy.tiny else "detailed" if policy.detailed else "sentence"
+        intent = f"场景 {policy.scene}，参与规划暂定 reply_mode={mode}。"
+        if policy.requested_format and allow_format:
+            intent += f"群友指定投递方式 {policy.requested_format}。"
+        planning_messages.append(Message("system", intent))
     if addressing is not None:
         planning_messages.append(Message(role="system", content=addressing.system_hint()))
     from .memory import memory_manager
@@ -268,12 +313,6 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         planning_messages.append(Message(role="user", is_reference=True, content=index.prompt(), context_section="addressing"))
     if runner.working_context and not standalone:
         planning_messages.append(Message(role="user", content=runner.working_context, is_reference=True, context_section="working"))
-    if policy and policy.detailed and not required_tool:
-        planning_messages.append(Message("system", (
-            "本轮分工：用户的长文要求由下一位 chat 完成。本步只输出工具调用或规划 JSON。"
-            "讲解给一小段提纲，创作把情节、细节和成文都交给 chat，通常百字内就能交接，answer_draft 留空。"
-            "检索所得的关键事实、精确数据和原文引用另按需保留。"
-        )))
     if request is not None:
         label = "【本轮群聊消息】\n" if optional_participation else "【本轮请求】\n"
         planning_messages.append(replace(request, content=label + request.content))
@@ -352,13 +391,8 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         else:
             rendering_messages.append(Message(role="system", content=final_hint))
     if runner.response_mode in {"social", "mixed"}:
-        from .image_observations import unsolicited_view
-
-        recent = [m for m in background if m.role in {"user", "assistant"} and not m.is_summary and not m.is_reference][-6:]
-        if recent:
-            rendering_messages.append(Message(role="user", is_reference=True,
-                content="最近对话，用于理解指代、语气和梗；事实依据见本轮交接。\n" +
-                        "\n".join(f"{m.role}: {unsolicited_view(m.content)[:400]}" for m in recent)))
+        rendering_messages.extend(_social_history(background, handoff=True))
+        rendering_messages.extend(m for m in background if m.context_section == "thread")
     rendering_messages.extend([
         Message(role="system", content=RENDERING_STYLE, context_section="long_reply" if long_reply else None),
         Message(role="system", content=build_rendering_handoff(
@@ -399,12 +433,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     if invalid_explanation:
         raise ValueError("chat 未生成可投递的媒体失败说明")
     # Keep the two selected models together. Concurrent calls cannot be paired by time.
-    if rendered and getattr(plan, "model_spec", None) and getattr(result, "model_spec", None):
-        runner.model_path = []
-        for step in (plan, result):
-            stage = {"spec": step.model_spec, "attempt": step.fallback_attempt}
-            if count := getattr(step, "candidate_count", None):
-                stage["count"] = count
-            runner.model_path.append(stage)
+    if rendered and (first := response_stage(plan)) and (last := response_stage(result)):
+        runner.model_path = [first, last]
     result.usage = _add_usage(getattr(plan, "usage", None) or {}, render_usage or {})
     return result

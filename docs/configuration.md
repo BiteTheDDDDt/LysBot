@@ -22,7 +22,7 @@
 | --- | --- | --- |
 | `MODEL_GENERAL` | 通用文本、每日简报、新闻选题 | 必填 |
 | `MODEL_PLANNER` | 判断是否参与、安排动作、调用工具、核查资料和决定交付形式 | 继承通用链 |
-| `PLANNER_DECISION_MODEL` | 可选的主动接话、复读分类；仅一个 `openai:model_id`，见[参与判断](providers.md#可选的参与判断) | 仅用普通 planner |
+| `PLANNER_DECISION_MODEL` | 预判主动参与、隐式接话和复读，仅一个 `openai:model_id`，见[参与判断](providers.md#可选的参与判断) | 仅用普通 planner |
 | `MODEL_CHAT` | 按人设写最终回复 | 继承通用链 |
 | `MODEL_SUMMARY` | 压缩对话、挑选用户记忆候选、按群记录角色的念头 | 继承通用链 |
 | `MODEL_IMPORTANT_INFO` | 后台提取重要信息 | 继承通用链 |

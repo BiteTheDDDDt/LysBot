@@ -1,6 +1,6 @@
 """Short-lived eligibility for implicit followups, not automatic replies."""
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import count
 import json
 
@@ -15,6 +15,7 @@ class Window:
     message_ids: tuple[int, ...] = ()
     requested_image_from: int | None = None
     request_start: int | None = None
+    answer_source_id: int | None = None
 
 
 windows: dict[int, dict[int, Window]] = {}
@@ -40,6 +41,43 @@ def active(group):
 def snapshot(group, *, requested_image_from=None) -> dict[int, str]:
     return {key: window.answer for key, window in _active(group).items()
             if requested_image_from is None or window.requested_image_from == requested_image_from}
+
+
+def answer_sources(group) -> dict[int, int]:
+    return {key: window.answer_source_id for key, window in _active(group).items()
+            if window.answer_source_id is not None}
+
+
+def without_repeats(messages, represented, *, reference=None):
+    """Point to complete, separately shown rows, retaining their position and speaker."""
+    if not represented:
+        return messages
+    ref_index = None
+    if reference is not None:
+        # Execution context is bounded independently. Keep the history if
+        # the separately supplied reference was itself cut or omitted.
+        ref_index = next((i for i, m in enumerate(messages)
+                          if m.is_reference and m.content.endswith("\n" + reference.strip())), None)
+        if not reference or ref_index is None:
+            return messages
+        from .context_builder import history_prefix
+
+    result = []
+    changed = False
+    for message in messages:
+        match = represented.get(message.source_id)
+        if match and not message.images and message.role in {"assistant", "user"}:
+            expected, pointer = match
+            prefix = history_prefix(message) if reference is not None else ""
+            if message.role == "user" and message.name and message.content != prefix + expected:
+                prefix += f"【群员-{message.name}】 "
+            if message.content == prefix + expected:
+                message = replace(message, content=prefix + pointer)
+                changed = True
+        result.append(message)
+    if changed and ref_index is not None:
+        result[ref_index] = replace(result[ref_index], context_section="thread")
+    return result
 
 
 def request_start(group, anchors) -> int | None:
@@ -91,6 +129,7 @@ def answered(group, text, *, direct, closed=False, anchor_id=None, message_ids=(
     previous = matches.pop(anchor_id, None)
     if previous:
         previous.answer = text[:600]
+        previous.answer_source_id = None
         previous.expires = expires
         previous.requested_image_from = requested_image_from
         if message_ids:
@@ -100,11 +139,12 @@ def answered(group, text, *, direct, closed=False, anchor_id=None, message_ids=(
         request_start=min((sid for sid in source_ids if sid is not None), default=None),
     )
     windows[group] = matches
+    return matches[anchor_id]
 
 
 def record_delivery(group, text, receipt):
     if has_message_receipt(receipt):
-        answered(group, text, direct=True, message_ids=(int(receipt["message_id"]),))
+        return answered(group, text, direct=True, message_ids=(int(receipt["message_id"]),))
 
 
 def context(group, records=None):
@@ -112,9 +152,5 @@ def context(group, records=None):
         records = [{"followup_anchor_id": key, "text": text} for key, text in snapshot(group).items()]
     if not records:
         return ""
-    return (
-        "无引用或 @，填 followup_target=bot|other|unclear。任何人接你的问题、邀请、梗或补充纠正同一件事，"
-        "选 bot 并填 followup_anchor_id。同话题、时间近不代表在对你说。对象不清或群友已接过就旁听。连发算一轮。"
-        "近期 Bot 回复及能看到它的 candidate_message_ids：\n"
-        + json.dumps(records, ensure_ascii=False, separators=(",", ":"))
-    )
+    return "近期 Bot 回复及能看到它的 candidate_message_ids：\n" + json.dumps(
+        records, ensure_ascii=False, separators=(",", ":"))

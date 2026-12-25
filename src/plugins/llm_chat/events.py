@@ -131,7 +131,7 @@ async def _handle_poke_chat(bot: Bot, user_id: int, group_id: int = None):
         current_targets=(MessageTarget(None, user_id, poke_message),),
     )
     # Preserve ignored events as context for later participation decisions.
-    await memory_manager.add_message(
+    request = await memory_manager.add_message(
         0 if group_id else user_id, "user", poke_message, group_id,
         name=sender_name if group_id else "系统", sender_id=user_id,
     )
@@ -199,12 +199,15 @@ async def _handle_poke_chat(bot: Bot, user_id: int, group_id: int = None):
             allow_addressing=bool(group_id) and not (image_was_sent_this_round() or voice_was_sent_this_round()),
         )
         cleaned_response = sent_turn.text_for_memory
+        window = None
         if group_id and cleaned_response:
             from . import followups
             run = getattr(response_text, "agent_run", None)
-            followups.answered(group_id, cleaned_response, direct=True, closed=decision.action == "close",
-                               requested_image_from=getattr(run, "requested_image_from", None) if sent_turn.all_text_sent else None,
-                               message_ids=sent_ids)
+            window = followups.answered(
+                group_id, cleaned_response, direct=True, closed=decision.action == "close",
+                requested_image_from=getattr(run, "requested_image_from", None) if sent_turn.all_text_sent else None,
+                message_ids=sent_ids, source_ids=(getattr(request, "source_id", None),),
+            )
         history_text = cleaned_response
         if meme_was_sent_this_round():
             sent = (_meme_context.get() or {}).get("last_sent") or {}
@@ -220,7 +223,12 @@ async def _handle_poke_chat(bot: Bot, user_id: int, group_id: int = None):
         # Only confirmed deliveries enter memory.
         if not history_text:
             return
-        await memory_manager.add_message(0 if group_id else user_id, "assistant", history_text, group_id, model_spec=getattr(response_text, "model_spec", None) if cleaned_response else None)
+        answer = await memory_manager.add_message(
+            0 if group_id else user_id, "assistant", history_text, group_id,
+            model_spec=getattr(response_text, "model_spec", None) if cleaned_response else None,
+        )
+        if window:
+            window.answer_source_id = getattr(answer, "source_id", None)
         logger.info(f"[poke] 已响应戳一戳: user={user_id}, group={group_id}")
 
     except Exception as e:

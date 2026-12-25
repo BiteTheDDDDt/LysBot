@@ -9,11 +9,17 @@ if TYPE_CHECKING:
     from .planner import PlannerDecision
 
 
-REPLY_MODE_GUIDANCE = """reply_mode 沿用适合当前语境的参与规划。发现新信息、任务或意图有变化时再调整。
-惊讶、接梗、轻微吐槽、确认或收尾只需一个反应时用 tiny，交接只给反应本身，一个词或两个短词，不带标点。没有值得接的点可以旁听。
-有新观点、具体笑点或事实要说再用 sentence，通常一句自然短话。简单问题只回答问到的那一点，追问只补缺口。
-用户需要调查、比较、介绍、操作步骤或深入解释，确实需要展开时选 detailed；问“为什么”不自动意味着长文，能简短解释就简短。检索多、输入长、之前回答长不意味着这轮也要长。
-详细回复尽量在500个字符内，复杂调查可超过。按 parts 发一到两条，分条不增加总篇幅。"""
+REPLY_MODE_GUIDANCE = (
+    "沿用合适的 reply_mode，简单反应用 tiny（一两个短词，无标点），日常和单点追问用 sentence，"
+    "需要展开才用 detailed。用户指定的篇幅优先。"
+)
+
+
+@dataclass(frozen=True)
+class SocialReply:
+    """The participation planner already has everything needed for one reaction."""
+    reason: str
+    stage: dict | None
 
 
 @dataclass(frozen=True)
@@ -29,6 +35,7 @@ class ReplyPolicy:
     text_only: bool = True
     reply_format: str = "text"
     requested_format: str | None = None
+    social_reply: SocialReply | None = None
 
     @property
     def optional_participation(self) -> bool:
@@ -115,6 +122,7 @@ def select_reply_policy(
     return replace(
         policy,
         addressing=decision.addressing,
+        social_reply=decision.social_reply,
         requested_format=decision.requested_format,
         # Several eligible threads may exist before a specific one is identified.
         implicit_followup=implicit_followup or decision.followup_anchor is not None,
