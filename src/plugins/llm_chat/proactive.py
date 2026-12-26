@@ -56,6 +56,14 @@ class ProactiveManager:
         if task and not task.done() and task is not asyncio.current_task():
             task.cancel()
 
+    async def close_waits(self) -> None:
+        """Drain deferred participation before the conversation and database shut down."""
+        tasks = list(self._wait_tasks.items())
+        for group_id, _ in tasks:
+            self.cancel_wait(group_id)
+        await asyncio.gather(*(task for _, task in tasks if task is not asyncio.current_task()),
+                             return_exceptions=True)
+
     def _schedule_wait_replan(
         self,
         *,
@@ -424,25 +432,10 @@ class ProactiveManager:
 
                 from . import followups
                 from .chat import _finalize_immediate_tool_turn, _get_event_message_id
-                from .tools import (
-                    clear_image_context,
-                    clear_meme_context,
-                    clear_poke_context,
-                    clear_voice_context,
-                    format_sent_meme_for_memory,
-                    set_image_context,
-                    set_meme_context,
-                    set_poke_context,
-                    set_voice_context,
-                )
+                from .tools import format_sent_meme_for_memory, turn_tools
 
-                set_poke_context(group_id=group_id, user_id=user_id, bot=bot,
-                                 current_user_text=request_text, history_request_ids=current_source_ids)
-                addressing = planner_decision.addressing
-                set_meme_context(group_id=group_id, user_id=user_id, bot=bot, addressing=addressing)
-                set_voice_context(group_id=group_id, user_id=user_id, bot=bot, addressing=addressing)
-                set_image_context(group_id=group_id, user_id=user_id, bot=bot, addressing=addressing)
-                try:
+                with turn_tools(bot, group_id, user_id, addressing=planner_decision.addressing,
+                                current_user_text=request_text, history_request_ids=current_source_ids):
                     poke_sent = False
                     if planner_decision.action == "poke":
                         # Unsolicited interaction is scoped to the current speaker.
@@ -542,11 +535,6 @@ class ProactiveManager:
                         return True
                     trace.finish("failed", run_id=run_id)
                     return poke_sent
-                finally:
-                    clear_poke_context()
-                    clear_meme_context()
-                    clear_voice_context()
-                    clear_image_context()
             else:
                 logger.info(f"[主动发言] 判断无意义，暂不发言")
 

@@ -282,8 +282,18 @@ class ImageReferenceTests(unittest.IsolatedAsyncioTestCase):
             ref = context["references"][context["current_reference_ids"][0]]
             self.assertEqual(ref.base64, ENCODED)
             self.assertIn("引用/转发", ref.label)
-        with patch.object(chat, "_do_handle_single_chat", AsyncMock(side_effect=inspect_context)):
-            await chat.handle_single_chat(self.bot, event, "参考这个图修改", [ENCODED], [], PlannerDecision(action="reply"))
+            return True
+
+        with (
+            patch.object(chat.memory_manager, "get_history", AsyncMock(return_value=[])),
+            patch.object(chat.memory_manager, "get_session_model", return_value="test"),
+            patch.object(chat.memory_manager, "add_message", AsyncMock(return_value=None)),
+            patch.object(chat.model_manager, "describe_image", AsyncMock(return_value="海滩")),
+            patch.object(chat, "_execute_planned_action", side_effect=inspect_context) as inspect,
+        ):
+            request = chat.PendingMessage(42, "甲", "参考这个图修改", event, images_base64=[ENCODED])
+            await chat._reply_to_messages(self.bot, None, [request], PlannerDecision(action="reply"))
+        inspect.assert_awaited_once()
         self.assertIsNone(tools._image_context.get())
 
     async def test_private_reply_edit_keeps_original_through_vision_text_conversion(self):
@@ -317,7 +327,7 @@ class ImageReferenceTests(unittest.IsolatedAsyncioTestCase):
             patch.object(chat, "plan_chat_action", AsyncMock(return_value=PlannerDecision(action="reply", parts=[ReplyPart("image")]))),
             patch.object(image_generation, "generate_image", AsyncMock(return_value=generated)) as generate,
         ):
-            await chat._process_chat(self.bot, event)
+            await chat._process_private_chat(self.bot, event)
         generate.assert_awaited_once_with("只把背景改成夜晚，保留主体", orientation="auto", reference_images=[ENCODED])
         self.bot.send_private_msg.assert_awaited_once()
         user_memory = next(call.args[2] for call in saved.await_args_list if call.args[1] == "user")
@@ -356,7 +366,7 @@ class ImageReferenceTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(chat, "build_context_messages", AsyncMock(return_value=[])) as build,
                     patch.object(chat, "plan_chat_action", AsyncMock(return_value=PlannerDecision())),
                 ):
-                    await chat._process_chat(bot, event)
+                    await chat._process_private_chat(bot, event)
                 if succeeds:
                     run.assert_awaited_once()
                     user_content = build.await_args.kwargs["user_content"]
@@ -370,7 +380,7 @@ class ImageReferenceTests(unittest.IsolatedAsyncioTestCase):
     async def test_aggregation_retains_both_owners_originals_and_requires_selection(self):
         pending = []
         for user_id, encoded in [(42, ENCODED), (84, base64.b64encode(JPEG).decode())]:
-            event = SimpleNamespace(user_id=user_id, group_id=99, message_id=user_id)
+            event = SimpleNamespace(user_id=user_id, group_id=99, message_id=user_id, to_me=True)
             pending.append(chat.PendingMessage(
                 user_id=user_id, sender_name=str(user_id), message="改这张图",
                 event=event, images_base64=[encoded],
@@ -382,11 +392,16 @@ class ImageReferenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([ref.base64 for ref in selected], [pm.images_base64[0] for pm in pending])
             self.assertIn("QQ:42", selected[0].label)
             self.assertIn("QQ:84", selected[1].label)
+            return True
+
         with (
             patch.object(chat, "plan_chat_action", AsyncMock(return_value=PlannerDecision(action="reply"))),
-            patch.object(chat, "_do_handle_merged_chat", AsyncMock(side_effect=inspect_context)),
+            patch.object(chat.memory_manager, "get_history", AsyncMock(return_value=[])),
+            patch.object(chat.memory_manager, "get_session_model", return_value="test"),
+            patch.object(chat, "_execute_planned_action", side_effect=inspect_context) as inspect,
         ):
             await chat.handle_merged_chat(self.bot, 99, pending)
+        inspect.assert_awaited_once()
         self.assertIsNone(tools._image_context.get())
 
     async def test_tool_catalog_is_per_context_and_does_not_expose_original_bytes(self):

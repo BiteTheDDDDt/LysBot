@@ -44,6 +44,22 @@ class TurnLifecycleTests(unittest.IsolatedAsyncioTestCase):
                       tools.clear_image_context, tools.clear_voice_context):
             clear()
 
+    async def test_turn_tools_restore_outer_scope_on_cancellation_and_setup_failure(self):
+        contexts = (tools._poke_context, tools._meme_context, tools._voice_context, tools._image_context)
+        with tools.turn_tools(object(), 77, 42, history_request_ids=(13,)):
+            outer = [var.get() for var in contexts]
+            with self.assertRaises(asyncio.CancelledError):
+                with tools.turn_tools(object(), 88, 10, single_author=False):
+                    self.assertFalse(tools._poke_context.get()["allow_sender_alias"])
+                    self.assertFalse(tools._image_context.get()["allow_auto_reference"])
+                    raise asyncio.CancelledError
+            with patch.object(tools, "set_image_context", side_effect=ValueError):
+                with self.assertRaises(ValueError), tools.turn_tools(object(), None, 14):
+                    self.fail("failed to initialize")
+            for var, old in zip(contexts, outer):
+                self.assertIs(var.get(), old)
+        self.assertTrue(all(var.get() is None for var in contexts))
+
     async def test_current_sources_follow_single_merged_private_and_proactive_turns(self):
         from src.plugins.llm_chat import proactive
 
@@ -63,11 +79,12 @@ class TurnLifecycleTests(unittest.IsolatedAsyncioTestCase):
             patch.object(chat, "_finish_response_turn", AsyncMock()),
         ):
             with patch.object(chat, "GroupMessageEvent", SimpleNamespace):
-                await chat.handle_single_chat(object(), first, "一样", [], [], PlannerDecision())
+                await chat.handle_merged_chat(object(), 9701, batch[:1])
                 await chat.handle_merged_chat(object(), 9701, batch)
             with patch.object(chat, "PrivateMessageEvent", SimpleNamespace):
                 chat.memory_manager.add_message.return_value = models.Message("user", "一样", source_id=207)
-                await chat.handle_single_chat(object(), event("一样", group_id=None), "一样", [], [], PlannerDecision())
+                private = chat.PendingMessage(42, "42", "一样", event("一样", group_id=None))
+                await chat._reply_to_messages(object(), None, [private], PlannerDecision())
             manager = proactive.ProactiveManager()
             with (
                 patch.object(proactive.config, "enable_proactive", True),
@@ -135,22 +152,19 @@ class TurnLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.Event().wait()
 
                 incoming = event("继续这个请求", group_id=9702)
-                decisions = [PlannerDecision(action="wait"), PlannerDecision()] if merged else [PlannerDecision()]
-                target = "_do_handle_merged_chat" if merged else "_do_handle_single_chat"
+                decisions = [PlannerDecision(action="wait"), PlannerDecision()]
                 with (
                     patch.object(chat, "GroupMessageEvent", SimpleNamespace),
                     patch.object(chat, "plan_chat_action", AsyncMock(side_effect=decisions)),
                     patch.object(chat.config, "enable_reply_judge", True),
                     patch.object(PlannerDecision, "wait_delay_seconds", new_callable=PropertyMock, return_value=0),
-                    patch.object(chat, target, side_effect=executing),
+                    patch.object(chat, "_reply_to_messages", side_effect=executing),
+                    patch.object(chat, "end_wait", AsyncMock()) as settle_wait,
                 ):
+                    batch = [chat.PendingMessage(42, "甲", "继续这个请求", incoming)]
                     if merged:
-                        pending = chat.PendingMessage(42, "甲", "继续这个请求", incoming)
-                        await chat.handle_merged_chat(object(), 9702, [pending])
-                    else:
-                        chat._schedule_planner_wait(bot=object(), event=incoming,
-                            message="继续这个请求", images_base64=[], faces=[],
-                            decision=PlannerDecision(action="wait"))
+                        batch.append(chat.PendingMessage(42, "甲", "补充", event("补充", group_id=9702, message_id=2)))
+                    await chat.handle_merged_chat(object(), 9702, batch)
                     key = (9702, frozenset({42}))
                     worker = chat.planner_wait_tasks[key]
                     try:
@@ -161,6 +175,7 @@ class TurnLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         self.assertFalse(worker.cancelling())
                         await conversation.close()
                         self.assertTrue(worker.done())
+                        settle_wait.assert_not_awaited()
                     finally:
                         conversation.start()
                         if not worker.done():
@@ -225,7 +240,9 @@ class TurnLifecycleTests(unittest.IsolatedAsyncioTestCase):
             patch.object(chat.model_manager, "_chat_impl", side_effect=model_call) as generate,
         ):
             await chat.handle_merged_chat(bot, group, [pending])
-            await chat.handle_single_chat(bot, incoming, pending.message, [], [])
+            extra = event("嗯", group_id=group, message_id=2)
+            extra.to_me = False
+            await chat.handle_merged_chat(bot, group, [pending, chat.PendingMessage(42, "甲", "嗯", extra)])
         self.assertEqual([call.kwargs["role"] for call in generate.await_args_list], ["planner", "planner"])
         bot.send.assert_not_awaited()
         self.assertEqual(len(followups.snapshot(group)), 2)
@@ -242,11 +259,10 @@ class TurnLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(chat, "plan_chat_action", AsyncMock(return_value=decision)),
                 patch.object(chat.model_manager, "run_turn", AsyncMock(return_value="多余的话")) as generate,
             ):
+                batch = [chat.PendingMessage(42, "甲", incoming.get_plaintext(), incoming)]
                 if merged:
-                    pending = chat.PendingMessage(42, "甲", incoming.get_plaintext(), incoming)
-                    await chat.handle_merged_chat(bot, 9703, [pending])
-                else:
-                    await chat.handle_single_chat(bot, incoming, incoming.get_plaintext(), [], [])
+                    batch.append(chat.PendingMessage(42, "甲", "一下", event("一下", group_id=9703, message_id=2)))
+                await chat.handle_merged_chat(bot, 9703, batch)
                 bot.call_api.assert_awaited_once_with("send_poke", group_id=9703, user_id=42)
                 chat.memory_manager.add_message.assert_awaited_once_with(0, "assistant", "[已戳一戳 QQ:42]", 9703)
                 generate.assert_not_awaited()

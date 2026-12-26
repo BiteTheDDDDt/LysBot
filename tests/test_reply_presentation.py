@@ -41,7 +41,7 @@ class ReplyPresentationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(clean_response('磷叶石 很喜欢这个角色'), '磷叶石 很喜欢这个角色')
 
     async def test_single_and_merged_handlers_preserve_numbered_answers_and_code(self):
-        event = SimpleNamespace(get_plaintext=lambda: "查价格并给个例子")
+        event = SimpleNamespace(to_me=True, get_plaintext=lambda: "查价格并给个例子")
         original = (
             '[价格](https://example.com/pricing)\n'
             '1. 输入3美元\n2. 输出15美元\n'
@@ -64,16 +64,8 @@ class ReplyPresentationTests(unittest.IsolatedAsyncioTestCase):
                         patch('src.plugins.llm_chat.followups.answered'),
                         patch('src.plugins.llm_chat.model_identity.update_group_card_for_response', AsyncMock()),
                     ):
-                        if batch:
-                            pending = chat.PendingMessage(
-                                user_id=42, sender_name='甲', message='查价格并给个例子',
-                                event=event, planner_decision=decision,
-                            )
-                            await chat._do_handle_merged_chat(bot, 99, [pending], primary_user_id=42)
-                        else:
-                            await chat._do_handle_single_chat(
-                                bot, event, '查价格并给个例子', [], [], 42, planner_decision=decision,
-                            )
+                        pending = chat.PendingMessage(42, "甲", event.get_plaintext(), event)
+                        await chat._reply_to_messages(bot, 99 if batch else None, [pending], decision)
                     bot.send.assert_awaited_once_with(event, original)
                     self.assertEqual(saved.await_args.args[2], original)
 

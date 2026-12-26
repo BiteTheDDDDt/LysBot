@@ -34,64 +34,68 @@ class PlannerWaitTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_passive_wait_replans_with_latest_context_then_replies(self):
         event = SimpleNamespace(group_id=77, user_id=42, to_me=True, get_plaintext=lambda: "先等等")
-        final_decision = PlannerDecision(action="reply")
-        plan = AsyncMock(return_value=final_decision)
-        handle = AsyncMock()
-
+        pending = chat.PendingMessage(42, "甲", "先等等", event)
         with (
-            patch.object(chat.config, "planner_wait_max_seconds", 120),
-            patch.object(chat.config, "planner_wait_max_replans", 3),
+            patch.object(chat.config, "enable_reply_judge", True),
             patch.object(chat.asyncio, "sleep", AsyncMock()),
-            patch.object(
-                chat.proactive_manager,
-                "get_recent_messages_text",
-                return_value="用户2: 后续补充",
-            ),
-            patch.object(chat, "plan_chat_action", plan),
-            patch.object(chat, "handle_single_chat", handle),
+            patch.object(planner, "_resolve_planner_context", side_effect=["第一轮", "用户2: 后续补充"]),
+            patch.object(planner, "_request_action", side_effect=[
+                {"action": "wait", "wait_seconds": 15}, {"action": "reply"},
+            ]) as plan,
+            patch.object(chat, "_reply_to_messages", AsyncMock()) as handle,
         ):
-            await chat._resume_after_planner_wait(
-                bot=object(),
-                event=event,
-                message="先等等",
-                images_base64=[],
-                faces=[],
-                initial_decision=PlannerDecision(action="wait", wait_seconds=15),
-            )
-
-        self.assertEqual(plan.await_count, 1)
-        self.assertEqual(plan.await_args.kwargs["recent_context"], "用户2: 后续补充")
+            await chat.handle_merged_chat(object(), 77, [pending])
+            await chat.planner_wait_tasks[77, frozenset({42})]
+        self.assertEqual(plan.await_count, 2)
+        self.assertIn("用户2: 后续补充", plan.await_args.args[0])
         handle.assert_awaited_once()
-        self.assertIs(handle.await_args.args[-1], final_decision)
+        self.assertEqual(handle.await_args.args[-1].action, "reply")
+        self.assertNotIn((77, frozenset({42})), chat.planner_wait_tasks)
 
     async def test_repeated_wait_stops_at_replan_limit(self):
         event = SimpleNamespace(group_id=78, user_id=42, to_me=True, get_plaintext=lambda: "等等")
-        plan = AsyncMock(return_value=PlannerDecision(action="wait", wait_seconds=1))
-        handle = AsyncMock()
-
+        pending = chat.PendingMessage(42, "甲", "等等", event)
+        key = (78, frozenset({42}))
         with (
-            patch.object(chat.config, "planner_wait_max_seconds", 120),
+            patch.object(chat.config, "enable_reply_judge", True),
             patch.object(chat.config, "planner_wait_max_replans", 2),
             patch.object(chat.asyncio, "sleep", AsyncMock()),
-            patch.object(
-                chat.proactive_manager,
-                "get_recent_messages_text",
-                return_value="仍在连续输入",
-            ),
-            patch.object(chat, "plan_chat_action", plan),
-            patch.object(chat, "handle_single_chat", handle),
+            patch.object(chat, "plan_chat_action", AsyncMock(return_value=PlannerDecision(action="wait"))) as plan,
+            patch.object(chat, "_reply_to_messages", AsyncMock()) as handle,
+            patch.object(chat, "end_wait", AsyncMock()) as ended,
         ):
-            await chat._resume_after_planner_wait(
-                bot=object(),
-                event=event,
-                message="等等",
-                images_base64=[],
-                faces=[],
-                initial_decision=PlannerDecision(action="wait", wait_seconds=1),
-            )
-
-        self.assertEqual(plan.await_count, 2)
+            await chat.handle_merged_chat(object(), 78, [pending])
+            # Zero-delay replans can finish before this test task resumes.
+            tasks = 0
+            while key in chat.planner_wait_tasks:
+                tasks += 1
+                self.assertLessEqual(tasks, 2)
+                await chat.planner_wait_tasks[key]
+        self.assertEqual(plan.await_count, 3)
+        self.assertNotIn(key, chat.planner_wait_tasks)
+        ended.assert_awaited_once()
+        self.assertEqual(ended.await_args.args[-1], "not_sent")
         handle.assert_not_awaited()
+
+    async def test_shutdown_drains_waiting_proactive_tasks(self):
+        manager = proactive.ProactiveManager()
+        started = asyncio.Event()
+        finished = asyncio.Event()
+
+        async def waiting():
+            try:
+                started.set()
+                await asyncio.Event().wait()
+            finally:
+                finished.set()
+
+        task = asyncio.create_task(waiting())
+        manager._wait_tasks[79] = task
+        await started.wait()
+        await manager.close_waits()
+        self.assertTrue(task.cancelled())
+        self.assertTrue(finished.is_set())
+        self.assertFalse(manager._wait_tasks)
 
     async def test_proactive_wait_schedules_a_fresh_planner_pass(self):
         manager = proactive.ProactiveManager()

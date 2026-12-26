@@ -320,7 +320,8 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
             chat._cancel_planner_wait(self.group_id)
             await asyncio.gather(worker, return_exceptions=True)
             self.assertEqual((await self.interaction_for(event))["decision"]["delivery"], "cancelled")
-            await chat.handle_merged_chat(self.bot, self.group_id, batch, _wait_replans=2)
+            with patch.object(chat.config, "planner_wait_max_replans", 0):
+                await chat.handle_merged_chat(self.bot, self.group_id, batch)
             self.assertEqual((await self.interaction_for(event))["decision"]["delivery"], "not_sent")
 
     async def test_followup_that_expired_before_replan_does_not_stay_waiting(self):
@@ -329,7 +330,9 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         await self.manager.record_decision(self.session_id, [event._llm_memory_source_id],
                                            {"mode": "followup", "action": "wait", "delivery": "waiting"})
         batch = [chat.PendingMessage(123, "成员", "对", event)]
-        await chat.handle_merged_chat(self.bot, self.group_id, batch, _wait_replans=1)
+        wait = chat._GroupWait((self.group_id, frozenset({123})), batch, chat.PlannerDecision(action="wait"),
+                               "followup", asyncio.get_running_loop().time(), 0)
+        await chat.handle_merged_chat(self.bot, self.group_id, batch, _wait=wait)
         self.assertEqual((await self.interaction_for(event))["decision"]["delivery"], "skipped")
 
     async def test_text_decision_follows_delivery_receipt_not_planned_output(self):
@@ -770,12 +773,12 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(chat, "resolve_incoming_message", AsyncMock()) as resolve,
             patch.object(chat, "add_to_aggregation_buffer", AsyncMock()) as aggregate,
-            patch.object(chat, "handle_single_chat", AsyncMock()) as single,
+            patch.object(chat, "_reply_to_messages", AsyncMock()) as execute,
         ):
             await chat.handle_chat(self.bot, event)
         resolve.assert_not_awaited()
         aggregate.assert_not_awaited()
-        single.assert_not_awaited()
+        execute.assert_not_awaited()
         self.assertTrue(event._llm_record_obsolete)
         self.assertEqual(await self.rows(), raw)
 
@@ -793,7 +796,7 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
             patch.object(chat, "download_images_as_base64", AsyncMock(side_effect=download)) as fetch,
             patch.object(chat, "_capture_incoming_images") as capture,
             patch.object(chat, "add_to_aggregation_buffer", AsyncMock()) as aggregate,
-            patch.object(chat, "handle_single_chat", AsyncMock()) as single,
+            patch.object(chat, "_reply_to_messages", AsyncMock()) as execute,
         ):
             # The chat matcher now shares the listener's download, including failures.
             task = self.spawn_record(event)
@@ -809,7 +812,7 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         fetch.assert_awaited_once()
         capture.assert_not_called()
         aggregate.assert_not_awaited()
-        single.assert_not_awaited()
+        execute.assert_not_awaited()
         self.assertFalse(await chat.should_respond(event))
         self.assertEqual(await self.rows(), raw)
 

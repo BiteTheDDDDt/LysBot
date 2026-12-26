@@ -139,6 +139,14 @@ class TurnBoundaryTests(unittest.IsolatedAsyncioTestCase):
             chat._note_direct_request(incoming)
         pending = [chat.PendingMessage(e.user_id, str(e.user_id), e.get_plaintext(), e, e._llm_group_order)
                    for e in (a, b)]
+        original_key = (9701, frozenset({42, 84}))
+        executing = []
+
+        async def execute(*args, **kwargs):
+            executing.append(original_key not in chat.planner_wait_tasks)
+            return "继续处理乙的请求"
+
+        self.model.side_effect = execute
         with patch.object(chat.PlannerDecision, "wait_delay_seconds", new_callable=PropertyMock, return_value=0):
             await chat.handle_merged_chat(self.bot, 9701, pending)
             worker = chat.planner_wait_tasks[9701, frozenset({42, 84})]
@@ -146,8 +154,36 @@ class TurnBoundaryTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(worker, 2)
         self.assertEqual(self.plan.await_count, 2)
         replan = self.plan.await_args.kwargs["current_message"]
+        self.assertEqual(executing, [True])
         self.assertIn("乙的请求", replan)
         self.assertNotIn("甲的旧请求", replan)
+
+    async def test_replacement_during_replan_discards_the_mixed_decision(self):
+        a, b = event("甲的旧请求"), event("乙的请求", user_id=84, message_id=2)
+        for incoming in (a, b):
+            chat._note_direct_request(incoming)
+        pending = [chat.PendingMessage(e.user_id, "成员", e.get_plaintext(), e, e._llm_group_order)
+                   for e in (a, b)]
+
+        async def plan(**kwargs):
+            if not kwargs["replan"]:
+                return chat.PlannerDecision(action="wait")
+            if "甲的旧请求" in kwargs["current_message"]:
+                chat._note_direct_request(event("甲的新请求", message_id=3))
+                return chat.PlannerDecision(reason="旧计划")
+            return chat.PlannerDecision(reason="只给乙")
+
+        self.plan.side_effect = plan
+        with (
+            patch.object(chat.PlannerDecision, "wait_delay_seconds", new_callable=PropertyMock, return_value=0),
+            patch.object(chat, "_reply_to_messages", AsyncMock()) as execute,
+        ):
+            await chat.handle_merged_chat(self.bot, 9701, pending)
+            await asyncio.wait_for(chat.planner_wait_tasks[9701, frozenset({42, 84})], 2)
+        execute.assert_awaited_once()
+        self.assertEqual(execute.await_args.args[2], [pending[1]])
+        self.assertEqual(execute.await_args.args[3].reason, "只给乙")
+        self.assertFalse(chat.planner_wait_tasks)
 
     async def test_each_qq_face_reaches_both_planners_with_its_own_author(self):
         a, b = event(""), event("看", user_id=84, message_id=2)

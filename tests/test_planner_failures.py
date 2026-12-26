@@ -49,7 +49,7 @@ class PlannerFailureTests(unittest.IsolatedAsyncioTestCase):
         prepared = SimpleNamespace(message="生成图片", images_base64=[], faces=[], image_slots=[])
         with patch.object(chat, 'prepare_incoming_message', AsyncMock(return_value=prepared)), \
              patch.object(chat, 'plan_chat_action', AsyncMock(side_effect=ValueError)), \
-             patch.object(chat, 'handle_single_chat', AsyncMock()) as execute:
-            await chat._process_chat(bot, event)
+             patch.object(chat, '_reply_to_messages', AsyncMock()) as execute:
+            await chat._process_private_chat(bot, event)
         execute.assert_not_awaited()
         bot.send.assert_awaited_once_with(event, chat.REQUEST_FAILURE)

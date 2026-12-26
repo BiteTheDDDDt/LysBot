@@ -110,7 +110,7 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
                     await chat.record_group_message(bot, event)
                     self.assertEqual(list(event._llm_followup_snapshot.values()), [window.answer])
                     self.assertTrue(await chat.should_respond(event))
-                    await chat.handle_single_chat(bot, event, message, [], [])
+                    await chat.handle_merged_chat(bot, 7, [chat.PendingMessage(55, "甲", message, event)])
                     proactive.assert_not_awaited()
                     plan_call.assert_awaited_once()
                     self.assertEqual(plan_call.await_args.kwargs['caller'], 'planner:passive:followup')
@@ -137,7 +137,7 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
             patch.object(chat.config, "enable_reply_judge", False),
             patch.object(chat, "plan_chat_action", AsyncMock(return_value=PlannerDecision(action="silent"))) as plan,
         ):
-            await chat.handle_single_chat(object(), self.event, "那为什么呢", [], [])
+            await chat.handle_merged_chat(object(), 7, [chat.PendingMessage(42, "甲", "那为什么呢", self.event)])
         self.assertFalse(plan.await_args.kwargs["is_direct"])
         self.assertEqual(plan.await_args.kwargs["default_action"], "silent")
         self.assertIs(followups.active(7), window)
@@ -152,7 +152,7 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
             patch.object(chat, "plan_chat_action", AsyncMock(return_value=PlannerDecision(action="silent"))) as plan,
             patch.object(chat.model_manager, "run_turn", AsyncMock()) as generate,
         ):
-            await chat.handle_merged_chat(object(), 7, [pending])
+            await chat.handle_merged_chat(object(), 7, [pending, chat.PendingMessage(42, "甲", "不明白", self.event)])
         self.assertFalse(plan.await_args.kwargs["is_direct"])
         generate.assert_not_awaited()
 
@@ -183,7 +183,6 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
             patch.object(chat, "GroupMessageEvent", SimpleNamespace),
             patch.object(chat, "plan_chat_action", AsyncMock()) as plan,
         ):
-            await chat.handle_single_chat(object(), self.event, "那为什么呢", [], [])
             await chat.handle_merged_chat(object(), 7, [pending])
         plan.assert_not_awaited()
 
@@ -204,7 +203,6 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(followups.active(7))
             self.assertFalse(await chat.should_respond(self.event))
             pending = chat.PendingMessage(event=self.event, message='xp是自由的', sender_name='甲', user_id=42, images_base64=[], faces=[])
-            await chat.handle_single_chat(object(), self.event, 'xp是自由的', [], [])
             await chat.handle_merged_chat(object(), 7, [pending])
             plan.assert_not_awaited()
             next_event = SimpleNamespace(**vars(self.event))

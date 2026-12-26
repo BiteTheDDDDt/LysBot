@@ -373,10 +373,10 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_batch_uses_planner_mode_and_retains_paragraphs(self):
         for detailed, second_id in [(False, 42), (False, 84), (True, 42)]:
-            first = chat.PendingMessage(user_id=42, sender_name="甲", message="怎么回事？", event=SimpleNamespace())
+            first = chat.PendingMessage(user_id=42, sender_name="甲", message="怎么回事？", event=SimpleNamespace(to_me=True))
             second = chat.PendingMessage(user_id=second_id, sender_name="乙" if second_id == 84 else "甲",
                                          message="详细解释一下" if detailed else "有结果了吗", event=SimpleNamespace())
-            first.planner_decision = PlannerDecision(reply_mode="detailed" if detailed else "sentence")
+            decision = PlannerDecision(reply_mode="detailed" if detailed else "sentence")
             model_text = "1. 检查电源。\n2. 重启设备。\n结论：先排查供电。" if detailed else "先重启试试。然后可以检查其他地方。"
             context = AsyncMock(return_value=[])
             saved = AsyncMock()
@@ -390,7 +390,7 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
                  patch.object(chat.model_manager, "run_turn", AsyncMock(return_value=model_text)), \
                  patch("src.plugins.llm_chat.model_identity.update_group_card_for_response", AsyncMock()), \
                  patch.object(chat, "_finalize_immediate_tool_turn", AsyncMock(return_value=False)):
-                await chat._do_handle_merged_chat(bot, 99, [first, second], primary_user_id=42)
+                await chat._reply_to_messages(bot, 99, [first, second], decision)
             args = context.await_args.kwargs
             self.assertEqual(args["reply_policy"].detailed, detailed)
             self.assertEqual(args["reply_policy"].scene, "multiuser" if second_id != 42 else "chat")
@@ -407,7 +407,7 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
         from src.plugins.llm_chat.planner import ReplyPart
         from src.plugins.llm_chat.turns import SentTurn
         for batch, picked in ((False, True), (True, True), (False, False)):
-            event = SimpleNamespace(get_plaintext=lambda: "笑死")
+            event = SimpleNamespace(to_me=True, get_plaintext=lambda: "笑死")
             decision = PlannerDecision(parts=[ReplyPart("meme", "funny")])
             meme = {"id": 1, "topic": "funny"}
             bot = SimpleNamespace(send=AsyncMock(return_value={"message_id": 101}))
@@ -423,12 +423,8 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 patch("src.plugins.llm_chat.model_identity.update_group_card_for_response", AsyncMock()),
                 patch.object(chat, "_finalize_immediate_tool_turn", AsyncMock(return_value=False)),
             ):
-                if batch:
-                    message = chat.PendingMessage(user_id=42, sender_name="甲", message="笑死", event=event)
-                    message.planner_decision = decision
-                    await chat._do_handle_merged_chat(bot, 99, [message], primary_user_id=42)
-                else:
-                    await chat._do_handle_single_chat(bot, event, "笑死", [], [], 42, planner_decision=decision)
+                message = chat.PendingMessage(42, "甲", "笑死", event)
+                await chat._reply_to_messages(bot, 99 if batch else None, [message], decision)
             self.assertEqual(generate.await_count, 0 if picked else 1)
             self.assertEqual(send.await_args.kwargs["text"], "" if picked else "哈哈")
             self.assertEqual(send.await_args.kwargs["planned_meme"], meme if picked else None)
@@ -445,7 +441,8 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
              patch.object(chat, "build_context_messages", context), \
              patch.object(chat.model_manager, "run_turn", AsyncMock(return_value="是这样。\n再展开讲。")), \
              patch.object(chat, "_finalize_immediate_tool_turn", AsyncMock(return_value=False)):
-            await chat._do_handle_single_chat(bot, event, "介绍一下", [], [], 42, planner_decision=PlannerDecision(reply_mode="detailed"))
+            await chat._reply_to_messages(bot, None, [chat.PendingMessage(42, "甲", "介绍一下", event)],
+                                          PlannerDecision(reply_mode="detailed"))
         self.assertTrue(context.await_args.kwargs["reply_policy"].detailed)
         bot.send.assert_awaited_once_with(event, "是这样。\n再展开讲")
         self.assertEqual(saved.await_args.args[2], "是这样。\n再展开讲")
