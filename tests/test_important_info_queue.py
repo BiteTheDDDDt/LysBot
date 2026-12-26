@@ -14,7 +14,8 @@ nonebot.init()
 
 from src.plugins.llm_chat import models as models_module
 from src.plugins.llm_chat.config import config
-from src.plugins.llm_chat.memory import MemoryManager, _parse_important_info_entries
+from src.plugins.llm_chat.memory import MemoryManager
+from src.plugins.llm_chat.memory_facts import _parse_important_info_entries, verified_sources
 from src.plugins.llm_chat.models import Message, ModelManager
 
 
@@ -38,6 +39,32 @@ class ImportantInfoQueueTests(unittest.IsolatedAsyncioTestCase):
             Message(role="assistant", content="记住了", timestamp="2026-07-10T20:00:01"),
         ]
         return await queued_fact_job(self.manager, "group_1", messages)
+
+    async def test_source_check_is_batched_and_scoped_by_id_role_and_content(self):
+        db = await self.manager._get_db()
+        first, second, foreign = [
+            await self.manager.add_message(0, "user", text, group_id=group, sender_id=42)
+            for group, text in [(1, "消息甲"), (1, "消息乙"), (2, "消息甲")]
+        ]
+        changed = Message("user", "改写", source_id=first.source_id)
+        wrong_role = Message("assistant", second.content, source_id=second.source_id)
+        with patch.object(db, "execute_fetchall", wraps=db.execute_fetchall) as read:
+            result = await verified_sources(db, "group_1", [first, second, changed, wrong_role, foreign])
+        read.assert_called_once()
+        self.assertEqual(result, {first.source_id: first, second.source_id: second})
+
+    async def test_only_unique_legacy_sources_are_backfilled(self):
+        db = await self.manager._get_db()
+        stamp = "2026-12-26T10:00:00"
+        await db.executemany(
+            "INSERT INTO messages_detail(session_id,role,content,timestamp) VALUES(?,?,?,?)",
+            [("group_1", "user", text, stamp) for text in ("唯一", "重复", "重复")],
+        )
+        unique, ambiguous = [Message("user", text, timestamp=stamp) for text in ("唯一", "重复")]
+        result = await verified_sources(db, "group_1", [unique, ambiguous])
+        self.assertIsInstance(unique.source_id, int)
+        self.assertIsNone(ambiguous.source_id)
+        self.assertEqual(result, {unique.source_id: unique})
 
     async def test_summary_selects_original_candidates_or_skips_extraction(self):
         for group, candidates, expected in [(71, [], []), (72, [3], ["原文1", "原文2", "原文3"])]:

@@ -5,7 +5,8 @@ import nonebot
 
 nonebot.init()
 
-from src.plugins.llm_chat.memory_selection import parse_summary_selection
+from src.plugins.llm_chat.memory_selection import parse_summary_selection, select_summary_batch
+from src.plugins.llm_chat.model_types import Message
 
 
 class MemorySelectionTests(unittest.TestCase):
@@ -32,3 +33,14 @@ class MemorySelectionTests(unittest.TestCase):
         self.messages[3].is_thinking = True
         _, selected = parse_summary_selection('{"summary":"a","memory_candidates":[3,4]}', self.messages)
         self.assertEqual(selected, [])
+
+    def test_commit_preserves_new_arrivals_but_rejects_changed_or_replaced_sources(self):
+        first = Message("user", "原文", source_id=1)
+        second = Message("user", "新消息", source_id=2)
+        hidden = Message("assistant", "内部", is_thinking=True)
+        batch = select_summary_batch([first, second], budget=1000, cutoff=1)
+        self.assertTrue(batch.stale and batch.split_at_correction)
+        self.assertEqual(batch.remaining_if_unchanged([hidden, first, second]), [hidden, second])
+        self.assertIsNone(batch.remaining_if_unchanged([Message("user", "原文", source_id=1), second]))
+        first.content = "已补充"
+        self.assertIsNone(batch.remaining_if_unchanged([first, second]))
