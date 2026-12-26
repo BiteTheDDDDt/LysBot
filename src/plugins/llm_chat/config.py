@@ -36,7 +36,7 @@ class Config(BaseModel):
                 setattr(self, target, getattr(self, legacy))
         return self
     anthropic_api_key: str = ""
-    anthropic_base_url: str = "https://api.anthropic.com/v1"
+    anthropic_base_url: str = "https://api.anthropic.com"
     nvidia_api_key: str = ""
     nvidia_base_url: str = "https://integrate.api.nvidia.com/v1"
     volc_api_key: str = ""

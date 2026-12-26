@@ -33,11 +33,13 @@ def normalize_chat_kwargs(provider: str, model_id: str, kwargs: dict) -> dict:
 def chat_wire_message(message: dict) -> dict:
     """Serialize a turn without mutating the agent's cross-provider transcript."""
     role = message["role"]
+    internal_fields = {"_anthropic_content", "_anthropic_prefix", "_is_error", "is_error",
+                       "reasoning_content", "annotations", "extra_content"}
     if role == "tool":
         # The runner uses name internally to track read tools and budgets.
         return {k: message[k] for k in ("role", "tool_call_id", "content") if k in message}
     if role != "assistant":
-        return {k: v for k, v in message.items() if k != "reasoning_details"}
+        return {k: v for k, v in message.items() if k not in internal_fields and k != "reasoning_details"}
 
     # Assistant responses can contain annotations and provider-specific
     # reasoning/signature fields that aren't part of a Chat input message.

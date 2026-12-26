@@ -175,7 +175,7 @@ def configured_providers() -> List[str]:
 
 
 def model_supports_tools(spec: str) -> bool:
-    """该 spec 是否能用 OpenAI tools / function calling 协议。"""
+    """该 spec 是否支持自动工具调用。"""
     try:
         provider, model_id = parse_spec(spec)
     except ValueError:
@@ -184,6 +184,32 @@ def model_supports_tools(spec: str) -> bool:
         if provider == p and (not sub or sub in model_id):
             return False
     return True
+
+
+# Anthropic tool-use docs define these choices at
+# https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/implement-tool-use.
+# This rule covers the listed Sonnet/Opus 5.5-5.6 and Fable/Mythos 5.1-5.2 IDs only.
+# Those families disallow forced choices regardless of thinking mode.
+_ANTHROPIC_FORCED_TOOL_UNSUPPORTED = re.compile(
+    r"^(?:claude-)?(?:sonnet|opus)-(?:5[.-]5|5[.-]6)(?:[-.]|$)"
+    r"|^(?:claude-)?(?:fable|mythos)-(?:5[.-]1|5[.-]2)(?:[-.]|$)",
+    re.IGNORECASE,
+)
+
+
+def model_supports_forced_tools(spec: str, extra_body: Optional[Dict[str, Any]] = None) -> bool:
+    """Whether a model can honor an explicit Anthropic `any` or named tool choice."""
+    try:
+        provider, model_id = parse_spec(spec)
+    except ValueError:
+        return False
+    if not model_supports_tools(spec):
+        return False
+    if provider == "anthropic" and _ANTHROPIC_FORCED_TOOL_UNSUPPORTED.match(model_id):
+        return False
+    thinking = (extra_body or {}).get("thinking")
+    return not (provider == "anthropic" and isinstance(thinking, dict)
+                and thinking.get("type") == "enabled")
 
 
 def supports_vision(spec: str) -> bool:

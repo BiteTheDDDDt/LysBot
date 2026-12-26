@@ -793,6 +793,14 @@ class AgentRunner:
             messages, extra_body, tools_enabled, required_tool,
             None if self.revise_output and required_tool else media_followup,
         )
+        tool_choice = kwargs.get("tool_choice")
+        provider = getattr(backend, "_provider", None)
+        disable_parallel_tool_use = (
+            tool_choice.get("disable_parallel_tool_use")
+            if provider == "anthropic" and isinstance(tool_choice, dict)
+            and isinstance(tool_choice.get("disable_parallel_tool_use"), bool)
+            else None
+        )
         # Preserve labels across context trimming without adding fields to the wire format.
         self._context_sections = {
             id(wire): (message.context_section or message.role, len(message.content or ""))
@@ -916,8 +924,12 @@ class AgentRunner:
                     )
                 if required_tool_forced and required_tool not in tool_names:
                     raise RuntimeError(f"模型忽略指定 required_tool，返回 {tool_names}，期望 {required_tool}")
-                if backend._provider == "nvidia":
-                    kwargs["tool_choice"] = "auto"
+                if backend._provider in {"nvidia", "anthropic"}:
+                    kwargs["tool_choice"] = (
+                        {"type": "auto", "disable_parallel_tool_use": disable_parallel_tool_use}
+                        if backend._provider == "anthropic" and disable_parallel_tool_use is not None
+                        else "auto"
+                    )
                 else:
                     kwargs.pop("tool_choice", None)
                 assistant_call = (
@@ -1005,6 +1017,17 @@ class AgentRunner:
                         "name": func_name,
                         "content": str(tool_result),
                     }
+                    if isinstance(tool_result, (MediaValidationFailure, MediaExecutionFailure)):
+                        observation["_is_error"] = True
+                    else:
+                        try:
+                            tool_payload = json.loads(str(tool_result))
+                        except (TypeError, ValueError):
+                            tool_payload = None
+                        if isinstance(tool_payload, dict) and tool_payload.get("status") in {
+                            "invalid_arguments", "unavailable", "error", "failed", "failure",
+                        }:
+                            observation["_is_error"] = True
                     formatted.append(observation)
                     self.transcript.append(observation)
 
@@ -1050,8 +1073,12 @@ class AgentRunner:
                         }
                         required_tool_forced = True
                     else:
-                        if backend._provider == "nvidia":
-                            kwargs["tool_choice"] = "auto"
+                        if backend._provider in {"nvidia", "anthropic"}:
+                            kwargs["tool_choice"] = (
+                                {"type": "auto", "disable_parallel_tool_use": disable_parallel_tool_use}
+                                if backend._provider == "anthropic" and disable_parallel_tool_use is not None
+                                else "auto"
+                            )
                         else:
                             kwargs.pop("tool_choice", None)
                     log.debug(f"[adapter] 继续下一轮工具请求 round={tool_round + 1}/{max_tool_rounds}")
