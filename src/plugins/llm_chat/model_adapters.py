@@ -49,26 +49,18 @@ class ModelAdapter(ABC):
         pass
 
 
-_FAKE_TOOL_CALL_PATTERNS = [
-    re.compile(r"<\|?tool_call\|?>.*?<\|?/tool_call\|?>", re.DOTALL | re.IGNORECASE),
-    re.compile(r"<\|?tool_call\|?>.*", re.DOTALL | re.IGNORECASE),
-    re.compile(r"<function\s*=.*?</function>", re.DOTALL | re.IGNORECASE),
-    re.compile(r"<function\s*=.*", re.DOTALL | re.IGNORECASE),
-    re.compile(r"<parameter\s*=.*?</parameter>", re.DOTALL | re.IGNORECASE),
-    re.compile(r"<parameter\s*=.*", re.DOTALL | re.IGNORECASE),
-    re.compile(r"<tools?>.*?</tools?>", re.DOTALL | re.IGNORECASE),
-    re.compile(r"```tool_call.*?```", re.DOTALL | re.IGNORECASE),
-    re.compile(r"```tool_code.*?```", re.DOTALL | re.IGNORECASE),
-]
+_TOOL_PREFIX = re.compile(
+    r"(?:<\|?tool_call\|?>|<(?:function|parameter)\s*=|<tools?>\s*[<{\[]|```tool_(?:call|code)\b)",
+    re.IGNORECASE,
+)
 
 
 def _strip_fake_tool_calls(text: str) -> str:
+    """A stray protocol prefix invalidates the reply. Inline examples are ordinary prose."""
+    from .response_safety import INVALID_REPLY
     if not text:
         return text
-    cleaned = text
-    for pat in _FAKE_TOOL_CALL_PATTERNS:
-        cleaned = pat.sub("", cleaned)
-    return cleaned.strip()
+    return INVALID_REPLY if _TOOL_PREFIX.match(text.lstrip()) else text.strip()
 
 
 class OpenAICompatibleAdapter(ModelAdapter):

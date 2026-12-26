@@ -1012,16 +1012,19 @@ class MemoryManager:
     async def _migrate_messages_detail_once(self):
         """把已有 sessions.messages JSON 拆行写入 messages_detail。幂等，靠 kv_meta 标记。"""
         try:
-            async with self._db.execute(
-                "SELECT value FROM kv_meta WHERE key = 'messages_detail_migrated_v1'"
-            ) as cursor:
-                row = await cursor.fetchone()
-            if row and row[0] == "1":
+            # v1 could declare a partially committed session complete. Recheck
+            # once, without counting every row of a large modern archive.
+            markers = ("messages_detail_migrated_v1", "messages_detail_verified_v2")
+            done = await self._db.execute_fetchall(
+                "SELECT key FROM kv_meta WHERE key IN (?,?) AND value='1'", markers
+            )
+            if len(done) == len(markers):
                 return
 
             _log.info("[migrate] 开始把 sessions JSON 迁移到 messages_detail ...")
             total_msgs = 0
             total_sess = 0
+            complete = True
             async with self._db.execute("SELECT session_id, messages FROM sessions") as cursor:
                 rows = await cursor.fetchall()
             for sid, messages_json in rows:
@@ -1029,22 +1032,15 @@ class MemoryManager:
                     continue
                 try:
                     msgs = json.loads(messages_json)
+                    if not isinstance(msgs, list) or not all(isinstance(m, dict) for m in msgs):
+                        raise ValueError("invalid_session_messages")
                 except Exception as e:
                     _log.warning(f"[migrate] 解析 session={sid} 失败: {e}")
+                    complete = False
                     continue
-                # 跳过已迁移过的 session（按 count 判断防重复）
-                async with self._db.execute(
-                    "SELECT COUNT(*) FROM messages_detail WHERE session_id = ?", (sid,)
-                ) as c2:
-                    cnt_row = await c2.fetchone()
-                existing_count = int(cnt_row[0] or 0) if cnt_row else 0
-                if existing_count >= len(msgs):
-                    continue
-                if existing_count > 0:
-                    _log.warning(
-                        f"[migrate] session={sid} 已有 {existing_count}/{len(msgs)} 条明细，"
-                        "为避免重复写入，本次跳过"
-                    )
+                if not msgs or await self._db.execute_fetchall(
+                    "SELECT 1 FROM messages_detail WHERE session_id=? LIMIT 1 OFFSET ?", (sid, len(msgs) - 1)
+                ):
                     continue
                 rows_to_insert = []
                 for m in msgs:
@@ -1061,24 +1057,43 @@ class MemoryManager:
                         1 if m.get("is_thinking") else 0,
                         m.get("timestamp") or datetime.now().isoformat(),
                     ))
+                # A committed batch is an ordered prefix, including repeats.
+                # Never guess which messages are missing from a different history.
+                prefix = await self._db.execute_fetchall(
+                    "SELECT session_id,role,name,sender_id,content,is_thinking,timestamp "
+                    "FROM messages_detail WHERE session_id=? ORDER BY id", (sid,)
+                )
+                if any(row[:-1] != rows_to_insert[i][:-1] or
+                       (msgs[i].get("timestamp") and row[-1] != rows_to_insert[i][-1])
+                       for i, row in enumerate(prefix)):
+                    _log.warning(f"[migrate] session={sid} 明细与旧消息前缀不符，保留原数据待核对")
+                    complete = False
+                    continue
+                rows_to_insert = rows_to_insert[len(prefix):]
                 if rows_to_insert:
                     for start in range(0, len(rows_to_insert), MIGRATION_INSERT_BATCH_SIZE):
                         chunk = rows_to_insert[start:start + MIGRATION_INSERT_BATCH_SIZE]
                         async with measured_write_lock(self._write_lock, "memory._migrate_messages_detail_once"):
-                            await self._db.executemany(
-                                "INSERT INTO messages_detail "
-                                "(session_id, role, name, sender_id, content, is_thinking, timestamp) "
-                                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                chunk,
-                            )
-                            await self._db.commit()
+                            try:
+                                await self._db.executemany(
+                                    "INSERT INTO messages_detail "
+                                    "(session_id, role, name, sender_id, content, is_thinking, timestamp) "
+                                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                    chunk,
+                                )
+                                await self._db.commit()
+                            except BaseException:
+                                await self._db.rollback()
+                                raise
                         await asyncio.sleep(0)
                     total_msgs += len(rows_to_insert)
                     total_sess += 1
+            if not complete:
+                return
             async with measured_write_lock(self._write_lock, "memory._migrate_messages_detail_once"):
-                await self._db.execute(
-                    "INSERT OR REPLACE INTO kv_meta (key, value) VALUES (?, ?)",
-                    ("messages_detail_migrated_v1", "1"),
+                await self._db.executemany(
+                    "INSERT OR REPLACE INTO kv_meta (key, value) VALUES (?, '1')",
+                    [(key,) for key in markers],
                 )
                 await self._db.commit()
             _log.info(f"[migrate] 完成: {total_sess} 个 session / {total_msgs} 条消息")

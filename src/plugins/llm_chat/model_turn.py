@@ -338,6 +338,8 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     if runner.media_delivered:
         followup = media_followup if runner.text_parts is None else runner.text_parts > 0
         if not followup or runner.render_media_intro is not None:
+            if runner.delivered_intro and (first := response_stage(plan)):
+                runner.model_path = [first, runner.delivered_intro[1]]
             return ChatResponse("", usage=getattr(plan, "usage", None))
     if not str(plan).strip():
         return plan

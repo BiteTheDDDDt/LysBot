@@ -104,9 +104,15 @@ async def share_idle_meme(bot, group_id):
             receipt = await deliver_reply(response, text, lambda: bot.send_group_msg(
                 group_id=group_id, message=MessageSegment.text(text)), bot=bot, group_id=group_id)
         except Exception as error:
-            if is_definite_send_failure(error):
+            cause = error.__cause__ or error
+            info = getattr(cause, "info", None)
+            code = info.get("retcode") if isinstance(info, dict) else None
+            status = "failed" if is_definite_send_failure(cause) else "unconfirmed"
+            logger.warning(f"[idle_share] group={group_id} stage=send_text error_type={type(cause).__name__} "
+                           f"retcode={code if type(code) is int else '-'} delivery={status}")
+            if status == "failed":
                 await _record_idle_state(db, group_id, previous_human, last_delivery)
-            raise
+            return False
         if not has_message_receipt(receipt):
             return False
         followups.record_delivery(group_id, text, receipt)

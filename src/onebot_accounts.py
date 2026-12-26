@@ -15,6 +15,7 @@ from nonebot.exception import IgnoredException
 from nonebot.message import event_preprocessor
 
 from .group_speech import GroupSpeech
+from .onebot_receipts import has_message_receipt, is_definite_send_failure
 
 
 _event_group = ContextVar("onebot_event_group", default=None)
@@ -64,6 +65,7 @@ class Accounts:
         self.connections_changed = asyncio.Event()
         self.cutover = 0
         self.pending = []
+        self.last_notice = {}
         self.down_since = None
         self.next_refresh = 0
         self.served = set()
@@ -83,6 +85,7 @@ class Accounts:
                 self.memberships = {k: set(v) for k, v in state.get("memberships", {}).items()}
                 self.cutover = state["cutover"]
                 self.pending = state["pending"]
+                self.last_notice = state.get("last_notice", {})
                 self.served = set(state.get("served", self.groups))
                 self.outage_reported = state.get("outage_reported", False)
 
@@ -99,6 +102,7 @@ class Accounts:
                     blocked=sorted(self.blocked),
                     cutover=self.cutover,
                     pending=self.pending,
+                    last_notice=self.last_notice,
                     served=sorted(self.served),
                     outage_reported=self.outage_reported,
                     group_speech={key: asdict(value) for key, value in self.speech.items()},
@@ -342,15 +346,30 @@ class Accounts:
                 None,
             )
             if sender is not None:
-                message = self.pending.pop(0)
-                self.save()
-                token = _sending_account_alert.set(True)
-                try:
-                    await sender.send_private_msg(user_id=int(os.environ["MASTER_QQ"]), message=message, _timeout=5)
-                except Exception as exc:
-                    logger.warning(f"主备提醒投递未确认: {type(exc).__name__}")
-                finally:
-                    _sending_account_alert.reset(token)
+                await self._send_notice(sender)
+
+    async def _send_notice(self, sender):
+        message = self.pending.pop(0)
+        retry = self.last_notice.get("status") == "retry_pending" and self.last_notice.get("message") == message
+        # Persist a claim before I/O. A restart during the call must never replay an uncertain send.
+        self.last_notice = {"message": message, "status": "unconfirmed", "attempted_at": time.time()}
+        self.save()
+        token = _sending_account_alert.set(True)
+        try:
+            receipt = await sender.send_private_msg(user_id=int(os.environ["MASTER_QQ"]), message=message, _timeout=5)
+            if has_message_receipt(receipt):
+                self.last_notice.update(status="sent", message_id=receipt["message_id"])
+        except Exception as exc:
+            if is_definite_send_failure(exc):
+                self.last_notice["status"] = "failed" if retry else "retry_pending"
+                if not retry:
+                    self.pending.insert(0, message)  # One retry on the next health check.
+            self.last_notice["error"] = type(exc).__name__
+        finally:
+            _sending_account_alert.reset(token)
+        if self.last_notice["status"] != "sent":
+            logger.warning(f"主备提醒投递状态 {self.last_notice['status']} error={self.last_notice.get('error', '-')}")
+        self.save()
 
 
 async def memberships(bot):

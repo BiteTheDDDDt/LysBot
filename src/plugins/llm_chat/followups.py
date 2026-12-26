@@ -72,7 +72,12 @@ def without_repeats(messages, represented, *, reference=None):
             if message.role == "user" and message.name and message.content != prefix + expected:
                 prefix += f"【群员-{message.name}】 "
             if message.content == prefix + expected:
-                message = replace(message, content=prefix + pointer)
+                # Keep the original user row as the source of readable links.
+                # The separately rendered reference also contains unrelated data.
+                links = message.user_link_text
+                if message.role == "user" and links is None:
+                    links = message.content
+                message = replace(message, content=prefix + pointer, user_link_text=links)
                 changed = True
         result.append(message)
     if changed and ref_index is not None:

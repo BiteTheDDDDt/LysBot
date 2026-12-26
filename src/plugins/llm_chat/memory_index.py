@@ -170,6 +170,31 @@ def embedding_version(settings: dict) -> str:
     return digest(encode(settings))[:16]
 
 
+def _unembedded_sql(version: str) -> str:
+    # Match the partial index literally. Only internal settings digests are valid.
+    if not re.fullmatch(r"[a-f0-9]{16}", version):
+        raise ValueError("invalid_embedding_version")
+    return f"(vector_version<>'{version}' OR vector_hash<>content_hash)"
+
+
+def vector_backlog(db, sid, gen, chunk_version, version):
+    """Only probe a missing result, never count the whole corpus or vector table."""
+    if db.execute("SELECT 1 FROM memory_index_jobs WHERE session_id=? AND generation=? LIMIT 1",
+                  (sid, gen)).fetchone():
+        return True
+    pending = _unembedded_sql(version)
+    index = db.execute("SELECT sql FROM sqlite_master WHERE name='idx_memory_vectors_pending'").fetchone()
+    if not index or pending not in index[0]:
+        # An embedding rebuild may already have moved the queue to another version.
+        return True
+    # Include exhausted and deferred items, not just jobs eligible for a retry now.
+    return db.execute(
+        f"""SELECT 1 FROM memory_items INDEXED BY idx_memory_vectors_pending
+            WHERE chunk_version=? AND {pending} AND session_id=? AND generation=? LIMIT 1""",
+        (chunk_version, sid, gen),
+    ).fetchone() is not None
+
+
 async def embed(texts: list[str], settings: dict, *, query=False) -> list[bytes]:
     from .local_embedding import encode_local, validate_settings
     validate_settings(settings)
@@ -297,9 +322,7 @@ class MemoryIndex:
         self.task = None
         self.settings = embedding_settings()
         self.version = embedding_version(self.settings)
-        # SQLite needs the same literal predicate in the partial index and its reads.
-        # The version is our local settings digest (16 hex digits), never user input.
-        self._unembedded = f"(vector_version<>'{self.version}' OR vector_hash<>content_hash)"
+        self._unembedded = _unembedded_sql(self.version)
         self.vector_available = False
         self.last_error = None
         self._closing = False

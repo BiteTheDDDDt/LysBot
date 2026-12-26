@@ -474,6 +474,7 @@ async def _investigate_recent(bot: Bot, event: MessageEvent, topic: str):
     from .agent_runner import deliver_reply
     from .chat import _send_research_progress
     from .context_builder import build_context_messages
+    from .incoming import user_link_text
     from .reply_policy import ReplyPolicy
     from .tools import clear_poke_context, set_poke_context
     from .utils import clean_response
@@ -490,6 +491,7 @@ async def _investigate_recent(bot: Bot, event: MessageEvent, topic: str):
     messages = await build_context_messages(
         history=[], session_id=sid, user_id=user_id, group_id=group_id,
         user_content=request, user_name=sender_name, reply_policy=policy,
+        user_link_text=user_link_text(event, topic),
         recent_context=f"指令引用的消息：{quote[:1000]}" if quote else "",
     )
     set_poke_context(group_id, user_id, bot, allow_sender_alias=False)

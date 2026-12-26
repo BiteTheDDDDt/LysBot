@@ -26,6 +26,29 @@ def read(call_id, start, text, source="w:1"):
 
 
 class WebReplayTests(unittest.TestCase):
+    def test_repeated_sources_keep_distinct_answers_and_changed_details(self):
+        def search(call, changed):
+            items = [{"id": "w:same", "url": "https://example.test/a", "title": "标题" * 60},
+                     {"id": "w:changed", "url": "https://example.test/b", "excerpt": changed}]
+            result = {"status": "partial", "warnings": ["freshness_is_prompt_only"], "items": items,
+                      "searched_at": "today", "search_summary": {"content": call, "searched_at": "today",
+                      "related_source_ids": ["w:same", "w:changed"]}}
+            return [{"role": "assistant", "tool_calls": [{"id": call}]},
+                    {"role": "tool", "name": "search_web", "tool_call_id": call, "content": model_result(result)}]
+
+        original = search("第一问", "旧版") + search("第二问", "新版")
+        messages = original.copy()
+        bound_research(messages, {}, measure=measure, budget=40000)
+        self.assertLess(measure(messages), measure(original))
+        self.assertEqual(messages[2:], original[2:])
+        old = json.loads(messages[1]["content"])
+        self.assertEqual(old["items"][0], {"id": "w:same", "repeated_in_latest": True})
+        self.assertEqual(old["items"][1]["excerpt"], "旧版")
+        self.assertEqual(old["search_summary"]["content"], "第一问")
+        self.assertEqual(old["search_summary"]["related_source_ids"], ["w:same", "w:changed"])
+        self.assertIn("标题", original[1]["content"])
+        self.assertEqual(messages[1]["content"].count("today"), 1)
+
     def test_overlapping_reads_only_share_the_same_source_range_and_text(self):
         original = read("a", 0, "前半段相同") + read("b", 3, "相同后半段")
         messages = original.copy()

@@ -4,6 +4,14 @@ import aiosqlite
 
 from .memory_changes import supported_sql
 
+# Delivery already classifies new assistant turns. Only untyped historical
+# records need a marker, at the start of the saved media + caption block.
+GENERATED_MEDIA_SQL = """(role='assistant' AND COALESCE(
+    CASE WHEN json_valid(interaction_json) THEN json_extract(interaction_json,'$.kind')='media' END,
+    content LIKE '【生成图片%' OR content LIKE '【生成语音%' OR content LIKE '【我发送了一张表情包】%'
+    OR content LIKE '【语音%' OR content LIKE '【表情包%'
+))"""
+
 
 class MemoryQueries:
     def __init__(self, get_db: Callable[[], Awaitable[aiosqlite.Connection]]):
@@ -92,11 +100,9 @@ class MemoryQueries:
         hits: List[dict] = []
         wants_messages = "messages" in normalized_sources
         wants_media = "generated_media" in normalized_sources
-        media_markers = ("【生成图片", "【生成语音", "【我发送了一张表情包】")
-
         if wants_messages or wants_media:
             sql = [
-                "SELECT id, role, name, sender_id, content, timestamp "
+                f"SELECT id, role, name, sender_id, content, timestamp, {GENERATED_MEDIA_SQL} AS sent_media "
                 "FROM messages_detail WHERE session_id = ? AND is_thinking = 0"
             ]
             params: List = [session_id]
@@ -121,15 +127,9 @@ class MemoryQueries:
                 sql.append("AND timestamp <= ?")
                 params.append(until)
             if wants_media and not wants_messages:
-                sql.append(
-                    "AND (" + " OR ".join("content LIKE ?" for _ in media_markers) + ")"
-                )
-                params.extend(f"{marker}%" for marker in media_markers)
+                sql.append("AND sent_media")
             elif wants_messages and not wants_media:
-                sql.append(
-                    "AND NOT (" + " OR ".join("content LIKE ?" for _ in media_markers) + ")"
-                )
-                params.extend(f"{marker}%" for marker in media_markers)
+                sql.append("AND NOT sent_media")
             order = "ASC" if normalized_sort == "oldest" else "DESC"
             sql.append(f"ORDER BY timestamp {order}, id {order} LIMIT ?")
             params.append(max(safe_limit * 5, 50) if normalized_sort == "relevance" else safe_limit)
@@ -137,11 +137,7 @@ class MemoryQueries:
                 rows = await cursor.fetchall()
             for row in rows:
                 content = str(row[4] or "")
-                source = (
-                    "generated_media"
-                    if content.startswith(media_markers)
-                    else "messages"
-                )
+                source = "generated_media" if row[6] else "messages"
                 hits.append({
                     "id": f"message:{row[0]}",
                     "message_id": row[0],

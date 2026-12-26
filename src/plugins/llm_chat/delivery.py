@@ -1,7 +1,9 @@
 """Delivery acknowledgements shared by digests and generated media."""
 import asyncio
+import time
 
 from nonebot import logger
+from src.onebot_receipts import has_message_receipt, is_definite_send_failure
 
 from .conversation import ensure_send_allowed
 from .delivery_outbox import DeliveryOutbox
@@ -19,10 +21,6 @@ IMAGE_REJECTION_DETAILS = {
     'message segment "image" is missing required or usable fields',
     'message element "image" requires a file/url source or a complete fast-upload fingerprint',
 }
-
-
-def has_message_receipt(receipt):
-    return isinstance(receipt, dict) and receipt.get("message_id") is not None
 
 
 async def deliver_once(send, *, session_id=None):
@@ -59,6 +57,7 @@ async def deliver_media(bot, *, group_id, user_id, media_type, data, caption: st
     run = current_run.get()
     if run and run.render_media_intro:
         from .memory import memory_manager
+        from .model_types import response_stage
         from .network_retry import remaining_retry_budget
         from .response_safety import INVALID_REPLY
         try:
@@ -69,6 +68,8 @@ async def deliver_media(bot, *, group_id, user_id, media_type, data, caption: st
                 if intro and intro != INVALID_REPLY.rstrip("。"):
                     receipt = await deliver_reply(response, intro, lambda: send(MessageSegment.text(intro)), bot=bot, group_id=group_id)
                     if has_message_receipt(receipt):
+                        if stage := response_stage(response):
+                            run.delivered_intro = (intro, stage, time.time())
                         await memory_manager.add_message(0 if group_id else user_id, "assistant", intro, group_id,
                                                          model_spec=getattr(response, "model_spec", None))
         except Exception as error:
@@ -80,33 +81,6 @@ async def deliver_media(bot, *, group_id, user_id, media_type, data, caption: st
         raise
     await record_tool_delivery(status, receipt)
     return status, receipt
-
-
-def is_ambiguous_image_send_error(error: Exception) -> bool:
-    if isinstance(error, TimeoutError):
-        return True
-    info = getattr(error, "info", None)
-    if not isinstance(info, dict) or info.get("retcode") != 1200:
-        return False
-    detail = "\n".join(str(info.get(key) or "") for key in ("message", "wording")).lower()
-    return "timeout" in detail and ("sendmsg" in detail or "onmsginfolistupdate" in detail)
-
-
-def is_definite_send_failure(error: Exception) -> bool:
-    """Distinguish a negative OneBot response from a lost acknowledgement."""
-    info = getattr(error, "info", None)
-    if is_ambiguous_image_send_error(error) or not isinstance(info, dict):
-        return False
-    detail = " ".join(str(info.get(key) or "") for key in ("message", "wording")).lower()
-    # A gateway can return a nonzero retcode even after QQ accepted the
-    # request, when it couldn't obtain the message sequence / receipt.
-    if any(marker in detail for marker in (
-        "timeout", "timed out", "超时", "connection", "disconnect", "连接",
-        "no message receipt", "delivery was not confirmed",
-    )):
-        return False
-    retcode = info.get("retcode")
-    return type(retcode) is int and retcode != 0 and info.get("status", "failed") == "failed"
 
 
 def _is_image_rejection(info: dict) -> bool:

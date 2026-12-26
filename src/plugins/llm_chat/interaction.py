@@ -83,10 +83,11 @@ class DecisionTrace:
         from .tools import meme_was_sent_this_round
 
         run_id = getattr(getattr(response, "agent_run", None), "id", None)
-        if not turn.sent_meme and meme_was_sent_this_round():
+        if not turn.sent_meme and (turn.interrupted == ("meme", "unconfirmed") or meme_was_sent_this_round()):
             self.data["unconfirmed_parts"] = ["meme"]
             self.finish("unconfirmed", run_id=run_id)
         elif planned_meme and not turn.sent_meme and not turn.sent_anything:
+            self.data["failed_parts"] = ["meme"]
             self.failure("表情包未能发送")
         if turn.sent_anything:
             self.sent(response, message_ids=message_ids, text=bool(turn.sent_texts), meme=turn.sent_meme,

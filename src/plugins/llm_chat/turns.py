@@ -268,10 +268,13 @@ async def send_response_turn(
                 result = await send_picked_meme(meme, allow_reply=is_first and allow_addressing,
                                                 skip_mentions=reserved)
                 logger.info(f"[turn] 发送表情包结果: {result[:100]}")
-                if getattr(result, "delivery_status", None) == "sent":
+                status = getattr(result, "delivery_status", None)
+                if status == "sent":
                     from .tools import get_last_sent_meme
 
                     sent_meme = get_last_sent_meme()
+                elif status in {"failed", "unconfirmed"}:
+                    interrupted = ("meme", status)
         except (Exception, asyncio.CancelledError) as error:
             # Deliberate: a partial send already happened, so stop sending but
             # still return what was delivered for the caller to record. Nothing

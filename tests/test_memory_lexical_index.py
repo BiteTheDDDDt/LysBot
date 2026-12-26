@@ -173,7 +173,7 @@ class LexicalIndexTests(unittest.IsolatedAsyncioTestCase):
                    ORDER BY bm25(memory_fts,1.0,0.4),m.id"""
             )]
         self.assertEqual(len(expected), 3)
-        self.assertEqual([item["id"] for item in found["items"]], [f"i:0:{i}" for i in expected])
+        self.assertEqual([item["id"].rsplit(":", 1)[0] for item in found["items"]], [f"i:0:{i}" for i in expected])
         self.assertEqual(found["warnings"], [])
 
     async def test_knn_rejects_stale_hashes_and_excluded_sources_with_and_without_preselection(self):
@@ -214,7 +214,9 @@ class LexicalIndexTests(unittest.IsolatedAsyncioTestCase):
                     raise sqlite3.OperationalError("interrupted")
 
                 wrapper = Mock(wraps=db)
-                wrapper.execute.side_effect = fetch
+                wrapper.execute.side_effect = lambda sql, args=(): (
+                    fetch(sql, args) if "v.embedding MATCH" in sql else db.execute(sql, args)
+                )
                 yield wrapper
 
         with patch.object(search, "_connect", side_effect=interrupted), patch(

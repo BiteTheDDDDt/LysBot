@@ -61,13 +61,13 @@ master 可用 [`/model provider:model_id`](commands.md) 临时切换当前会话
 
 留空时只用普通 `MODEL_PLANNER`（未指定时继承 `MODEL_GENERAL`）。如要使用 [OpenAI Decisions API](https://developers.openai.com/api/docs/guides/decisions)，另配 `OPENAI_API_KEY` 和 `PLANNER_DECISION_MODEL=openai:gpt-6-luna`。这不是一个工具模型或候选链；只接受单个模型，沿用 `OPENAI_BASE_URL`，该地址须支持 `POST /decisions`。更改后重建 bot 容器。移除这一项即可完全停用，不必修改任何角色。
 
-启用会把符合条件的近期群聊和当前消息作为分类输入，按平台价格收费。隐式接话还会带上当时能看到的 Bot 回复。复读只传附近对话与复读原文。私聊、点名、冷场、戳一戳和等待后重判仍走普通规划。
+启用会把符合条件的近期群聊和当前消息作为分类输入，按平台价格收费。复读只传附近对话与复读原文。私聊、点名、冷场、戳一戳和等待后重判仍走普通规划。
 
 - 主动窗口可选旁听、纯反应、文字接话或交给完整规划。纯反应（`tiny`）可以直接交 Chat，文字接话（`reply`）保留执行规划和检索。需要等待、指定对象或其他动作时交给完整规划。复读只在已有队形里判断群友的意图，玩梗时跟读，办事时旁听。
-- 没有点名的单条群消息只有一段可能的上文时，Decisions 可判断它明确与 Bot 无关并旁听。可能在接话、补充、追问或纠正时交给完整参与规划。分类器不能在这条路径上授权发言或操作。涉及多个对话、图片、引用或 @ 的接话直接用完整规划。
-- 隐式接话提前旁听的置信度门槛为 0.80，主动和复读为 0.50。该值来自分类接口的 confidence 字段，不能当作正确率。日志 `[participation]` 的 `route=decision` 表示省去了一次完整参与判断。
+- 群友没点名但可能在接话时，参与规划在同一次请求中结合上文和 Bot 已送达的回复，判断是否相关及如何回应。
+- 主动参与和复读的置信度门槛为 0.50。该值来自分类接口的 confidence 字段，不能当作正确率。日志 `[participation]` 的 `route=decision` 表示省去了一次完整参与判断。
 - 低置信度、拒答、请求失败或缺少凭据都走原规划链。单次预判不重试，上限取 3 秒、`PLANNER_TOTAL_TIMEOUT` 的 20% 和 `LLM_REQUEST_TIMEOUT` 中最短者，含回退的总预算仍受 `PLANNER_TOTAL_TIMEOUT` 限制。失败时暂时跳过此分类接口，普通对话不受冷却影响。
-- `doctor` 检查本地设置，不验证服务权限。分类请求按 `planner` 记账，调用来源为 `planner:proactive:decision`、`planner:passive:followup:decision` 或 `planner:repeat:decision`。转交普通 LLM 时会另有一笔普通 planner 用量。
+- `doctor` 检查本地设置，不验证服务权限。分类请求按 `planner` 记账，调用来源为 `planner:proactive:decision` 或 `planner:repeat:decision`。转交普通 LLM 时会另有一笔普通 planner 用量。
 
 ## 专用能力究竟能填什么
 

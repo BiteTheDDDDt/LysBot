@@ -25,15 +25,30 @@ _REPORT = """
     LIMIT 2
 """
 
-_BRIEFING = """
+_VERSION = """
+    COALESCE((SELECT value FROM kv_meta WHERE key='memory_generation:'||:sid), '0')
+    || ':' || COALESCE((SELECT value FROM kv_meta WHERE key='memory_correction:'||:sid), '')
+"""
+
+
+async def versioned_briefing(group_id: int, card_data: dict) -> dict:
+    """Include the version in both the claimed payload hash and the stored snapshot."""
+    db = memory_manager._db
+    if db is None or not memory_manager._db_initialized:
+        return card_data
+    rows = await db.execute_fetchall("SELECT " + _VERSION, {"sid": f"group_{group_id}"})
+    version = rows[0][0]
+    return {**card_data, "memory_version": version} if version != "0:" else card_data
+
+
+_BRIEFING = f"""
     SELECT b.card_json, o.payload_sha256
     FROM delivery_outbox o JOIN daily_briefings b ON b.group_id=o.group_id
       AND o.delivery_key='briefing:'||b.group_id||':'||b.briefing_date
     WHERE o.group_id=:gid AND o.message_id=:mid AND o.medium='image' AND o.status='sent'
       AND b.sent_as='image' AND o.updated_at BETWEEN :start AND :end
       AND b.published_at BETWEEN :start AND :end
-      AND NOT EXISTS (SELECT 1 FROM kv_meta WHERE key IN ('memory_generation:'||:sid,
-          'memory_correction:'||:sid) AND value NOT IN ('0',''))
+      AND COALESCE(json_extract(b.card_json,'$.memory_version'),'0:') = ({_VERSION})
     LIMIT 2
 """
 
@@ -65,7 +80,7 @@ async def lookup_card(session_id: str, message_id: int) -> str | None:
                 return _card_sources(body)[0] or None
             return None
 
-        # Digests do not carry a generation. Only reuse original, unchanged snapshots.
+        # Legacy snapshots are valid only in groups with no reset or correction.
         rows = await db.execute_fetchall(_BRIEFING, params)
         if len(rows) == 1:
             from .briefing import build_briefing_text

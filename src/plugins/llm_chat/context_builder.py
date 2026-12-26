@@ -89,6 +89,7 @@ async def build_context_messages(
     user_id: int,
     group_id: Optional[int],
     user_content: Optional[str] = None,
+    user_link_text: str | None = None,
     user_name: Optional[str] = None,
     user_images: Optional[List[str]] = None,
     recent_context: str = "",
@@ -131,6 +132,7 @@ async def build_context_messages(
             LLMMessage(
                 role="user",
                 content=user_content,
+                user_link_text=user_link_text,
                 name=user_name,
                 sender_id=user_id or None,
                 images=user_images if user_images else None,

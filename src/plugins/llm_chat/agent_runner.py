@@ -102,6 +102,7 @@ class AgentRunner:
         self.rejected_tool_calls = 0
         self.no_new_evidence_calls = 0
         self.cache: dict[str, str] = {}
+        self._pending_reads: dict[str, asyncio.Task] = {}
         self.evidence: dict[str, dict] = {}
         self.sources: dict[str, dict] = {}
         self.search_retry_at: dict[str, float] = {}
@@ -136,6 +137,7 @@ class AgentRunner:
         self.text_parts = None
         self.media_delivered = False
         self.render_media_intro = None
+        self.delivered_intro: tuple[str, dict, float] | None = None
         self.context_run_ids = []
         self.working_context = ""
         self.context_questions: list[str] = []
@@ -198,7 +200,7 @@ class AgentRunner:
             m.is_reference or m.is_summary or m.is_thinking
         )]
         for message in supplied[-12:]:
-            register_user_links(self, message.content)
+            register_user_links(self, message.content if message.user_link_text is None else message.user_link_text)
         await self.checkpoint()
 
     async def validate_scope(self):
@@ -209,12 +211,12 @@ class AgentRunner:
 
         def valid():
             with connect(self.memory_path) as db:
-                from .memory_changes import correction_epoch
+                from .memory_changes import correction_epoch, supported_sql, version
+                db.execute("BEGIN")
                 if correction_epoch(db, self.session_id) != self.memory_correction_epoch:
                     return False
                 if generation(db, self.session_id) != self.memory_generation:
                     return False
-                from .memory_changes import active_sql, version
                 for item in self.injected_memories:
                     if item.get("invalidated_by"):
                         continue
@@ -232,23 +234,29 @@ class AgentRunner:
                         continue
                     if kind not in {"summaries", "important_info"}:
                         return False
-                    row = db.execute(f"SELECT * FROM {kind} WHERE id=? AND session_id=? AND {active_sql(kind)}",
+                    row = db.execute(f"SELECT * FROM {kind} WHERE id=? AND session_id=? AND {supported_sql(kind)}",
                                      (int(mid), self.session_id)).fetchone()
                     if not row or version(row) != item["version"]:
                         return False
+                # Windows are keyed by projection ID, not by the originals they cover.
+                # Keep each observed version even when different reads overlap.
                 refs = {
-                    ref for item in self.evidence.values() for ref in item.get("source_ids", []) if ref.startswith("h:")
+                    (ref, item.get("content_hash") if ref == key else item.get("source_hashes", {}).get(ref))
+                    for key, item in self.evidence.items()
+                    for ref in item.get("source_ids") or [key] if ref.startswith("h:")
                 }
-                for ref in refs:
+                for ref, expected in refs:
                     parts = ref.split(":")
-                    if len(parts) != 4 or parts[2] not in SOURCE_TABLES or not parts[3].isdigit():
+                    if (len(parts) != 4 or parts[1] != str(self.memory_generation)
+                            or parts[2] not in SOURCE_TABLES or not parts[3].isdigit()):
                         return False
+                    kind = parts[2]
+                    live = "COALESCE(is_thinking,0)=0" if kind == "messages" else supported_sql(kind)
                     row = db.execute(
-                        f"SELECT content FROM {SOURCE_TABLES[parts[2]]} WHERE id=? AND session_id=?",
+                        f"SELECT content FROM {SOURCE_TABLES[kind]} WHERE id=? AND session_id=? AND {live}",
                         (int(parts[3]), self.session_id),
                     ).fetchone()
-                    item = self.evidence.get(ref, {})
-                    if not row or (item.get("content_hash") and digest(row[0]) != item["content_hash"]):
+                    if not row or (expected and digest(row[0]) != expected):
                         return False
                 return True
 
@@ -340,6 +348,9 @@ class AgentRunner:
         }
         self.status = status
         if answer is not None:
+            intro = self.delivered_intro if self.media_delivered and not answer else None
+            if intro:
+                answer = intro[0]
             cutoff = time.time() - config.agent_context_ttl_seconds
 
             def attributable(key, item):
@@ -366,6 +377,7 @@ class AgentRunner:
                 cited_tokens.update(verdict["evidence_ids"])
             self.final_answer = {
                 "answer": str(answer),
+                **({"delivered_at": intro[2]} if intro else {}),
                 "model_path": self.model_path,
                 "evidence_ids": [ref for ref in eligible if ref in cited_tokens],
                 "read_evidence_ids": [
@@ -594,9 +606,24 @@ class AgentRunner:
                     ]
 
             key += hashlib.sha256(json.dumps(await asyncio.to_thread(version)).encode()).hexdigest()
-        if name in READ_TOOLS and key in self.cache:
+        if name not in READ_TOOLS:
+            return await self._execute_once(name, args, key, call_number, execute_tool)
+        if key in self.cache:
             self.no_new_evidence_calls += 1
             return self.cache[key]
+        if key in self._pending_reads:
+            # Joining a read never transfers ownership of its cancellation.
+            return await asyncio.shield(self._pending_reads[key])
+        task = asyncio.create_task(self._execute_once(name, args, key, call_number, execute_tool))
+        self._pending_reads[key] = task
+        try:
+            return await task
+        finally:
+            self._pending_reads.pop(key, None)
+
+    async def _execute_once(self, name, args, key, call_number, execute_tool):
+        from .tools import MediaValidationFailure
+
         if name in MEDIA_TOOLS and self.remaining() > 0:
             # Only planned media may extend the turn. Repeated calls do not
             # reset its start or grant more time to ordinary research.
@@ -650,6 +677,9 @@ class AgentRunner:
                 data = json.loads(str(result))
             except (TypeError, ValueError):
                 data = {}
+            # Extension results may be plain text, including a number, null or a JSON array.
+            if not isinstance(data, dict):
+                data = {}
             self.outcomes[key] = {
                 "tool": name,
                 "status": data.get("status"),
@@ -674,7 +704,7 @@ class AgentRunner:
             added = bool(name == "inspect_memory" and (
                 data.get("request_interactions") or (data.get("research") or {}).get("sources")
             ))
-            for item in data.get("items", []):
+            for item in data["items"] if isinstance(data.get("items"), list) else ():
                 if isinstance(item, dict) and item.get("id"):
                     prior = self.evidence.get(item["id"])
                     added |= not prior or (
@@ -992,7 +1022,8 @@ class AgentRunner:
                         # Do not ask the model to invent a failure explanation,
                         # or fall back and risk a second billable generation.
                         return MediaFailureResponse(media_failure_reply, usage=accumulated_usage)
-                    if media_sent_this_round and not (self.revise_output or media_followup):
+                    if media_sent_this_round and (self.render_media_intro is not None or
+                                                  not (self.revise_output or media_followup)):
                         # No text part follows the media: the side effect itself
                         # completes the reply. Avoid another model request.
                         log.debug(f"[adapter] 媒体已发送，输出计划中无后续 text，结束 round={tool_round}")

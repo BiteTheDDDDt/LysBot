@@ -35,20 +35,18 @@ class PlannerRouteTests(unittest.IsolatedAsyncioTestCase):
             "is_direct": False, "current_source_ids": (56,),
         } | kwargs))
 
-    async def test_only_clear_unrelated_followups_end_early(self):
-        self.choose.return_value = ("silent", .98)
+    async def test_followup_relevance_and_action_share_one_call(self):
+        self.plan.return_value = '{"action":"silent","reason":"另一段对话"}'
         self.assertEqual((await self.followup()).action, "silent")
-        self.plan.assert_not_awaited()
-        args = self.choose.await_args.kwargs
-        self.assertEqual(set(args["options"]), {"silent", "plan"})
-        self.assertEqual(args["caller"], "planner:passive:followup")
+        self.plan.assert_awaited_once()
+        self.assertEqual(self.plan.await_args.kwargs["caller"], "planner:passive:followup")
         for text in ("甲刚提到午饭", "饭店还开着", "几点开会"):
-            self.assertIn(text, args["context"])
-        for answer in (("silent", .52), ("plan", .99), ("reply", .99)):
-            self.choose.return_value = answer
-            decision = await self.followup(current_message="那还去吃吗")
-            self.assertEqual((decision.action, decision.followup_anchor), ("reply", 31))
-        self.assertEqual(self.plan.await_count, 3)
+            self.assertIn(text, self.plan.await_args.args[0][0].content)
+        self.plan.return_value = '{"action":"reply","parts":["text"],"reason":"在继续问"}'
+        decision = await self.followup(current_message="那还去吃吗")
+        self.assertEqual((decision.action, decision.followup_anchor), ("reply", 31))
+        self.assertEqual(self.plan.await_count, 2)
+        self.choose.assert_not_awaited()
 
     async def test_ambiguous_threads_and_direct_tasks_go_to_planner(self):
         for extra in (dict(is_direct=True), dict(replan=True), dict(has_images=True),

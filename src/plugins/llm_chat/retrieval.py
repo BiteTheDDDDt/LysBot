@@ -14,7 +14,10 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from .logging_setup import memory_logger as log
-from .memory_index import CHUNK_VERSION, FTS_CURSOR, SOURCE_TABLES, connect, digest, embed, encode, generation, tokens
+from .memory_index import (
+    CHUNK_VERSION, FTS_CURSOR, SOURCE_TABLES, connect, digest, embed, encode, generation, tokens, vector_backlog,
+)
+from .memory_queries import GENERATED_MEDIA_SQL
 
 _CURSOR_SECRET = secrets.token_bytes(32)
 _QUERY_STOP_WORDS = frozenset(
@@ -152,10 +155,10 @@ def _read_key(sid, gen, ids, anchor, before, after):
     return digest(encode([sid, gen, ids, anchor, before, after]))
 
 
-def read_cursor(sid, gen, source_id, char_offset):
+def read_cursor(sid, gen, source_id, char_offset, content_hash):
     """Continue one verified original using read_history's default bounds."""
     key = _read_key(sid, gen, [source_id], None, 3, 3)
-    return cursor_encode(key, 0, state={"char_offset": char_offset})
+    return cursor_encode(key, 0, state={"char_offset": char_offset, "content_hash": content_hash})
 
 
 def _source_revisions(db, sid):
@@ -389,7 +392,9 @@ class HistorySearch:
                 mode
                 if (
                     vector is not None
-                    and not any(w in warnings for w in ("vector_backend_unavailable", "vector_query_budget_exhausted"))
+                    and not any(w in warnings for w in (
+                        "vector_backend_unavailable", "vector_query_budget_exhausted", "vector_coverage_incomplete",
+                    ))
                 )
                 or mode not in {"hybrid", "semantic"}
                 else "keyword"
@@ -478,9 +483,7 @@ class HistorySearch:
             for term in terms[:24]:
                 params.extend([term.lower()] * (2 if names else 1))
         if kind == "messages" and "generated_media" in filters["sources"] and "messages" not in filters["sources"]:
-            clauses.append(
-                "role='assistant' AND (content LIKE '%【生成图片%' OR content LIKE '%【语音%' OR content LIKE '%【表情包%')"
-            )
+            clauses.append(GENERATED_MEDIA_SQL)
         # A derived record cannot be redacted one sentence at a time. Exclude
         # it only when one of its own sources is excluded from this search.
         if kind != "messages" and excluded:
@@ -535,7 +538,7 @@ class HistorySearch:
             where, args = self._canonical_where(sid, kind, query, filters, include_names=True)
             where = where.replace(kind + ".", "s.")
             where = re.sub(
-                r"(?<![.\w])(id|session_id|timestamp|provenance_json|is_thinking|sender_id|user_id|role|name|content)\b",
+                r"(?<![.\w])(id|session_id|timestamp|provenance_json|interaction_json|is_thinking|sender_id|user_id|role|name|content)\b",
                 lambda m: "s." + m[0],
                 where,
             )
@@ -714,7 +717,14 @@ class HistorySearch:
             vector_started = time.monotonic()
             try:
                 with self._connect(vectors=True, deadline=deadline - 1) as db:
-                    ranked.append(self._nearest(db, sid, gen, version, vector, filters, metrics, warnings))
+                    db.execute("BEGIN")
+                    nearest = self._nearest(db, sid, gen, version, vector, filters, metrics, warnings)
+                    if not nearest and not any(ranked) and vector_backlog(
+                        db, sid, gen, filters["chunk_version"], version
+                    ):
+                        warnings.append("vector_coverage_incomplete")
+                    else:
+                        ranked.append(nearest)
             except (ImportError, sqlite3.Error, OSError, RuntimeError) as error:
                 warnings.append(
                     "vector_query_budget_exhausted" if "interrupted" in str(error) else "vector_backend_unavailable"
@@ -848,22 +858,22 @@ class HistorySearch:
                 continue
             meta = json.loads(row["metadata_json"])
             links = linked.get(row["id"], ())
+            source_hashes = meta.get("source_hashes", {})
             originals = []
             stale = False
             for source_id in links:
                 source = live.get(("messages", source_id))
                 if not source:
                     continue
-                source_hashes = meta.get("source_hashes", {})
                 if str(source_id) in source_hashes and digest(source["content"]) != source_hashes[str(source_id)]:
                     stale = True
                     break
                 originals.append(self._original_item(source, "messages", gen))
             if stale or not originals:
                 continue
-            if len(originals) < len(links):
-                # A window ID expands to every linked message. Return the matching
-                # originals so their IDs, timestamps and subsequent reads agree.
+            if len(originals) < len(links) or set(source_hashes) != {str(mid) for mid in links}:
+                # Partial matches and unversioned legacy windows can still
+                # expose individually verified originals, never a wider window.
                 items[row["id"]] = originals
                 continue
             # Filtered author results expose only the selected speakers' text.
@@ -876,7 +886,8 @@ class HistorySearch:
             )
             items[row["id"]] = [
                 {
-                    "id": f"i:{gen}:{row['id']}",
+                    # Projection IDs are reused when a new message extends the window.
+                    "id": f"i:{gen}:{row['id']}:{row['content_hash'][:16]}",
                     "kind": row["kind"],
                     "source": row["kind"],
                     "excerpt": content[:500],
@@ -947,6 +958,7 @@ class HistorySearch:
 
     def _read(self, sid, ids, anchor, before, after, cursor, limit):
         with self._connect() as db:
+            db.execute("BEGIN")
             gen = generation(db, sid)
             key = _read_key(sid, gen, ids, anchor, before, after)
             offset = cursor_offset(cursor, key)
@@ -954,25 +966,31 @@ class HistorySearch:
             if not requested or len(requested) > 30:
                 raise ValueError("source_ids_required_max_30")
             refs = []
+            window_hashes = {}
             for ref in requested:
                 parts = str(ref).split(":")
                 if len(parts) < 3 or parts[0] not in {"h", "i"} or int(parts[1]) != gen:
                     raise ValueError("source_expired_or_invalid")
                 if parts[0] == "i":
-                    if len(parts) != 3:
-                        raise ValueError("invalid_source_id")
-                    if not db.execute(
-                        "SELECT 1 FROM memory_items WHERE id=? AND session_id=? AND generation=?",
+                    if len(parts) != 4:
+                        raise ValueError("window_expired_retry_search")
+                    row = db.execute(
+                        "SELECT content_hash,metadata_json FROM memory_items "
+                        "WHERE id=? AND session_id=? AND generation=? AND kind='messages'",
                         (int(parts[2]), sid, gen),
-                    ).fetchone():
-                        raise ValueError("source_not_available_in_scope")
-                    refs.extend(
-                        (r[0], r[1])
-                        for r in db.execute(
-                            "SELECT source_kind,source_id FROM memory_links WHERE item_id=? AND relation='derived_from'",
-                            (int(parts[2]),),
-                        )
-                    )
+                    ).fetchone()
+                    if not row or row["content_hash"][:16] != parts[3]:
+                        raise ValueError("window_expired_retry_search")
+                    # Check originals as well: an image can finish processing
+                    # before the worker updates its projected window.
+                    hashes = json.loads(row["metadata_json"]).get("source_hashes", {})
+                    if not hashes:
+                        raise ValueError("window_expired_retry_search")
+                    for mid in sorted(hashes, key=int):
+                        source = ("messages", int(mid))
+                        if window_hashes.setdefault(source, hashes[mid]) != hashes[mid]:
+                            raise ValueError("window_expired_retry_search")
+                        refs.append(source)
                 else:
                     if len(parts) != 4 or parts[2] not in SOURCE_TABLES:
                         raise ValueError("invalid_source_id")
@@ -1004,6 +1022,8 @@ class HistorySearch:
             refs = list(dict.fromkeys(refs))
             items = []
             state = (cursor_data(cursor).get("state") or {}) if cursor else {}
+            if anchor and cursor and state.get("members") != digest(encode(refs)):
+                raise ValueError("cursor_expired_retry_read")
             char_offset = int(state.get("char_offset", 0))
             used = 0
             next_offset = offset
@@ -1017,11 +1037,15 @@ class HistorySearch:
                 if not self._support_live(db, row, kind, sid):
                     raise ValueError("supporting_source_deleted_or_changed")
                 item = self._original_item(row, kind, gen, full=True)
+                if (kind, source_id) in window_hashes and window_hashes[kind, source_id] != item["content_hash"]:
+                    raise ValueError("window_expired_retry_search")
                 if kind == "messages" and row["interaction_json"]:
                     item["interaction"] = json.loads(row["interaction_json"])
                 if anchor:
                     item["relation"] = "anchor" if item["id"] == anchor else "context"
                 start_char = char_offset if index == offset else 0
+                if start_char and state.get("content_hash") != item["content_hash"]:
+                    raise ValueError("cursor_expired_retry_read")
                 if not 0 <= start_char <= len(item["content"]):
                     raise ValueError("invalid_source_offset")
                 excerpt = item["content"][start_char : start_char + max(0, 12000 - used)]
@@ -1039,10 +1063,15 @@ class HistorySearch:
                     break
             _link_replacements(db, sid, gen, items)
             more = next_offset < len(refs)
+            next_state = {"char_offset": next_char}
+            if next_char:
+                next_state["content_hash"] = items[-1]["content_hash"]
+            if anchor:
+                next_state["members"] = digest(encode(refs))
             return result(
                 "ok" if items else "empty",
                 items,
                 effective_scope={"session_id": sid, "generation": gen},
                 truncated=more,
-                next_cursor=cursor_encode(key, next_offset, state={"char_offset": next_char}) if more else None,
+                next_cursor=cursor_encode(key, next_offset, state=next_state) if more else None,
             )

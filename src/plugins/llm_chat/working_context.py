@@ -150,7 +150,7 @@ async def _history_sources(run, ref, old, checked, updated, limit):
     # Reopen a paginated original where the previous reader actually stopped,
     # then verify the hash of the entire current message before using any text.
     start = 0 if window else (old.get("location") or {}).get("start", 0)
-    cursor = read_cursor(run.session_id, run.memory_generation, ref, start) if start else None
+    cursor = read_cursor(run.session_id, run.memory_generation, ref, start, old.get("content_hash")) if start else None
     result = await HistorySearch(run.memory_path).read(run.session_id, ids=ids, cursor=cursor, limit=limit)
     sources = []
     for fresh in result.get("items", []):
@@ -167,7 +167,7 @@ async def _history_sources(run, ref, old, checked, updated, limit):
                     truncated=fresh["truncated"] or len(fresh["excerpt"]) > len(excerpt),
                     relation="window_member" if window else old.get("relation", "hit"))
         if item["truncated"]:
-            item["next_cursor"] = read_cursor(run.session_id, run.memory_generation, key, end)
+            item["next_cursor"] = read_cursor(run.session_id, run.memory_generation, key, end, fresh["content_hash"])
         if window or old.get("window_id"):
             item["window_id"] = ref if window else old["window_id"]
         checked[key] = {**fresh, **item, "content": excerpt, "context_origin_at": old.get("context_origin_at", updated)}

@@ -62,9 +62,11 @@ class Message:
     model_spec: Optional[str] = None  # Actual text producer, not the configured role default.
     context_section: str | None = None  # Local size accounting only, never sent to the provider.
     planning_content: str | None = None  # Alternate system instructions for execution planning only.
+    user_link_text: str | None = None  # Original user input for link registration, never sent on the wire.
 
     def __post_init__(self):
-        for field in ("role", "content", "name", "images", "timestamp", "reasoning_details", "planning_content"):
+        for field in ("role", "content", "name", "images", "timestamp", "reasoning_details", "planning_content",
+                      "user_link_text"):
             setattr(self, field, unicode_safe(getattr(self, field)))
 
 

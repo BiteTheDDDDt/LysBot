@@ -212,6 +212,18 @@ def _message_bot_ids(context):
     return group_bot_ids(context.self_id) if getattr(context, "group_id", None) else (str(context.self_id),)
 
 
+def user_link_text(event, text: str) -> str:
+    """Only the author's text and explicitly quoted human text supply readable URLs."""
+    resolved = getattr(event, "_llm_resolved_incoming_message", None)
+    reply = getattr(event, "reply", None) or getattr(resolved, "reply_info", None)
+    sender_id = object_value(object_value(reply, "sender"), "user_id")
+    if not sender_id or str(sender_id) in group_bot_ids(getattr(event, "self_id", "")):
+        return text
+    quoted = as_segment_list(object_value(reply, "message"))
+    return "\n".join([text, *(str(data.get("text", "")) for kind, data in map(segment_type_and_data, quoted)
+                              if kind == "text")])
+
+
 def _sender_label(sender: Any, event: MessageEvent) -> str:
     user_id = object_value(sender, "user_id", "")
     if user_id and str(user_id) in _message_bot_ids(event):

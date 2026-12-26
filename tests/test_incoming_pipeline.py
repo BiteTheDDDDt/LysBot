@@ -781,7 +781,6 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mute_during_chat_download_prevents_image_cache_and_aggregation(self):
         event = self.event(Message("看看这张图") + MessageSegment.image(self.image_url))
-        await chat.record_group_message(self.bot, event)
         entered, release = asyncio.Event(), asyncio.Event()
         self.gates.append(release)
 
@@ -791,18 +790,23 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
             return [(url, "c3ludGhldGljLWltYWdl") for url in urls]
 
         with (
-            patch.object(chat, "download_images_as_base64", AsyncMock(side_effect=download)),
+            patch.object(chat, "download_images_as_base64", AsyncMock(side_effect=download)) as fetch,
             patch.object(chat, "_capture_incoming_images") as capture,
             patch.object(chat, "add_to_aggregation_buffer", AsyncMock()) as aggregate,
             patch.object(chat, "handle_single_chat", AsyncMock()) as single,
         ):
-            task = asyncio.create_task(chat.handle_chat(self.bot, event))
-            self.tasks.append(task)
+            # The chat matcher now shares the listener's download, including failures.
+            task = self.spawn_record(event)
             await asyncio.wait_for(entered.wait(), timeout=5)
             raw = await self.rows()
+            self.assertIn("等待识别", raw[0][1])
             chat.pause_group_replies(self.group_id)
             release.set()
             await asyncio.wait_for(task, timeout=5)
+            self.assertTrue(event._llm_record_obsolete)
+            self.assertFalse(hasattr(event, "_llm_downloaded_images"))
+            await chat.handle_chat(self.bot, event)
+        fetch.assert_awaited_once()
         capture.assert_not_called()
         aggregate.assert_not_awaited()
         single.assert_not_awaited()

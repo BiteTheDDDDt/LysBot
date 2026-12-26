@@ -24,7 +24,6 @@ class ChoiceQuestion:
     context: str
     options: dict[str, str]
     action_map: dict[str, str] = field(default_factory=dict)
-    min_confidence: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -91,7 +90,7 @@ class DecisionsBackend:
         # Neither a new action nor tool arguments can come from the classifier.
         action = question.action_map.get(choice, choice)
         accepted = (choice in question.options and action in request.actions
-                    and action in {"silent", "repeat", "reply"} and question.min_confidence <= confidence <= 1)
+                    and action in {"silent", "repeat", "reply"} and 0.5 <= confidence <= 1)
         logger.info(f"[participation] caller={request.caller} choice={choice} "
                     f"confidence={confidence:.3f} route={'decision' if accepted else 'llm'}")
         if not accepted:

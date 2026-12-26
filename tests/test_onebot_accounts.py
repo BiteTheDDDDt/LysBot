@@ -512,6 +512,49 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
         await self.adapter._call_api(self.main, "get_status")
         self.wire.assert_awaited_once()
 
+    async def test_notice_retries_only_a_confirmed_rejection_even_after_restart(self):
+        await self.accounts.observe(self.bots, 0)
+        self.accounts.forced_offline("11")
+        message, = self.accounts.pending
+        rejected = ActionFailed(status="failed", retcode=100, message="rejected")
+        self.spare.send_private_msg.side_effect = [rejected, {"message_id": 15}]
+        await self.accounts.observe(self.bots, 1)
+        self.accounts = Accounts("11", "22", self.path)
+        self.bind_accounts()
+        self.assertEqual(self.accounts.pending, [message])
+        await self.accounts.observe(self.bots, 2)
+        await self.accounts.observe(self.bots, 3)
+        self.assertEqual(self.spare.send_private_msg.await_count, 2)
+        self.assertEqual(self.accounts.pending, [])
+        self.assertEqual(self.accounts.last_notice["message_id"], 15)
+
+    async def test_notice_never_loops_or_replays_uncertain_delivery(self):
+        await self.accounts.observe(self.bots, 0)
+        for outcome, expected, calls in [
+            (ActionFailed(status="failed", retcode=100, message="rejected"), "failed", 2),
+            (ActionFailed(status="failed", retcode=1200, message="sendMsg timeout"), "unconfirmed", 1),
+            (TimeoutError(), "unconfirmed", 1),
+            ({}, "unconfirmed", 1),
+        ]:
+            self.accounts.notice("alert")
+            self.main.send_private_msg = AsyncMock(side_effect=[outcome] * 3)
+            for tick in range(1, 4):
+                await self.accounts.observe(self.bots, tick)
+            reloaded = Accounts("11", "22", self.path)
+            self.assertEqual(reloaded.pending, [])
+            self.assertEqual(reloaded.last_notice["status"], expected)
+            self.assertEqual(self.main.send_private_msg.await_count, calls)
+
+    async def test_cancelled_notice_is_claimed_before_io(self):
+        await self.accounts.observe(self.bots, 0)
+        self.accounts.notice("alert")
+        self.main.send_private_msg.side_effect = asyncio.CancelledError()
+        with self.assertRaises(asyncio.CancelledError):
+            await self.accounts.observe(self.bots, 1)
+        state = Accounts("11", "22", self.path)
+        self.assertEqual(state.pending, [])
+        self.assertEqual(state.last_notice["status"], "unconfirmed")
+
     async def test_account_notice_only_allows_connected_standby_to_notify_master(self):
         checked = False
 

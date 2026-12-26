@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import aiosqlite
+from .paths import data_path
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +74,7 @@ def clean_meme_memory_description(description: str, max_chars: int = 120) -> str
         line = raw_line.strip()
         if not line:
             continue
-        line = re.sub(r"^[*\-\d\.\)\s]+", "", line).strip()
+        line = re.sub(r"^(?:[*-]|\d+[.)])\s+", "", line).strip()
         if not line:
             continue
         line = re.sub(
@@ -108,9 +109,8 @@ class MemeManager:
         self._db_lock = asyncio.Lock()
         self._db_initialized = False
 
-        base = Path(__file__).resolve().parents[3]
-        self._db_path = str(base / "data" / "memes.db")
-        self._files_dir = base / "data" / "memes"
+        self._db_path = str(data_path("memes.db"))
+        self._files_dir = data_path("memes")
         self._files_dir.mkdir(parents=True, exist_ok=True)
 
         # 群级冷却： {group_id: last_sent_ts}
@@ -183,6 +183,7 @@ class MemeManager:
         meme_kind: Optional[str] = "reaction",
         classification_reason: str = "",
         text_sentence_count: Optional[int] = None,
+        existing_only: bool = False,
     ) -> Optional[int]:
         """入库一张表情包。返回 id；hash 已存在则返回已有 id，不重复落盘。"""
         if topic not in ALLOWED_TOPICS:
@@ -199,14 +200,21 @@ class MemeManager:
 
         sha = hashlib.sha256(image_data).hexdigest()
         db = await self._get_db()
-        async with db.execute("SELECT id FROM memes WHERE hash = ?", (sha,)) as cur:
+        async with db.execute("SELECT id, topic FROM memes WHERE hash = ?", (sha,)) as cur:
             row = await cur.fetchone()
-            if row:
-                await self.update_random_eligibility(image_data, random_eligible)
-                await db.execute("UPDATE memes SET meme_kind=?, classification_reason=?, text_sentence_count=?, description=?, memory_description=? WHERE id=?",
-                                 (meme_kind, classification_reason, text_sentence_count, description, memory_description, row[0]))
-                await db.commit()
-                return row[0]
+        if row:
+            await db.execute(
+                """UPDATE memes SET topic=?, meme_kind=?, classification_reason=?, text_sentence_count=?,
+                   description=?, memory_description=?, random_eligible=? WHERE id=?""",
+                (topic, meme_kind, classification_reason, text_sentence_count,
+                 description, memory_description, random_eligible, row[0]),
+            )
+            await db.commit()
+            if row[1] != topic:
+                await self.prune_topic(topic)
+            return row[0]
+        if existing_only:
+            return None  # Quoted and forwarded pictures may refresh a known entry, never create one.
 
         # 落盘：data/memes/<hash[:2]>/<hash>.<ext>
         sub = self._files_dir / sha[:2]

@@ -1,9 +1,10 @@
+import asyncio
 import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import aiosqlite
 import nonebot
@@ -227,6 +228,33 @@ class MemoryRepositoryTests(unittest.IsolatedAsyncioTestCase):
                 messages,
             )
             self.assertEqual(bool(members), bool(text))
+
+    async def test_migration_resumes_verified_prefix_once_even_with_old_completion_marker(self):
+        db = await self.manager._get_db()
+        await db.execute("DELETE FROM kv_meta WHERE key LIKE 'messages_detail_%'")
+        old = [{"role": "user", "content": str(i // 2)} for i in range(201)]
+        await db.execute("INSERT INTO sessions(session_id,messages) VALUES('group_7',?)", (json.dumps(old),))
+        await db.commit()
+        with patch("asyncio.sleep", AsyncMock(side_effect=asyncio.CancelledError())), self.assertRaises(asyncio.CancelledError):
+            await self.manager._migrate_messages_detail_once()
+        query = "SELECT content FROM messages_detail ORDER BY id"
+        self.assertEqual(len(await db.execute_fetchall(query)), 200)
+        await db.execute("INSERT INTO kv_meta VALUES('messages_detail_migrated_v1','1')")
+        await db.commit()
+        await self.manager._migrate_messages_detail_once()
+        await self.manager._migrate_messages_detail_once()
+        self.assertEqual(await db.execute_fetchall(query), [(m["content"],) for m in old])
+
+    async def test_migration_does_not_guess_when_existing_details_are_not_a_prefix(self):
+        db = await self.manager._get_db()
+        await db.execute("DELETE FROM kv_meta WHERE key LIKE 'messages_detail_%'")
+        old = [{"role": "user", "content": "甲"}, {"role": "user", "content": "乙"}]
+        await db.execute("INSERT INTO sessions(session_id,messages) VALUES('group_7',?)", (json.dumps(old),))
+        await db.execute("INSERT INTO messages_detail(session_id,role,content,timestamp) VALUES('group_7','user','乙','t')")
+        await db.commit()
+        await self.manager._migrate_messages_detail_once()
+        self.assertEqual(await db.execute_fetchall("SELECT content FROM messages_detail"), [("乙",)])
+        self.assertFalse(await db.execute_fetchall("SELECT key FROM kv_meta WHERE key LIKE 'messages_detail_%'"))
 
     async def test_schema_migrates_legacy_rows_and_is_repeatable(self):
         async with aiosqlite.connect(self.manager._db_path) as db:

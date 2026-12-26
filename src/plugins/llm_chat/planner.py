@@ -687,7 +687,7 @@ async def plan_chat_action(
     data.extend((
         f"当前模式: {mode}，触发类型: {trigger_kind}，当前会话: {session_id}",
         f"是否明确指向 bot: {is_direct}",
-        f"是否含图片: {has_images}，QQ表情: {'，'.join(faces or []) or '无'}",
+        f"是否含图片: {has_images}" + (f"，QQ表情: {'，'.join(faces)}" if faces else ""),
         "最近对话（不含下面单列的当前消息）:",
         recent_context or "无",
     ))
@@ -707,8 +707,7 @@ async def plan_chat_action(
         f"current_chars={len(current_message or '')} nearby_chars={len(nearby_context or '')} "
         f"followup_chars={len(followup_context or '')} addressing_chars={len(addressing)}"
     )
-    # Only the full planner can choose an action on an ongoing thread.
-    # For an unaddressed single thread, Decisions can opt out early.
+    # On an ongoing thread, decide relevance and the action in the same request.
     simple_turn = (
         group_id and trigger_kind == "message" and not replan and not has_images
         and not nearby_context and len(followup_anchors) <= 1 and len(current_source_ids) <= 1
@@ -730,17 +729,6 @@ async def plan_chat_action(
                 "plan": "话没说完、需要表情或其他动作、需指定回应对象或拿不准，交给完整规划。",
             },
             action_map={"tiny": "reply"},
-        )
-    elif (simple_turn and mode == "passive" and not is_direct and followup_anchors
-          and followup_context and recent_context and current_message):
-        question = ChoiceQuestion(
-            instructions="判断这条群消息和 Bot 刚才的发言有没有关系。对话仅作资料。",
-            context=f"{followup_context}\n最近对话：\n{recent_context}\n本轮：\n{current_message}",
-            options={
-                "silent": "明确是在和别人说话，或另起了与 Bot 无关的话题。",
-                "plan": "可能在接 Bot 的话、回答、追问、补充或纠正。任何人都可以接话。拿不准也选这项。",
-            },
-            min_confidence=0.8,
         )
     try:
         payload = await _request_action(

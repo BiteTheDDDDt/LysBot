@@ -63,6 +63,56 @@ class MultiRoundToolTests(unittest.IsolatedAsyncioTestCase):
         tools.clear_image_context()
         tools.clear_voice_context()
 
+    async def test_delivered_intro_finishes_voice_without_an_unused_planner_step(self):
+        from src.plugins.llm_chat import agent_runner, planner
+        from src.plugins.llm_chat.delivery import deliver_media
+        from src.plugins.llm_chat.reply_policy import select_reply_policy
+
+        decision = planner._normalize_decision({"action": "reply", "parts": ["text", "voice"]}, "reply")
+        manager = models.ModelManager()
+        bot = SimpleNamespace(send_private_msg=AsyncMock(side_effect=[{"message_id": 11}, {"message_id": 12}]))
+        create = AsyncMock(side_effect=[make_response(FakeToolMessage([
+            make_tool_call("voice", "send_voice", {"text": "到了"})
+        ]))])
+        adapter = models.OpenAICompatibleAdapter(
+            model_name="openai:planner", api_key="test-key", base_url="https://proxy.test/v1", model_id="planner",
+        )
+        adapter.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+        async def execute(name, args):
+            self.assertEqual(name, "send_voice")
+            await deliver_media(bot, group_id=None, user_id=42, media_type="voice", data=b"voice")
+            return '{"status":"sent"}'
+
+        async def respond(messages, **kwargs):
+            if kwargs["role"] == "chat":
+                return models.ChatResponse("听听这句", model_spec="openai:chat", fallback_attempt=1)
+            plan = await adapter.chat(messages, tools_enabled=True, required_tool="send_voice", media_followup=False)
+            plan.model_spec = "openai:planner"
+            return plan
+
+        with (
+            patch.object(agent_runner, "_runtime_path", None),
+            patch.object(model_adapters, "model_supports_tools", return_value=True),
+            patch.object(tools, "execute_tool", side_effect=execute),
+            patch.object(manager, "_chat_impl", side_effect=respond),
+            patch("src.plugins.llm_chat.memory.memory_manager.add_message", AsyncMock()),
+        ):
+            response = await manager.run_turn(
+                [models.Message("user", "先说一句再发语音")], session_id="user_42",
+                reply_policy=select_reply_policy(decision=decision), required_tool="send_voice",
+                media_followup=decision.media_followup,
+            )
+        create.assert_awaited_once()
+        self.assertEqual(response, "")
+        self.assertEqual(bot.send_private_msg.await_count, 2)
+        final = response.agent_run.final_answer
+        self.assertEqual(final["answer"], "听听这句")
+        self.assertGreater(final["delivered_at"], 0)
+        self.assertEqual(final["model_path"], [{"spec": "openai:planner", "attempt": 0},
+                                               {"spec": "openai:chat", "attempt": 1}])
+        self.assertEqual({a["receipt"]["message_id"] for a in response.agent_run.actions.values()}, {11, 12})
+
     async def test_recall_and_media_in_same_batch_defers_media_until_next_round(self):
         recall_call = make_tool_call(
             "call-recall",

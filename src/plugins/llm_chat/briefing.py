@@ -312,6 +312,8 @@ async def deliver_briefing(
     briefing_date: date | str | None = None,
 ) -> str:
     """发送简报，并避免在图片回执超时时误发一份文本副本。"""
+    from .card_receipts import versioned_briefing
+
     image_message = None
     try:
         raw_image = await asyncio.to_thread(image_path.read_bytes)
@@ -321,6 +323,8 @@ async def deliver_briefing(
         logger.warning(
             f"[每日简报] 群 {group_id} 图片读取失败，回退文本简报: {prepare_error}"
         )
+    if image_message:
+        card_data = await versioned_briefing(group_id, card_data)
     outcome = await deliver_digest(
         bot, group_id, outbox=DeliveryOutbox(memory_manager._db_path),
         key=briefing_delivery_key(group_id, briefing_date), payload=card_data,

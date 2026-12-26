@@ -39,7 +39,7 @@ from .conversation import (
 )
 from .agent_runner import DeliveryUncertain, deliver_reply as _deliver_agent_reply
 from .incoming import (
-    ResolvedIncomingMessage, format_sender_name, resolve_incoming_message,
+    ResolvedIncomingMessage, format_sender_name, resolve_incoming_message, user_link_text,
     object_value, segment_type_and_data, as_segment_list, clear_mention_cache,
 )
 from .image_references import ImageReference, image_reference_store, reference_marker
@@ -91,6 +91,10 @@ async def _send_research_progress(bot, event, text, user_id, group_id, *, payloa
                                          bot=bot, group_id=group_id)
     await memory_manager.add_message(0 if group_id else user_id, "assistant", "[检索进展，非最终结论] " + text, group_id, model_spec=getattr(text, "model_spec", None))
     return receipt
+
+
+def _with_faces(text: str, faces: list[str]) -> str:
+    return f"{text.rstrip()} [收到QQ表情：{'，'.join(faces)}]".strip() if faces else text
 
 
 # ===== 消息聚合缓冲区 =====
@@ -167,9 +171,9 @@ def _reserve_image_slot(event):
 WaitKey = tuple[int, frozenset[int]]
 planner_wait_tasks: dict[WaitKey, asyncio.Task] = {}
 
-# 群消息序号：用于判断 bot 生成回复期间，原消息后面是否已经插入了较多新消息。
+# Arrival order is fixed before image downloads or any other awaited work.
 group_message_orders: dict[int, int] = {}
-group_message_order_by_id: dict[int, OrderedDict[str, int]] = {}
+_latest_direct: dict[int, OrderedDict[int, int]] = {}
 GROUP_MESSAGE_ORDER_CACHE_SIZE = 500
 # How much recent group chatter the passive planner reads when re-checking.
 REPLY_JUDGE_WINDOW_SECONDS = 120
@@ -400,24 +404,21 @@ def _mark_group_message_seen(event: GroupMessageEvent) -> int:
     group_id = event.group_id
     next_order = group_message_orders.get(group_id, 0) + 1
     group_message_orders[group_id] = next_order
-
-    message_id = _get_event_message_id(event)
-    if message_id is not None:
-        order_cache = group_message_order_by_id.setdefault(group_id, OrderedDict())
-        order_cache[str(message_id)] = next_order
-        while len(order_cache) > GROUP_MESSAGE_ORDER_CACHE_SIZE:
-            order_cache.popitem(last=False)
-
+    event._llm_group_order = next_order
     return next_order
 
 
-def _get_group_message_order(event: GroupMessageEvent) -> int:
-    message_id = _get_event_message_id(event)
-    if message_id is not None:
-        order = group_message_order_by_id.get(event.group_id, {}).get(str(message_id))
-        if order is not None:
-            return order
-    return group_message_orders.get(event.group_id, 0)
+def _note_direct_request(event: GroupMessageEvent) -> None:
+    latest = _latest_direct.setdefault(event.group_id, OrderedDict())
+    order = getattr(event, "_llm_group_order", None) or _mark_group_message_seen(event)
+    if order <= latest.get(event.user_id, 0):
+        return
+    latest[event.user_id] = order
+    latest.move_to_end(event.user_id)
+    if len(latest) > GROUP_MESSAGE_ORDER_CACHE_SIZE:
+        latest.popitem(last=False)
+    _cancel_planner_wait(event.group_id, frozenset((event.user_id,)))
+    proactive_manager.cancel_wait(event.group_id)
 
 
 def _build_assistant_history_text(response_text: str, sent_meme: Optional[dict]) -> str:
@@ -683,6 +684,7 @@ async def close_chat_tasks() -> None:
     await asyncio.gather(*tasks, return_exceptions=True)
     planner_wait_tasks.clear()
     aggregation_buffers.clear()
+    _latest_direct.clear()
     image_reference_store.clear()
     clear_mention_cache()
 
@@ -700,7 +702,7 @@ async def add_to_aggregation_buffer(bot: Bot, event: GroupMessageEvent,
     buffer.messages.append(PendingMessage(
         user_id=event.user_id,
         sender_name=event.sender.card or event.sender.nickname or str(event.user_id),
-        message=message, event=event, group_message_order=_get_group_message_order(event),
+        message=message, event=event, group_message_order=getattr(event, "_llm_group_order", 0),
         images_base64=images_base64, faces=faces,
         # Plan the complete batch after collecting it.
         planner_decision=None,
@@ -801,7 +803,7 @@ def _capture_incoming_images(event: MessageEvent, downloaded: list[tuple[str, st
         )
         ref = image_reference_store.remember(sid, encoded, label)
         references.append(ref)
-    setattr(event, "_llm_image_references", references)
+    event._llm_image_references = references
     return references
 
 
@@ -908,6 +910,8 @@ async def _record_group_message(bot: Bot, event: GroupMessageEvent):
     raw_sender_name = event.sender.card or event.sender.nickname or str(user_id)
     sender_name = format_sender_name(raw_sender_name)
     raw_text = event.get_plaintext().strip()
+    if _group_message_direction(event, raw_text)[0]:
+        _note_direct_request(event)
     segments = event.message if raw_text else getattr(event, "original_message", None) or event.message
     kinds = {segment_type_and_data(seg)[0] for seg in as_segment_list(segments)}
     if not raw_text and not kinds:
@@ -975,13 +979,11 @@ async def _enrich_group_record(bot, event, resolved, stored_message, sender_name
     user_id, group_id = event.user_id, event.group_id
     plain_message, message = resolved.plain_text, resolved.compose()
     is_to_bot, directed_at_other = _group_message_direction(event, plain_message)
-    image_urls = resolved.image_urls
     direct_image_urls = set(resolved.direct_image_urls)
 
-    downloaded_images = await download_images_as_base64(image_urls)
-    ensure_current_session()
+    downloaded_images = await _download_event_images(event, resolved)
     images_base64 = [b64 for _, b64 in downloaded_images]
-    references = _capture_incoming_images(event, downloaded_images)
+    references = _current_image_references(event, images_base64)
 
     faces = resolved.faces
 
@@ -1000,7 +1002,7 @@ async def _enrich_group_record(bot, event, resolved, stored_message, sender_name
     has_meme_image = False
     # 如果有图片，识别图片内容（同时顺手判定是否表情包并入库）
     if images_base64:
-        from .memes import clean_meme_memory_description, meme_manager
+        from .memes import meme_manager
         image_descriptions = {}
         background = not is_to_bot and not getattr(event, "_llm_image_followups", None)
         analyses = await asyncio.gather(*(
@@ -1014,7 +1016,8 @@ async def _enrich_group_record(bot, event, resolved, stored_message, sender_name
                 meta = analyses[idx]
                 if isinstance(meta, BaseException):
                     raise meta
-                desc = clean_meme_memory_description(meta.get("description") or "", max_chars=300)
+                # Keep the vision transcript intact. Only meme storage needs a short label.
+                desc = (meta.get("description") or "").strip()
                 if not desc:
                     logger.warning(f"[图片识别] 空描述，已忽略: group_id={group_id}, index={idx}")
                     continue
@@ -1024,7 +1027,9 @@ async def _enrich_group_record(bot, event, resolved, stored_message, sender_name
                 references[idx] = ref
                 image_descriptions[url] = (reference_marker(ref), desc)
                 is_direct_image = url in direct_image_urls
-                if type(meta.get("random_eligible")) is bool:
+                classified_meme = (meta.get("is_meme") and meta.get("topic")
+                                   and meta.get("meme_kind") in {"reaction", "joke"})
+                if not classified_meme and meta.get("random_eligible") is False:
                     import base64 as _b64
                     await meme_manager.update_random_eligibility(
                         _b64.b64decode(img_b64), meta["random_eligible"],
@@ -1033,7 +1038,7 @@ async def _enrich_group_record(bot, event, resolved, stored_message, sender_name
                 if is_direct_image and meta.get("is_meme"):
                     has_meme_image = True
                 # 表情包采集
-                if is_direct_image and meta.get("is_meme") and meta.get("topic"):
+                if classified_meme:
                     try:
                         import base64 as _b64
                         raw = _b64.b64decode(img_b64)
@@ -1056,6 +1061,7 @@ async def _enrich_group_record(bot, event, resolved, stored_message, sender_name
                             meme_kind=meta.get("meme_kind"),
                             classification_reason=meta.get("classification_reason", ""),
                             text_sentence_count=meta.get("text_sentence_count"),
+                            existing_only=not is_direct_image,
                         )
                     except Exception as e:
                         logger.warning(f"[meme] 入库失败: {e}")
@@ -1082,13 +1088,7 @@ async def _enrich_group_record(bot, event, resolved, stored_message, sender_name
     if unmentioned_refs:
         formatted_content += "\n" + _image_reference_text(unmentioned_refs)
 
-    # 如果有表情
-    if faces:
-        face_text = "，".join(faces)
-        if formatted_content == f"【群员-{sender_name}】 ":
-            formatted_content = f"【群员-{sender_name}】 [收到QQ表情：{face_text}]"
-        else:
-            formatted_content = f"{formatted_content} [收到QQ表情：{face_text}]"
+    formatted_content = _with_faces(formatted_content, faces)
 
     # 群聊使用 user_id=0 表示群组会话，而不是发送者的 user_id
     logger.info(f"[群聊记忆] 记录消息: group_id={group_id}, sender={sender_name}, msg={formatted_content[:50]}...")
@@ -1131,7 +1131,7 @@ async def _enrich_group_record(bot, event, resolved, stored_message, sender_name
     # A caption and its image arrive together. The planner needs the same
     # bounded visual background it already sees for a caption sent just after a picture.
     trigger_content = proactive_content
-    if image_urls and plain_message.strip():
+    if resolved.image_urls and plain_message.strip():
         trigger_content = unsolicited_view(formatted_content, include_observation=True)
     await proactive_manager.try_proactive(
         bot, group_id, trigger_content, user_id, request_text=plain_message, _recorded=True,
@@ -1237,7 +1237,8 @@ def _format_nearby_context(pending, directed, collected_until):
             message_id = _get_event_message_id(pm.event)
             nearby[message_id if message_id is not None else id(pm.event)] = (
                 getattr(pm.event, "_llm_memory_source_id", None),
-                {"message_id": message_id, "user_id": pm.user_id, "name": pm.sender_name, "text": pm.message},
+                {"message_id": message_id, "user_id": pm.user_id, "name": pm.sender_name,
+                 "text": _with_faces(pm.message, pm.faces)},
             )
     if not nearby:
         return "", {}
@@ -1279,6 +1280,19 @@ async def download_images_as_base64(urls: list[str]) -> list[tuple[str, str]]:
     return await process_image_urls(urls)
 
 
+async def _download_event_images(event, resolved):
+    """The record and response matchers share one result, including failed slots."""
+    downloaded = getattr(event, "_llm_downloaded_images", None)
+    if downloaded is None:
+        downloaded = await download_images_as_base64(resolved.image_urls)
+        ensure_current_session()
+        _capture_incoming_images(event, downloaded)
+        encoded_by_url = dict(downloaded)
+        event._llm_image_slots = [encoded_by_url.get(url) for url in resolved.image_slots]
+        event._llm_downloaded_images = downloaded
+    return downloaded
+
+
 @dataclass
 class PreparedIncomingMessage:
     """One normalized inbound message, shared by the group and private paths."""
@@ -1299,18 +1313,12 @@ async def prepare_incoming_message(bot: Bot, event: MessageEvent) -> PreparedInc
     plain_text = resolved.response_text if resolved.response_text is not None else resolved.plain_text
     _, plain_text = extract_trigger_word(plain_text)
 
-    downloaded = await download_images_as_base64(resolved.image_urls)
-    ensure_current_session()
-    _capture_incoming_images(event, downloaded)
-
-    encoded_by_url = dict(downloaded)
-    image_slots = [encoded_by_url.get(url) for url in resolved.image_slots]
-    event._llm_image_slots = image_slots
+    downloaded = await _download_event_images(event, resolved)
     return PreparedIncomingMessage(
         resolved=resolved,
         plain_text=plain_text,
         message=resolved.compose(plain_text),
-        image_slots=image_slots,
+        image_slots=event._llm_image_slots,
         images_base64=[encoded for _, encoded in downloaded],
         faces=resolved.faces,
     )
@@ -1340,8 +1348,7 @@ async def _handle_chat(bot: Bot, event: MessageEvent):
     group_id = event.group_id
     direct = _group_message_direction(event, event.get_plaintext())[0]
     if direct:
-        _cancel_planner_wait(group_id, frozenset((event.user_id,)))
-        proactive_manager.cancel_wait(group_id)
+        _note_direct_request(event)
 
     prepared = await prepare_incoming_message(bot, event)
 
@@ -1543,11 +1550,7 @@ async def _do_handle_single_chat(bot: Bot, event: MessageEvent, message: str,
         raw_sender_name = str(user_id)
         sender_name = format_sender_name(raw_sender_name)
 
-    # 加入表情信息
-    if faces:
-        face_text = "，".join(faces)
-        display_message = f"{display_message} [收到QQ表情：{face_text}]"
-
+    display_message = _with_faces(display_message, faces)
     user_content = display_message
     user_images = images_base64 if images_base64 else None
     caller = "chat:plain"
@@ -1625,6 +1628,7 @@ async def _do_handle_single_chat(bot: Bot, event: MessageEvent, message: str,
         user_id=user_id,
         group_id=group_id,
         user_content=user_content,
+        user_link_text=user_link_text(event, current_request_text(event, message)),
         user_name=sender_name if isinstance(event, GroupMessageEvent) else None,
         user_images=user_images,
         extra_system=image_guidance,
@@ -1718,7 +1722,7 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
         mid = _get_event_message_id(pm.event)
         label = f"#{mid} " if mid is not None else ""
         lines.append(f"{label}【群员-{format_sender_name(pm.sender_name)} QQ:{pm.user_id}】 "
-                     f"{_planner_message(pm.event, pm.message)}")
+                     f"{_planner_message(pm.event, _with_faces(pm.message, pm.faces))}")
     proactive_manager.set_planner_cooldown(group_id)
     decision = await _plan_chat_request(
         bot, pending_messages[0].event,
@@ -1733,7 +1737,7 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
         represented=represented, replan=bool(_wait_replans),
         current_source_ids=current_source_ids,
         has_images=any(pm.images_base64 for pm in pending_messages),
-        faces=[face for pm in pending_messages for face in pm.faces], default_action="reply" if direct else "silent",
+        default_action="reply" if direct else "silent",
     )
     if decision is None:
         return
@@ -1744,12 +1748,31 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
         remaining = config.planner_wait_max_seconds - (loop.time() - started)
         mode = "direct" if direct else "followup"
         if remaining > 0 and _wait_replans < config.planner_wait_max_replans:
+            # A replacement can arrive while the first planner is still deciding
+            # to wait. Exclude only those authors, keeping other requests intact.
+            orders = {}
+            for pm in pending_messages:
+                orders[pm.user_id] = max(orders.get(pm.user_id, 0), pm.group_message_order)
+
+            async def current_batch():
+                latest = _latest_direct.get(group_id, {})
+                stale = {uid for uid, order in orders.items() if order and order < latest.get(uid, 0)}
+                if stale:
+                    ids = _current_source_ids(pm.event for pm in pending_messages if pm.user_id in stale)
+                    await end_wait(f"group_{group_id}", ids, mode, decision, "cancelled")
+                if stale == orders.keys():
+                    return []
+                return [pm for pm in collected if pm.user_id not in stale]
+
+            if not await current_batch():
+                return
             _cancel_planner_wait(*key)
             async def resume():
                 try:
                     await asyncio.sleep(min(decision.wait_delay_seconds, remaining))
-                    await handle_merged_chat(bot, group_id, collected,
-                        _wait_started_at=started, _wait_replans=_wait_replans + 1, _collected_until=_collected_until)
+                    if batch := await current_batch():
+                        await handle_merged_chat(bot, group_id, batch,
+                            _wait_started_at=started, _wait_replans=_wait_replans + 1, _collected_until=_collected_until)
                 except asyncio.CancelledError:
                     await end_wait(f"group_{group_id}", current_source_ids, mode, decision, "cancelled")
                     raise
@@ -1862,9 +1885,9 @@ async def _do_handle_merged_chat(
     all_images = []
 
     for pm in pending_messages:
-        if pm.message:
+        if pm.message or pm.faces:
             formatted_name = format_sender_name(pm.sender_name)
-            combined_text_parts.append(f"【群员-{formatted_name} QQ:{pm.user_id}】 {pm.message}")
+            combined_text_parts.append(f"【群员-{formatted_name} QQ:{pm.user_id}】 {_with_faces(pm.message, pm.faces)}")
         if pm.images_base64:
             all_images.extend(pm.images_base64)
         image_context = _group_image_context(pm.event, pm.images_base64)
@@ -1918,6 +1941,8 @@ async def _do_handle_merged_chat(
         user_id=0,
         group_id=group_id,
         user_content=user_content,
+        user_link_text="\n".join(user_link_text(pm.event, current_request_text(pm.event, pm.message))
+                                 for pm in pending_messages),
         user_images=all_images[:max(1, int(config.incoming_images_limit))] if all_images else None,
         extra_system=situation_hint,
         reply_policy=reply_policy,

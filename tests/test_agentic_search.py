@@ -892,7 +892,7 @@ class SearchStorageTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.to_thread(self.index._commit_vectors, rows, vectors)
         with patch("src.plugins.llm_chat.retrieval.embed", AsyncMock(return_value=[closest])):
             found = await self.search.search("group_7", query="图形处理器", mode="semantic")
-        self.assertEqual(found["items"][0]["id"], f"i:0:{target['id']}")
+        self.assertEqual(found["items"][0]["id"], f"i:0:{target['id']}:{target['content_hash'][:16]}")
 
     async def test_web_cache_is_purged_even_when_vector_extension_is_disabled(self):
         from src.plugins.llm_chat.web_search import cache_root
