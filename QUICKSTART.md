@@ -75,7 +75,7 @@ docker compose exec bot python scripts/doctor.py --json --runtime
 docker compose exec bot python scripts/healthcheck.py
 ```
 
-1. 等待运行诊断通过、健康检查输出 `ready`。首次登录或反向连接完成前可能显示 `unhealthy`，按[运行诊断](docs/ai-operations.md#结构化诊断)核对连接及 QQ 在线状态，避免反复重建容器。
+1. 等待本次启动产生[新心跳](docs/ai-operations.md#结构化诊断)、运行诊断通过、健康检查输出 `ready`。首次登录或反向连接完成前可能显示 `unhealthy`，按[运行诊断](docs/ai-operations.md#结构化诊断)核对连接及 QQ 在线状态，避免反复重建容器。
 2. 在允许测试的群里 @ bot 并提出明确的问题，例如“请查一下你现在的群名片”。确认 QQ 实际收到文字回复，并核对工具是否查到了当前名片。任何人可用 `/status` 查看账号分工、最近成功回复和模型路由，master 可用 `/usage` 查用量。详见 [QQ 使用手册](docs/commands.md)。
 3. 按[本地检索检查](docs/ai-operations.md#本地检索检查)查看后台索引进度。分别报告版本与 SHA、实际使用的模型、QQ 验证结果和向量覆盖情况。
 
@@ -84,3 +84,5 @@ docker compose exec bot python scripts/healthcheck.py
 ## 本地 Python 开发
 
 调试和测试使用 Python 3.11+ 虚拟环境，执行 `python -m pip install -e ".[dev]"`。日常验证见[贡献指南](CONTRIBUTING.md)。需要本地联调时，在独立目录配置 `.env`，按需运行 `python scripts/prepare_local_embedding.py`，再执行 `python bot.py`。网关和 bot 都直接运行在同一宿主机且使用默认端口时，连接地址为 `ws://127.0.0.1:8080/onebot/v11/ws`。
+
+调试图卡时建议用仓库镜像复查成图。本机 Python 使用系统字体，若出现方框、缺字或组合表情拆开，可按[字体检查](docs/ai-operations.md#卡片与字体)排查。

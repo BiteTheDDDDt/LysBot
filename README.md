@@ -15,7 +15,7 @@ LysBot 是一个能接话、记得前情、也能自己查资料的 QQ 群友。
 | 看看 Lys 在意什么 | 开启[角色做梦](docs/configuration.md#角色做梦)后，Lys 可以从经历里选一件想试的事，试过再决定是否留下这份偏好。master 私聊发送 [`/self`](docs/commands.md#查看梦的片段) 查看近况和梦。默认关闭。 |
 | 找回以前的约定 | 问「上次说好几点出发，后来改过吗？」它可以先找相关片段，再回读原话，区分不同群友的说法。 |
 | 追问依据或纠错 | 用 `/memory` 看自己在当前会话的记忆。可以追问依据，预览归属或内容纠正，确认后再修改，也能撤销。 |
-| 查证与比较 | 用 `/dczx` 调查最近的说法，或直接请它做比较。普通群聊中的调查可以发成带结论和图外来源链接的报告卡，也可以用 QQ 合并转发保留可复制的长文。 |
+| 查证与比较 | 用 `/dczx` 调查最近的说法，也能直接请它查官网，或在配置后[查知乎和小红书](docs/configuration.md#社区检索)。普通群聊里的长回答可以做成[报告卡或合并转发](docs/configuration.md#回复对象与呈现形式)。 |
 | 查群资料、处理图片和语音 | 可以问群主是谁、看成员或群头像，按配置启用联网搜索、识图、语音、生图和参考图编辑。 |
 | 看群里的一天 | 「今日博物志」汇集群像、群友画像和近期活跃趋势。每日新闻可按群内兴趣筛选。 |
 | 了解运行状态 | `/status` 对群友开放，展示账号状态、最近回复链路和模型回退。管理命令和权限见 [QQ 命令](docs/commands.md)。 |
@@ -53,7 +53,7 @@ LysBot 是一个能接话、记得前情、也能自己查资料的 QQ 群友。
 | 只开基础聊天，按需加能力 | [配置示例](.env.example) · [模型协议与选型](docs/providers.md) · [CLIProxyAPI](docs/cliproxyapi.md) |
 | 给规划、聊天和识图分别选模型，配置回退顺序 | [多模型示例](.env.models.example) · [模型配置](docs/configuration.md) |
 | 换人设、补资料和参考图、调整主动互动、接入两个 QQ | [配置手册](docs/configuration.md) |
-| 查用量、排查漏答、维护检索索引或升级 | [AI 操作说明](docs/ai-operations.md) · [架构排查入口](docs/architecture.md#从现象定位) |
+| 查用量、排查漏答、维护检索索引或升级 | [Planner 用量](docs/ai-operations.md#模型用量与-planner-开销) · [架构排查入口](docs/architecture.md#从现象定位) · [AI 操作说明](docs/ai-operations.md) |
 | 注册工具，或把任务完成通知发给管理员 | [扩展接口](docs/extensions.md) · [本地队列示例](examples/queued_notifications/README.md) |
 
 ```text

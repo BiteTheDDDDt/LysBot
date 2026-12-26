@@ -74,7 +74,7 @@ GOOGLE_API_KEY=replace-with-your-google-key
 回到 [快速部署](../QUICKSTART.md) 完成构建、setup、doctor、自备 QQ 网关的接入和实际回复验证。使用本仓库的模型网关覆盖文件时，后续 Compose 命令都带上两个文件。例如修改 Bot 的 `.env` 后，使用以下命令重建 Bot 容器。
 
 ```bash
-docker compose -f compose.yaml -f compose.cliproxyapi.yaml up -d --force-recreate bot
+docker compose -f compose.yaml -f compose.cliproxyapi.yaml up -d --no-deps --force-recreate bot
 ```
 
 - 连接失败先检查网络、服务名和端口。401 核对本地访问密钥和上游授权状态。429 区分限流、模型冷却与额度耗尽，避免盲目增加重试次数。

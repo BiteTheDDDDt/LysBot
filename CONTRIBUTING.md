@@ -4,7 +4,7 @@
 
 ## 开发环境与验证
 
-在仓库根目录使用 Python 3.11 或更高版本的虚拟环境。Ubuntu 上先安装 `fonts-noto-cjk`，与 Docker 镜像的中文字体保持一致。Windows 会优先寻找微软雅黑等本地字体。Pillow 缺少可用中文字体时仍可能生成 PNG，字形和换行会有差异。
+在仓库根目录使用 Python 3.11 或更高版本的虚拟环境。Ubuntu 上先安装 `fonts-noto-cjk`、`fonts-noto-color-emoji` 和 `libfribidi0`，与 [Docker 镜像](Dockerfile) 的字体和排版环境保持一致。Windows 会优先寻找微软雅黑等本地字体。Pillow 缺少可用中文字体时仍可能生成 PNG，字形和换行会有差异。
 
 ```bash
 python -m pip install -e ".[dev]"
@@ -13,7 +13,7 @@ python scripts/smoke_test.py
 git diff --check
 ```
 
-[GitHub Actions](.github/workflows/tests.yml) 在推送、拉取请求和手动触发时，分别在 Ubuntu、Windows 上用 Python 3.11 和 3.13 跑单元测试与冒烟测试。工作流不负责部署或发布。结果见 [Actions 记录](https://github.com/BiteTheDDDDt/LysBot/actions)。
+[GitHub Actions](.github/workflows/tests.yml) 在推送、拉取请求和手动触发时，分别在 Ubuntu、Windows 上用 Python 3.11 和 3.13 跑单元测试与冒烟测试。Linux 还会强制检查彩色表情的实际像素和组合排版。工作流不负责部署或发布。结果见 [Actions 记录](https://github.com/BiteTheDDDDt/LysBot/actions)。
 
 - `run_tests.py` 使用临时数据和虚构凭据，禁用 HTTPX 传输。按文件运行可用 `python scripts/run_tests.py -p test_command_matching.py`。
 - `smoke_test.py` 在临时目录启动真实 Bot 进程，用本地模型桩和模拟 OneBot 验证消息与回执。两项检查都不需要真实 QQ、模型凭据或 `.env`。
@@ -27,16 +27,25 @@ git diff --check
 | 关注点 | 从哪里读 |
 | --- | --- |
 | 启动与网关 | [bot.py](bot.py) 加载核心与扩展。[bootstrap.py](src/bootstrap.py) 准备环境，[onebot_accounts.py](src/onebot_accounts.py) 判断账号归属和在线状态，[group_speech.py](src/group_speech.py) 管理群内发言状态 |
-| 入站与聚合 | `incoming.py` 展开引用、转发、提及与图片，`chat.py` 串联入库、聚合、规划和回复，`interaction.py` 将决策和回执关联到原消息 |
+| 入站与聚合 | `incoming.py` 展开引用、转发、提及与图片，`chat.py` 串联入库、聚合与等待，`_reply_to_messages` 统一私聊和群聊的执行与投递，`interaction.py` 将决策和回执关联到原消息 |
 | 群聊参与 | `planner.py` 决定初始动作，`followups.py` 管理接话线索，`proactive.py`、`repeat.py` 和 `idle_memes.py` 对应普通主动、复读与冷场分享 |
 | 模型路由 | `roles.py` 解析用途和回退顺序，`providers.py` 描述协议能力，`models.py` 选择候选和缓存适配器，`model_adapters.py` 处理请求协议 |
 | 执行规划 | `model_turn.py` 管理回合和 planner 到 chat 的交接，`agent_runner.py` 执行工具循环、保存依据和动作记录，`working_context.py` 按需恢复近期任务 |
-| 工具与资源 | `capabilities.py` 声明工具，`tools.py` 接入处理函数，`execution.py` 管理资源、并发和时限，`network_retry.py` 统一处理可重试的网络错误 |
-| 会话与记忆 | `memory.py` 管理缓存、连接、写锁、摘要及事实抽取。`memory_schema.py` 在传入连接上建表和迁移，`memory_queries.py` 复用当前连接，`memory_changes.py` 处理纠错和撤销 |
-| 检索与引用 | `memory_index.py`、`local_embedding.py` 管理索引和本地向量，`retrieval.py` 召回与回读，`history_sql.py` 限定查询视图，`knowledge.py` 读取共享静态资料 |
-| 回复和排版 | `qq_addressing.py` 处理收话人、引用和 @，`turns.py` 安排投递，`reply_documents.py` 准备报告或转发，`markdown_card.py` 与 `card_renderer.py` 处理不同卡片 |
+| 工具与资源 | `capabilities.py` 声明工具，`tools.py` 绑定处理函数并用 `turn_tools` 管理本轮收话人和媒体，`execution.py` 管理资源、并发和时限，`network_retry.py` 统一处理可重试的网络错误 |
+| 会话与记忆 | `memory.py` 管理连接、事务和队列。`memory_selection.py` 选择摘要批次，`memory_facts.py` 核对原文与归属，`memory_schema.py` 在传入连接上建表和迁移，`memory_queries.py` 复用当前连接，`memory_changes.py` 处理纠错和撤销 |
+| 检索与引用 | `search_tools.py` 提供历史、静态知识和网页检索入口。`memory_index.py`、`local_embedding.py` 管理索引和本地向量，`retrieval.py` 召回与回读，`history_sql.py` 限定查询视图，`knowledge.py` 读取共享静态资料 |
+| 回复和排版 | `qq_addressing.py` 处理收话人、引用和 @，`turns.py` 安排投递，`reply_documents.py` 准备报告或转发，`markdown_card.py` 与 `card_renderer.py` 处理不同卡片，共用 `card_text.py` 测宽和绘制 |
 | 定时内容 | `briefing.py`、`news_broadcast.py` 生成博物志和新闻，`digest_repository.py` 复用记忆连接读写，`delivery.py`、`delivery_outbox.py` 处理投递与回执 |
 | 用户说明与诊断 | `commands.py` 提供命令，`status.py` 和 `status_card.py` 汇集并展示状态，`health.py` 写心跳，`usage_db.py` 记录模型用量 |
+
+### 改动后怎么验证
+
+| 改动 | 优先运行的测试 | 核对要点 |
+| --- | --- | --- |
+| 群消息聚合和等待 | `test_chat_aggregation.py`、`test_turn_boundaries.py`、`test_planner_wait.py` | 单条群消息也走聚合。等待中的一个人改口后，只让剩下的人重新规划 |
+| 私聊、原图和媒体 | `test_image_references.py`、`test_turn_lifecycle.py`、`test_incoming_pipeline.py` | 原始图序号、请求来源、工具上下文、取消与发送回执 |
+| 记忆抽取与检索 | `test_important_info_queue.py`、`test_memory_selection.py`、`test_search_tools.py` | 不同人说相同的话、纠正边界、原文校验、基础与多步检索 |
+| 模型与接入 | `test_model_routing.py`、`test_command_matching.py`、`scripts/smoke_test.py` | 候选顺序、请求地址、命令权限与真实进程的启动关闭 |
 
 核心仍为单进程应用。复用现有 manager、任务和连接管理，避免同名模块或重复的上下文变量。共享模型类型从 `model_types.py` 引入。写入时遵守会话失效检查、事务互斥和取消回滚，仓储不要长期持有某次打开的连接。
 

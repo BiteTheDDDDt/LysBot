@@ -1,13 +1,13 @@
 # AI 操作入口
 
-[首次部署](../QUICKSTART.md) · [备份数据](#持久化与备份) · [排查故障](#结构化诊断) · [外接 OneBot](#外接-onebot-网关) · [已有 NapCat 部署](#已有-napcat-部署) · [检索进度](#本地检索检查) · [用量](#模型用量与-planner-开销)
+[首次部署](../QUICKSTART.md) · [备份数据](#持久化与备份) · [排查故障](#结构化诊断) · [外接 OneBot](#外接-onebot-网关) · [已有 NapCat 部署](#已有-napcat-部署) · [检索进度](#本地检索检查) · [用量](#模型用量与-planner-开销) · [卡片与字体](#卡片与字体)
 
 从仓库根目录执行命令，沿用当前项目名、Compose 文件顺序、网络和挂载。使用[可选模型网关](cliproxyapi.md)时，命令前缀为 `docker compose -f compose.yaml -f compose.cliproxyapi.yaml`，有其他覆盖文件时继续追加 `-f`。
 
 ## 构建与更新
 
 1. 普通升级选择[最新正式发行版](https://github.com/BiteTheDDDDt/LysBot/releases/latest)，排除 draft 和 prerelease。用户指定版本时遵从指定，已获授权的持续部署按 [AGENTS.md](../AGENTS.md) 和部署目录约定选提交。阅读发行说明，核对版本、配置和数据迁移要求。已经是目标版本且无需改配置时，跳过重建。
-2. 执行 `git status --short`、`git rev-parse HEAD` 和 `docker compose images -q bot`。保留本地修改，记录原 tag、提交 SHA 和正在运行的镜像 ID。构建会复用 `lysbot:local` 标签，先用 `docker image tag "<原镜像ID>" "lysbot:rollback-<唯一标识>"` 留下独立回退标签，按[持久化与备份](#持久化与备份)保存配置和数据。
+2. 执行 `git status --short`、`git rev-parse HEAD` 和 `docker compose ps -q bot`。用 `docker inspect --format '{{.Image}}' <容器ID>` 核实运行镜像。保留本地修改，记录原 tag、提交 SHA 和正在运行的镜像 ID。构建会复用 `lysbot:local` 标签，先用 `docker image tag "<原镜像ID>" "lysbot:rollback-<唯一标识>"` 留下独立回退标签，按[持久化与备份](#持久化与备份)保存配置和数据。
 3. 检查切换版本会影响哪些挂载文件，运行中的服务也能读到宿主机的变化。用 `git fetch origin --tags` 和 `git checkout --detach "<发行版tag>"` 固定版本，核对 `git rev-parse HEAD`，阅读该版本的操作指南。不要强制切换或清理本地文件。
 4. 构建目标镜像，用一次性容器检查新配置。若诊断失败，先修复问题，保持原容器运行。
 
@@ -63,6 +63,8 @@ docker compose exec bot python scripts/database_maintenance.py snapshot /app/dat
 上方 `docker compose run` 在一次性容器中检查拟部署的配置、依赖、人设和本地权重。`docker compose exec bot python scripts/doctor.py --json --runtime` 检查运行中容器的环境和心跳。JSON 的 `checks` 包含 `name`、`status`、`code` 和 `hint`。有 `error` 时退出码为 1，只有 `warning` 时仍返回 0。
 
 doctor 不调用模型，返回 `network_verified=false`。`capabilities` 只反映模型角色是否已填写，需实测账号权限、工具调用和备用链。启动仍报错时核对人设、定时格式、主备账号配置，按[旧配置迁移](configuration.md#旧配置迁移)处理 `ROLE_*` 和 `MODEL_IMAGE_DRIVER`。开启新闻须同时启用简报并配置 `MODEL_SEARCH`。
+
+**升级后确认读到新容器的心跳。** 重新运行 `docker compose ps -q bot` 取得正式服务的容器 ID。用 `docker inspect --format '{{.State.StartedAt}} {{.Image}}' <容器ID>` 核对启动时刻和镜像，等 `data/health.json` 的 `updated_at`（Unix 秒）晚于本次启动，再看运行诊断。重启过程中该文件可能暂时不存在。同一项目留有一次性容器时，可用 `docker exec <容器ID> python scripts/healthcheck.py` 等命令指定正式容器。
 
 ### 按现象排查
 
@@ -146,9 +148,17 @@ docker compose exec bot python scripts/token_usage.py --since 2026-10-20T12:00:0
 - `api_steps` 累加模型请求步骤，同一步内部的网络重试不单列。`tool_rounds` 按工具批次累计，同轮并行调用多个工具算一轮。覆盖的尝试数见 `step_calls`。
 - `context_chars` 按分区累加各次请求实际携带的文本字符，重复发送的历史会重复计入，不含图片字节。覆盖的尝试数见 `context_calls`。字符数便于定位增长来源，不能直接换算费用。
 
-按 `llm_usage.caller` 区分参与判断和执行规划（如 `chat:reply:plan`）。参与判断分为群聊明确请求 `planner:passive:direct`、隐式接话 `planner:passive:followup`、私聊 `planner:passive:private` 和主动参与 `planner:proactive`。旧记录的被动判断统一为 `planner:passive`。日志 `[planner] input` 按规则、历史、当前消息、同批消息、接话和送达候选记录字符数。一次执行可能经历多次模型请求。该行已经累计本次模型尝试的多步用量，不要再叠加分步数据。
+先看 `by_role` 确认增长的角色，再看 `by_caller` 区分哪个阶段调用更多、哪类请求单次更长。一条 `llm_usage` 已累计本次模型尝试的多步用量，无需再加分步数据。
 
-隐式接话统一计入 `planner:passive:followup`。对比旧版本时，还要计入当时的 `planner:passive:followup:decision`。`[planner] input` 显示完整候选提示的长度，分类器只取其中部分信息。轻量文字反应记为 `chat:reply:social` 或 `proactive:speak:social`，该轮没有额外的 `:plan`，实际参与模型和聊天模型仍随投递记录保存。
+| 用途 | `llm_usage.caller` 示例 | 怎样读数 |
+| --- | --- | --- |
+| 被动判断 | `planner:passive:direct`、`planner:passive:followup`、`planner:passive:private` | 分别对应群内点名、隐式接话和私聊。旧记录还可能有 `planner:passive` 或 `planner:passive:followup:decision` |
+| 主动判断 | `planner:proactive`、`planner:repeat`、`planner:idle` | 普通主动参与、复读、冷群分享。启用预判后，前两类可另有 `:decision`，转交完整规划时两次各计一笔 |
+| 执行规划 | `chat:reply:plan`、`commands:dczx:plan`、`commands:jrrp:plan` | 查 `api_steps` 和 `tool_rounds`。对照 `context_chars` 的 `history`（对话）、`working`（近期查证）、`schemas`（工具定义）和 `tool`（工具结果） |
+| 聊天成文 | `chat:reply:render`、`proactive:speak:social`、`agent:progress` | `:social` 直接使用参与判断，没有额外的 `:plan`。进度短句单独记账 |
+| 角色做梦 | `memory:choice`、`memory:dream` | 前者记在 planner，后者记在 summary，均与群聊实时回复分开统计 |
+
+日志 `[planner] input` 按规则、历史、当前消息、同批消息、接话和送达候选记录字符数。它显示完整候选提示的长度，分类器只取其中部分信息。
 
 `agent_runs.state_json.tool_metrics` 按次记录实际执行的只读工具、状态、错误码和耗时。搜索和社区展开按 `platform` 区分实际来源。模型看到的 `search_web` 可以选择社区，统计时应查看工具记录中的实际平台。总耗时 `elapsed_ms` 已含工具排队 `queue_ms`。社区请求实际发起后才有 `request_ms`。排队超时也会记入工具结果。取得槽位时返还排队占用的请求时间，仍为最终回复保留时间。小红书浏览器继续串行访问。
 
@@ -160,7 +170,21 @@ docker compose exec bot python scripts/token_usage.py --since 2026-10-20T12:00:0
 
 诊断时仅导出汇总数值，不复制上下文或研究正文。规划、工具调用和回复流程见[架构说明](architecture.md)。
 
-### 自动识图缓存
+## 卡片与字体
+
+卡片由 Pillow 在本地生成，排版无需生图模型。仓库镜像安装了 Noto CJK、Noto Color Emoji 和用于组合排版的 FriBidi。若中文正常但表情仍显示方框或拆开，先核对运行镜像，再检查字体和 Pillow 的 RAQM 支持。
+
+```bash
+docker compose exec bot python -c "from PIL import ImageFont, features; print(features.check('raqm'), ImageFont.truetype('/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf', 109).getname())"
+```
+
+默认镜像应显示 `True` 和 Noto Color Emoji。数据目录的 `fonts/` 下如有 `msyh.ttc`、`msyhbd.ttc`、`NotoColorEmoji.ttf`，渲染器会优先尝试这些文件。更换挂载字体后重启 Bot。缺少可用表情字形时，卡片尝试显示中文名称或 Unicode 编号。
+
+### 自己发过的卡片
+
+在同一会话引用 Bot 发出的单图卡片时，先尝试按 QQ 消息编号取回原文。重传完全相同的 PNG 也能命中进程内缓存。缓存最多保留 7 天，每张最多保存 6,000 个字符，容量用完会提前淘汰。重启后，群内报告卡和博物志仍可按近 7 天的有效回执和记录恢复。跨群转发、图片被重新压缩或回执不足时，仍可能发生识图调用。
+
+## 自动识图缓存
 
 群聊的自动识图结果先查内存，再查聊天库旁的 `history.vision.sqlite3`。仅保存成功的描述和分类，描述可能含图中文字，应按私人数据保管。缓存键区分群、原图、视觉模型配置和提示词。命中不会续期，7 天后失效，下次写入清除过期项。磁盘最多保留 4,096 条，每条最多 8 KiB。私聊仅用内存。缓存不可用时继续正常识图。
 

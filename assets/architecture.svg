@@ -56,7 +56,7 @@
     <rect class="node" x="32" y="254" width="556" height="108" rx="17"/>
     <circle cx="75" cy="292" r="22" fill="#245768"/><text class="num" x="75" y="299">02</text>
     <text class="heading" x="114" y="300">记录与聚合</text>
-    <text class="detail" x="114" y="335">保留原生 @、引用和图片顺序，收集补充消息</text>
+    <text class="detail" x="114" y="335">按发言人保留编号、原生 @、引用和图片顺序</text>
   </g>
   <g id="participation">
     <rect class="plan" x="32" y="382" width="556" height="108" rx="17"/>
@@ -64,7 +64,7 @@
     <text class="heading" x="114" y="428">参与规划</text>
     <rect fill="#c6ebdb" x="463" y="402" width="99" height="32" rx="10"/>
     <text class="tag" x="512" y="424">planner</text>
-    <text class="detail" x="114" y="463">决定是否回应，简单反应可直接交给 chat</text>
+    <text class="detail" x="114" y="463">接话、旁听或等待。简单反应可直达 chat</text>
   </g>
   <g id="execution">
     <rect class="plan" x="32" y="510" width="556" height="108" rx="17"/>
@@ -97,6 +97,10 @@
     <path d="M75 619V635"/><path d="M75 747V763"/>
   </g>
 
+  <g id="direct-chat" aria-label="简单反应直达 chat">
+    <path class="arrow" d="M32 433H14V684H28"/>
+  </g>
+
   <!-- Data and tool connections are separate from the reply path. -->
   <g id="memory">
     <rect class="side" x="668" y="254" width="420" height="306" rx="17"/>
@@ -104,7 +108,7 @@
     <text class="sub" x="692" y="338">原始消息、摘要、人物事实和纠正记录</text>
     <path stroke="#c5d5e8" d="M692 365H1064"/>
     <text class="sideTitle" x="692" y="406">近期上下文</text>
-    <text class="sub" x="692" y="442">最近发言、对话对象和本轮引用</text>
+    <text class="sub" x="692" y="442">同批补充、接话对象、近期依据和自身近况</text>
     <path stroke="#c5d5e8" d="M692 464H1064"/>
     <text class="sideTitle" x="692" y="501">历史检索</text>
     <text class="sub" x="692" y="536">FTS5、可选本地向量、只读 SQL 和原文</text>
@@ -115,11 +119,11 @@
   <g id="tools">
     <rect class="side" x="668" y="580" width="420" height="166" rx="17"/>
     <text class="sideTitle" x="692" y="619">工具与扩展</text>
-    <text class="sub" x="692" y="655">共享知识、实时群资料、联网搜索</text>
+    <text class="sub" x="692" y="655">群资料、静态知识、网页和社区检索</text>
     <text class="sub" x="692" y="688">图片、语音、互动和本地插件</text>
-    <text class="hint" x="692" y="720">按配置、权限和本轮预算开放</text>
+    <text class="hint" x="692" y="720">按会话绑定请求者、原图和收话人</text>
     <path class="arrow" marker-start="url(#arrow)" d="M594 598H662"/>
   </g>
   <path d="M34 899H1086" stroke="#cadfdf"/>
-  <text class="hint" x="40" y="930">图示为普通群聊主流程。私聊、命令、复读和定时任务有各自入口。</text>
+  <text class="hint" x="40" y="930">单条群消息也走聚合。私聊跳过聚合，完成规划后与群聊共用执行和投递。</text>
 </svg>

@@ -15,12 +15,12 @@ DEEPSEEK_API_KEY=replace-with-your-deepseek-key
 
 ## 文本角色怎么分配
 
-普通对话由 planner 判断如何参与、调用工具，再由 chat 根据结果组织文字。仅发送媒体或选择旁听时可以跳过最后的文字生成。额度较少、表达合适的模型可优先分给 chat，工具调用稳定的模型留给 planner。
+`planner` 先判断如何参与。简单的群聊反应可以直接交给 `chat` 写一句话。需要回答问题、查证或使用工具时，`planner` 再负责执行规划，`chat` 根据结果组织文字。旁听、复读或只发媒体时可以跳过最终文字生成。可用[调用点统计](ai-operations.md#模型用量与-planner-开销)分别核对这些开销。
 
 | 配置 | 代码中的用途 | 选型重点 |
 | --- | --- | --- |
 | `MODEL_GENERAL` | 必填。承担简报正文、新闻兴趣提取等通用任务，也是下列四项的默认值 | 只配此项时，兼顾工具调用、结构化输出和表达 |
-| `MODEL_PLANNER` | 判断是否接话、回应谁、是否等待。执行时多轮检索、调用工具、核对结果并选择交付方式 | 可靠的指令遵循、JSON 和标准 `tool_calls` 往返 |
+| `MODEL_PLANNER` | 判断是否接话、回应谁、是否等待。执行时多轮检索、调用工具、核对结果并选择交付方式。启用[角色做梦](configuration.md#角色做梦)后还负责回看经历和选择偏好 | 可靠的指令遵循、JSON 和标准 `tool_calls` 往返 |
 | `MODEL_CHAT` | 根据规划结果生成最终文字，也用于进度短句和冷场分享文字 | 语气、人设和表达。最终措辞阶段不调用工具 |
 | `MODEL_SUMMARY` | 压缩历史，挑选用户记忆候选，启用做梦后按群生成梦的片段 | 长上下文、人物归属、原文编号和 JSON |
 | `MODEL_IMPORTANT_INFO` | 后台从候选发言提取重要信息及来源 | 准确区分事实、偏好、约定与转述，支持短时限内的结构化提取 |
@@ -47,7 +47,7 @@ master 可用 [`/model provider:model_id`](commands.md) 临时切换当前会话
 | `siliconflow` | 保留厂商前缀，密钥与站点地址需匹配 | 识图 | [模型价格](https://www.siliconflow.cn/pricing) |
 | `xiaomimimo` | MiMo 文本模型，适配器添加 `api-key` 请求头 | 无 | [API 定价](https://mimo.mi.com/docs/en-US/pricing)、[平台及套餐](https://platform.xiaomimimo.com/) |
 
-**自定义地址**请填写 API 前缀。OpenAI 兼容文本接口会追加 `/chat/completions`，各专用接口路径见下表。改 URL 不会改变 provider 的能力规则。直连 Anthropic 时请显式设置 `ANTHROPIC_BASE_URL=https://api.anthropic.com`。当前代码默认值已有 `/v1`，适配器再追加 `/v1/messages` 会重复路径。
+**自定义地址**请填写 API 前缀。OpenAI 兼容文本接口会追加 `/chat/completions`，各专用接口路径见下表。改 URL 不会改变 provider 的能力规则。直连 Anthropic 可沿用默认地址，`ANTHROPIC_BASE_URL` 接受根地址或带 `/v1` 的前缀，适配器会请求 `/v1/messages`。使用 `anthropic:` 作为通用模型时，另配能调用工具的 `MODEL_PLANNER`。
 
 ### 从 CLIProxyAPI 换到 OpenAI 直连
 
@@ -61,7 +61,7 @@ master 可用 [`/model provider:model_id`](commands.md) 临时切换当前会话
 
 留空时只用普通 `MODEL_PLANNER`（未指定时继承 `MODEL_GENERAL`）。如要使用 [OpenAI Decisions API](https://developers.openai.com/api/docs/guides/decisions)，另配 `OPENAI_API_KEY` 和 `PLANNER_DECISION_MODEL=openai:gpt-6-luna`。这不是一个工具模型或候选链；只接受单个模型，沿用 `OPENAI_BASE_URL`，该地址须支持 `POST /decisions`。更改后重建 bot 容器。移除这一项即可完全停用，不必修改任何角色。
 
-启用会把符合条件的近期群聊和当前消息作为分类输入，按平台价格收费。复读只传附近对话与复读原文。私聊、点名、冷场、戳一戳和等待后重判仍走普通规划。
+启用后，主动判断会把近期群聊和当前消息发给分类接口。开启角色做梦时还可能带上当前的简短意愿。复读只传附近对话与复读原文。私聊、点名、隐式接话、冷场、戳一戳和等待后重判仍走普通规划。
 
 - 主动窗口可选旁听、纯反应、文字接话或交给完整规划。纯反应（`tiny`）可以直接交 Chat，文字接话（`reply`）保留执行规划和检索。需要等待、指定对象或其他动作时交给完整规划。复读只在已有队形里判断群友的意图，玩梗时跟读，办事时旁听。
 - 群友没点名但可能在接话时，参与规划在同一次请求中结合上文和 Bot 已送达的回复，判断是否相关及如何回应。
@@ -84,24 +84,15 @@ master 可用 [`/model provider:model_id`](commands.md) 临时切换当前会话
 
 - **识图与带图搜索**分别配置。默认多步检索允许将会话原图随 `search_web` 发给 GPT Responses 搜索候选，百炼搜索适配器不接收图片。
 - **查找已有图片**优先使用原生搜索。未配 `MODEL_SEARCH` 或没有图片候选时，仍可访问 Wikimedia Commons，无需生图模型。
-- **读取用户明确提供的网页**在默认多步检索下不依赖 `MODEL_SEARCH`。留空搜索模型仍可能访问外部网站。
+- **读取用户明确提供的网页**和[知乎、小红书检索](configuration.md#社区检索)都需要启用多步检索，但可以独立于 `MODEL_SEARCH` 使用。社区查询直接发给对应平台，共用部署者配置的账号。
 - **每日新闻**要求开启简报并配置 `MODEL_SEARCH`。简报群像和群友漫画需要 `MODEL_IMAGE_GEN`，关闭插画仍可生成正文。
 
 ## 候选链与请求重试
 
-完整组合见 [.env.models.example](../.env.models.example)。复制所需行并替换同名键。格式为 `provider:model_id`，以第一个冒号分隔，候选之间用 `|`。
+每个候选写成 `provider:model_id`，以第一个冒号分隔，多个候选之间用 `|`。文本角色继承、全局备用、重复候选和启动校验见[配置手册](configuration.md#候选链与自动-fallback)。
 
-```dotenv
-MODEL_SUMMARY="cliproxyapi:gpt-6-luna | google:gemini-3.5-flash-lite"
-MODEL_FALLBACK="google:gemini-3.5-flash-lite | openrouter:nvidia/nemotron-3-ultra-550b-a55b:free"
-```
-
-此例的摘要顺序为 GPT → Google → Google → OpenRouter。第一个成功结果结束尝试。重复项保留，适合表达“稍后再试同一型号”。
-
-1. **确定候选。** 四个文本覆盖项分别继承 `MODEL_GENERAL`，显式设置后直接替换 general 链。普通文本任务再追加 `MODEL_FALLBACK`。四个专用能力只用各自的链。
-2. **校验配置。** 未知 provider、格式错误、专用协议不匹配都会导致启动校验失败。为每条填写的链至少配置一个候选所需的 key，包括全局备用链。未配凭据的候选无法发起请求。升级时移除旧 `ROLE_*` 和 `MODEL_IMAGE_DRIVER`。
-3. **重试单次请求。** `NETWORK_MAX_RETRIES` 默认 1，有效范围 0–2。连接故障、暂时限流等可按剩余时间重试，明确的认证失败、余额不足、参数错误和本地步骤超时不重试。默认等待 25 秒，可根据 `Retry-After` 等上游信息调整。生图和语音对结果不明的已提交请求采用更严格的重试规则。
-4. **切换候选。** 即使 `NETWORK_MAX_RETRIES=0`，模型回退仍然有效。文本调用遇到明确给出恢复时间的 `model_cooldown` 时会暂时跳过该型号。识图在剩余时间内为后续候选预留时间。整轮超时或取消会终止后续尝试，网络重试不会自动重发整轮 QQ 消息。
+- **重试单次请求。** `NETWORK_MAX_RETRIES` 默认 1，有效范围 0–2。连接故障、暂时限流等可按剩余时间重试，明确的认证失败、余额不足、参数错误和本地步骤超时不重试。默认等待 25 秒，可根据 `Retry-After` 等上游信息调整。生图和语音对结果不明的已提交请求采用更严格的重试规则。
+- **切换候选。** 即使 `NETWORK_MAX_RETRIES=0`，模型回退仍然有效。文本调用遇到明确给出恢复时间的 `model_cooldown` 时会暂时跳过该型号。识图在剩余时间内为后续候选预留时间。整轮超时或取消会终止后续尝试，网络重试不会自动重发整轮 QQ 消息。
 
 具体逻辑见 [角色映射](../src/plugins/llm_chat/roles.py)、[请求重试](../src/plugins/llm_chat/network_retry.py) 和 [配置手册](configuration.md)。
 
