@@ -43,11 +43,11 @@ master 可用 [`/model provider:model_id`](commands.md) 临时切换当前会话
 | `openai` | GPT 文本；推理模型调用函数时使用 Responses | 识图、GPT 原生搜索、GPT Image | [API 定价](https://developers.openai.com/api/docs/pricing)、[订阅 API credits](https://developers.openai.com/api/docs/guides/chatgpt-api-credits) |
 | `deepseek` | 如 `deepseek-flash`、`deepseek-v4-pro` | 无 | [模型与价格](https://api-docs.deepseek.com/quick_start/pricing) |
 | `google` | Google 文本和视觉走 OpenAI 兼容接口 | Gemma 识图、原生 TTS | [Gemini API 定价](https://ai.google.dev/gemini-api/docs/pricing) |
-| `anthropic` | Claude 原生 Messages。当前适配器仅发送文本，不能承担工具调用 | 无 | [模型与定价](https://platform.claude.com/docs/en/about-claude/pricing) |
+| `anthropic` | Claude 原生 Messages，支持工具调用与工具结果往返 | 无 | [模型与定价](https://platform.claude.com/docs/en/about-claude/pricing) |
 | `siliconflow` | 保留厂商前缀，密钥与站点地址需匹配 | 识图 | [模型价格](https://www.siliconflow.cn/pricing) |
 | `xiaomimimo` | MiMo 文本模型，适配器添加 `api-key` 请求头 | 无 | [API 定价](https://mimo.mi.com/docs/en-US/pricing)、[平台及套餐](https://platform.xiaomimimo.com/) |
 
-**自定义地址**请填写 API 前缀。OpenAI 兼容文本接口会追加 `/chat/completions`，各专用接口路径见下表。改 URL 不会改变 provider 的能力规则。直连 Anthropic 可沿用默认地址，`ANTHROPIC_BASE_URL` 接受根地址或带 `/v1` 的前缀，适配器会请求 `/v1/messages`。使用 `anthropic:` 作为通用模型时，另配能调用工具的 `MODEL_PLANNER`。
+**自定义地址**请填写 API 前缀。OpenAI 兼容文本接口会追加 `/chat/completions`，各专用接口路径见下表。改 URL 不会改变 provider 的能力规则。直连 Anthropic 可沿用默认地址，`ANTHROPIC_BASE_URL` 接受根地址或带 `/v1` 的前缀，适配器会拼出单个 `/v1/messages` 并保留自定义路径前缀。
 
 ### 从 CLIProxyAPI 换到 OpenAI 直连
 

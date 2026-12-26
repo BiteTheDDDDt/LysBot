@@ -27,6 +27,8 @@ from .providers import (
     provider_configured,
     configured_providers,
     supports_vision,
+    model_supports_tools,
+    model_supports_forced_tools,
     web_search_backend,
     get_provider_proxy,
 )
@@ -300,11 +302,26 @@ class ModelManager:
                 f"role={role} 主 spec={primary} 没有任何可用候选（检查 provider API key 配置）"
             )
 
+        candidate_count = len(candidates)
         per_call_extra_factory = self._extra_for_role(role)
+        eligible_candidates = []
+        for candidate_index, spec in enumerate(candidates):
+            extra = per_call_extra_factory(spec) if per_call_extra_factory else None
+            if required_tool and (
+                not model_supports_tools(spec)
+                or not model_supports_forced_tools(spec, extra)
+            ):
+                log = general_logger.bind(category="llm")
+                log.info(f"[fallback] spec={spec} 不支持 required_tool={required_tool}，跳过")
+                continue
+            eligible_candidates.append((candidate_index, spec))
+        if required_tool and not eligible_candidates:
+            raise RuntimeError(f"role={role} 没有支持强制工具 {required_tool} 的模型候选")
+        candidates = eligible_candidates
 
         last_err: Optional[Exception] = None
         log = general_logger.bind(category="llm")
-        for idx, spec in enumerate(candidates):
+        for idx, spec in candidates:
             if tools_enabled:
                 from .agent_runner import current_run
                 run = current_run.get()
@@ -364,7 +381,8 @@ class ModelManager:
                 # Short, tool-free planning and memory jobs must leave time
                 # for a working alternative. Tool rounds own their own retries.
                 use_next = (not tools_enabled and role in {"planner", "summary"}
-                            and any(not self._cooling(s) for s in candidates[idx + 1:]))
+                            and any(not self._cooling(candidate_spec)
+                                    for candidate_index, candidate_spec in candidates if candidate_index > idx))
                 with prefer_fallback(use_next):
                     resp = await adapter.chat(
                         attempt_messages,
@@ -391,7 +409,7 @@ class ModelManager:
                 )
                 if idx > 0:
                     # The effective chain already includes any per-session override.
-                    resp.candidate_count = len(candidates)
+                    resp.candidate_count = candidate_count
                     log.warning(
                         f"[fallback] role={role or '-'} 主 {primary} 失败, "
                         f"成功落在 {spec} (尝试#{idx})"
@@ -406,7 +424,7 @@ class ModelManager:
                 finish_call(call, error=e, usage=getattr(e,"usage",None), fallback_attempt=idx)
                 log.warning(
                     f"[fallback] role={role or '-'} spec={spec} 失败: {error_summary(e)}, "
-                    f"尝试下一个 (剩 {len(candidates) - idx - 1})"
+                    f"尝试下一个 (剩 {sum(candidate_index > idx for candidate_index, _ in candidates)})"
                 )
             finally:
                 current_model_call.reset(call_token)
