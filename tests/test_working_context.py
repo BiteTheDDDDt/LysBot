@@ -244,6 +244,60 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
                 for c in call.await_args_list:
                     self.assertEqual(sum(m.content.count(note) for m in c.args[0] if m.is_reference), 1)
 
+    async def test_self_context_reaches_each_writer_once_including_media_intro(self):
+        from datetime import datetime, timedelta
+
+        from src.plugins.llm_chat import memory, self_choices
+        from src.plugins.llm_chat.reply_policy import ReplyPolicy, SocialReply
+
+        manager = models.ModelManager()
+        direction = "我想试试给涂鸦配音"
+        self.enterContext(patch.object(config, "enable_reflections", True))
+        source = await self.manager.add_message(
+            0, "assistant", "这张图我都能听到声音了", 7, model_spec="test:a",
+            interaction={"kind": "reply", "origin": "idle", "message_ids": [36]},
+        )
+        now = datetime.fromisoformat(source.timestamp) + timedelta(seconds=1)
+        choice = {"action": "choose", "source": 1, "direction": direction,
+                  "trial": "试着配个音效", "reason": "我看画的时候已经在想象声音了"}
+        with patch.object(self_choices.model_manager, "chat", return_value=json.dumps(choice)):
+            await self_choices.reconsider(self.manager._db_path, now=now)
+
+        async def respond(batch, *, role, **kwargs):
+            run = agent_runner.current_run.get()
+            if role == "planner" and run.render_media_intro:
+                await run.render_media_intro()
+                run.media_delivered = True
+            return models.ChatResponse("听这个")
+
+        for policy, roles in (
+            (ReplyPolicy(), ["planner", "chat"]),
+            (ReplyPolicy(social_reply=SocialReply("接梗", None)), ["chat"]),
+            (ReplyPolicy(text_before_media=True, text_only=False), ["planner", "chat"]),
+            (ReplyPolicy(scene="jrrp"), ["planner", "chat"]),
+        ):
+            with (
+                self.subTest(policy=policy),
+                patch.object(agent_runner, "_runtime_path", self.manager._db_path),
+                patch.object(memory, "memory_manager", self.manager),
+                patch.object(self.manager, "self_context", wraps=self.manager.self_context) as own,
+                patch.object(manager, "_chat_impl", side_effect=respond) as call,
+            ):
+                await manager.run_turn([models.Message("user", "这个呢")], session_id="group_7", reply_policy=policy)
+                own.assert_awaited_once()
+                self.assertEqual([c.kwargs["role"] for c in call.await_args_list], roles)
+                if policy.text_before_media:
+                    self.assertTrue(call.await_args.kwargs["caller"].endswith(":intro"))
+                for stage in call.await_args_list:
+                    if policy.scene == "jrrp":
+                        self.assertNotIn(direction, "".join(m.content for m in stage.args[0]))
+                        continue
+                    refs = [m.content for m in stage.args[0] if m.is_reference and m.context_section == "self"]
+                    self.assertEqual(len(refs), 1)
+                    self.assertIn(direction, refs[0])
+                    users = [m for m in stage.args[0] if m.role == "user"]
+                    self.assertIn("这个呢", users[-1].content)
+
     async def test_only_confirmed_dream_reaches_current_persona_and_group(self):
         from src.plugins.llm_chat import briefing
         card = {"topics": ["夜车"], "portrait_status": "generated", "dream_motif": "站牌长出翅膀"}

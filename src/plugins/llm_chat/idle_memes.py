@@ -116,7 +116,10 @@ async def share_idle_meme(bot, group_id):
         if not has_message_receipt(receipt):
             return False
         followups.record_delivery(group_id, text, receipt)
-        await memory_manager.add_message(0, "assistant", text, group_id, model_spec=getattr(response, "model_spec", None))
+        await memory_manager.add_message(
+            0, "assistant", text, group_id, model_spec=getattr(response, "model_spec", None),
+            interaction={"kind": "reply", "origin": "idle", "message_ids": [int(receipt["message_id"])]},
+        )
         return True
 
     if meme_manager.is_on_cooldown(group_id):

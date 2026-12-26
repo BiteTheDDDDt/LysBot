@@ -74,10 +74,19 @@ def journal_card(data, name):
     archived = archive_page is not None and page >= archive_page
     title = f"{name} 的旧随笔" if archived else f"{name} 的梦"
     accent = ACCENT_BLUE if archived else ACCENT_VIOLET
+    choices = data.get("choices", [])
     blocks = [
-        CardBlock(stamp[5:16].replace("T", " "), [note], accent=accent)
+        CardBlock(("梦  ·  " if choices else "") + stamp[5:16].replace("T", " "), [note], accent=accent)
         for stamp, note in data["notes"]
     ]
+    for choice in reversed(choices):
+        title = f"{name} 的近况"
+        label = {"choose": "想做的事", "adjust": "换个做法", "release": "已经放下",
+                 "adopt": "想留下的习惯", "retire": "改变了看法"}[choice["action"]]
+        lines = [choice["direction"], choice["reason"]]
+        if choice["trial"]:
+            lines.append("想试试  " + choice["trial"])
+        blocks.insert(0, CardBlock(label + "  ·  " + choice["reviewed_at"][5:10], lines, accent=ACCENT_CYAN))
     if not blocks:
         blocks.append(CardBlock("最近没留下梦" if data["enabled"] else "做梦未开启"))
     footer = f"{page} / {pages}" if pages > 1 else ""

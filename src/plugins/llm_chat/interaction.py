@@ -3,6 +3,7 @@ import asyncio
 from contextlib import asynccontextmanager
 
 from .memory import memory_manager
+from .memory_index import digest
 
 
 class DecisionTrace:
@@ -10,15 +11,23 @@ class DecisionTrace:
         self.session_id = session_id
         self.source_ids = source_ids
         self.data = {"mode": mode, "delivery": "skipped"}
+        self._media = {}
+        self._document = False
 
     def skip(self, reason):
         self.data.update(delivery="skipped", reason=reason)
 
     def reply_interaction(self, *, media=False):
-        """Link media to its request without treating tool metadata as spoken prose."""
+        """Keep the request and confirmed QQ receipts attached to the delivered reply."""
         metadata = {"kind": "media" if media else "reply"}
-        if media and self.data.get("message_ids"):
+        if self.data.get("message_ids"):
             metadata["message_ids"] = self.data["message_ids"]
+        if media:
+            metadata.update(self._media)
+        elif self._document:
+            metadata["document"] = True
+        if (not media or self._media) and self.data["mode"] == "proactive":
+            metadata["origin"] = "proactive"
         if self.source_ids:
             metadata["request_source_ids"] = list(self.source_ids)
         return metadata
@@ -67,6 +76,14 @@ class DecisionTrace:
                 parts.append(kind)
                 if receipt.get("message_id") is not None:
                     ids.append(receipt["message_id"])
+                    # Only the confirmed suffix is our prose. The stored prefix can
+                    # contain a transcript, an image prompt or a meme description.
+                    if receipt.get("delivery_status", "sent") == "sent":
+                        if isinstance(text, str) and text and message_ids:
+                            self._media.update(media_type=kind, caption_chars=len(text), caption_digest=digest(text))
+                        if (kind == "image" and receipt.get("delivery_status") == "sent"
+                                and receipt.get("model") and not receipt.get("source") and receipt.get("description")):
+                            self._media.update(media_type=kind, drawing=receipt["description"].strip()[:240])
         if text:
             parts.append("text")
         if interrupted:
@@ -83,6 +100,9 @@ class DecisionTrace:
         from .tools import meme_was_sent_this_round
 
         run_id = getattr(getattr(response, "agent_run", None), "id", None)
+        self._document = getattr(getattr(response, "reply_policy", None), "reply_format", "text") in (
+            "markdown_card", "forward",
+        )
         if not turn.sent_meme and (turn.interrupted == ("meme", "unconfirmed") or meme_was_sent_this_round()):
             self.data["unconfirmed_parts"] = ["meme"]
             self.finish("unconfirmed", run_id=run_id)
@@ -90,7 +110,7 @@ class DecisionTrace:
             self.data["failed_parts"] = ["meme"]
             self.failure("表情包未能发送")
         if turn.sent_anything:
-            self.sent(response, message_ids=message_ids, text=bool(turn.sent_texts), meme=turn.sent_meme,
+            self.sent(response, message_ids=message_ids, text=turn.text_for_memory, meme=turn.sent_meme,
                       interrupted=turn.interrupted)
 
     async def save(self):

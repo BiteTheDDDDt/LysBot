@@ -305,8 +305,8 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     own = await memory_manager.self_context(
         session_id, live_only=standalone or not runner.memory_path, query=request.content if request else "",
     ) if session_id else ""
-    if own:
-        planning_messages.append(Message(role="user", is_reference=True, content=own, context_section="self"))
+    self_context = [Message("user", own, is_reference=True, context_section="self")] if own else []
+    planning_messages.extend(self_context)
     if timeline:
         planning_messages.append(timeline)
     if index and index.candidates:
@@ -321,7 +321,8 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
             from .utils import clean_response
             from .reply_policy import finalize_reply_text
             intro = await manager._chat_impl(
-                [*messages, Message(role="system", content="媒体已准备好。写用户所需的媒体前短句，下一条消息由系统投递媒体。")],
+                [*instructions, *self_context, *(m for m in messages if m.role != "system"),
+                 Message(role="system", content="媒体已准备好。写用户所需的媒体前短句，下一条消息由系统投递媒体。")],
                 model=model, role="chat", caller=caller + ":intro", session_id=session_id,
                 allow_fallback=allow_fallback, required_tool=None, media_followup=False,
             )
@@ -407,8 +408,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         rendering_messages.append(Message(role="system", content=(
             "用一句群聊口语说明交接里的失败原因，讲清发生在哪一步，说完就停。"
         )))
-    if own:
-        rendering_messages.append(Message(role="user", is_reference=True, content=own))
+    rendering_messages.extend(self_context)
     if request is not None:
         label = "群聊触发消息：" if optional_participation else "用户本轮问题："
         rendering_messages.append(Message(role="user", content=label + request.content))

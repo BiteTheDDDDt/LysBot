@@ -60,6 +60,14 @@ class DecisionIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.chat.assert_not_awaited()
         self.advance.assert_awaited_once_with("group_7", 41)
 
+    async def test_shortcut_and_full_planner_share_one_lightweight_self_context(self):
+        self.own.return_value = "我想试着给大家的涂鸦配音"
+        self.choose.return_value = ("plan", .95)
+        await self.proactive_message()
+        self.own.assert_awaited_once_with("group_7", include_dreams=False)
+        self.assertEqual(self.choose.await_args.kwargs["context"].count(self.own.return_value), 1)
+        self.assertEqual(self.chat.await_args.args[0][0].content.count(self.own.return_value), 1)
+
     async def test_only_a_pure_reaction_can_skip_execution_planning(self):
         from src.plugins.llm_chat.reply_policy import select_reply_policy
 
@@ -141,11 +149,16 @@ class DecisionIntegrationTests(unittest.IsolatedAsyncioTestCase):
         for case, overrides in cases.items():
             with self.subTest(case=case):
                 self.chat.reset_mock()
+                self.own.reset_mock()
                 decision = await planner.plan_chat_action(**(defaults | overrides))
                 self.assertEqual(decision.action, "reply")
                 self.chat.assert_awaited_once()
                 self.choose.assert_not_awaited()
                 self.advance.assert_not_awaited()
+                if case == "private":
+                    self.own.assert_not_awaited()
+                else:
+                    self.own.assert_awaited_once_with("group_7", include_dreams=case == "idle")
 
     async def test_missing_window_cannot_silently_consume_a_trigger(self):
         self.window.return_value = None

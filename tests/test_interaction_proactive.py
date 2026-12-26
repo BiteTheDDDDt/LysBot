@@ -47,7 +47,7 @@ class ProactiveDecisionTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertEqual((await self.attempt())["delivery"], "sent")
         self.assertEqual(proactive.memory_manager.add_message.await_args.kwargs["interaction"],
-                         {"kind": "reply", "request_source_ids": [81]})
+                         {"kind": "reply", "request_source_ids": [81], "message_ids": [76], "origin": "proactive"})
 
     async def test_unconfirmed_repeat_never_records_a_reply_or_retries(self):
         self.manager.set_planner_cooldown(517)

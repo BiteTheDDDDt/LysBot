@@ -77,7 +77,7 @@ self_cmd = _command("self", {"自我认知", "随笔", "自述"}, takes_args=Tru
 
 @self_cmd.handle()
 async def handle_self(event: MessageEvent, cmd_arg: Message = CommandArg()):
-    """Deliver dreams privately to the owner, even when requested in a group."""
+    """Deliver the persona's choices and dreams privately to the owner."""
     from lysbot import get_service_bot
     from .card_renderer import card_png, render_document
     from .card_templates import journal_card
@@ -273,7 +273,7 @@ async def handle_help(event: MessageEvent):
 /help　查看这份帮助
 /model [provider:model_id]　查看或切换本会话聊天模型
 /summary [detail [页码]]　查看统计，详细内容私聊发送
-/self [页码]　查看梦境，卡片仅私聊发送
+/self [页码]　查看梦境和近况，卡片仅私聊发送
 /usage [24h|7d|30d|all] [global]　查看用量
 /meme　查看表情包统计
 

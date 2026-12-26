@@ -14,7 +14,7 @@ from .conversation import tracked_job
 from .digest_repository import authored_text
 from .logging_setup import memory_logger as log
 from .memory_changes import supported_sql
-from .memory_index import connect, encode, tokens
+from .memory_index import connect, digest, encode, tokens
 from .models import Message, model_manager
 
 
@@ -68,6 +68,8 @@ async def recent_dream(db, persona, group_id, now):
 
 async def journal_snapshot(db, *, page=1):
     """Keep old writing on separate pages, even before the first dream."""
+    from .self_choices import read_choices
+
     now, persona = datetime.now(), config.persona_file
     rows = await _notes(db, persona, now, history=True, include_archive=True) if config.enable_reflections else []
     dreams = [(t, n) for t, n, dream in rows if dream]
@@ -78,7 +80,11 @@ async def journal_snapshot(db, *, page=1):
     archived = page > dream_pages
     start = (page - 1 - (dream_pages if archived else 0)) * PAGE_SIZE
     visible = (archive if archived else dreams)[start:start + PAGE_SIZE]
+    state = await read_choices(db, persona) if config.enable_reflections and page == 1 else {}
+    choices = [row for row in state.values()
+               if row["action"] not in ("release", "retire") or row["reviewed_at"] >= (now - HISTORY).isoformat()]
     return {
+        "choices": sorted(choices, key=lambda row: row["reviewed_at"], reverse=True),
         "enabled": config.enable_reflections, "page": page, "pages": pages, "total": len(rows),
         "days": HISTORY.days, "notes": visible, "archive_page": dream_pages + 1 if archive else None,
     }
@@ -118,41 +124,142 @@ def _versions(db, sid):
     return result
 
 
-def _local_replies(db, sid, persona, since, until):
+def _reply_rows(db, sid, persona, since, until, *, include_media=False):
     """Pair replies with their actual requests. Don't guess from neighboring rows."""
     cutoff = db.execute("SELECT value FROM kv_meta WHERE key=?", ("memory_corrected_through:" + sid,)).fetchone()
     cutoff = int(cutoff[0]) if cutoff else 0
     spoken = db.execute("""
-        SELECT id,content,interaction_json FROM messages_detail
+        SELECT id,content,interaction_json,timestamp FROM messages_detail
         WHERE session_id=? AND timestamp>=? AND timestamp<? AND self_persona=?
           AND role='assistant' AND is_thinking=0 AND model_spec IS NOT NULL
-          AND json_extract(interaction_json,'$.kind')='reply' AND length(content) BETWEEN 1 AND 600
+          AND ((json_extract(interaction_json,'$.kind')='reply' AND length(content) BETWEEN 1 AND 600)
+               OR (? AND json_extract(interaction_json,'$.kind')='media'
+                     AND json_extract(interaction_json,'$.media_type') IS NOT NULL))
           AND id>?
         ORDER BY timestamp DESC,id DESC LIMIT 10
-    """, (sid, since, until, persona, cutoff)).fetchall()
-    links = {}
+    """, (sid, since, until, persona, include_media, cutoff)).fetchall()
+    links = []
     for row in reversed(spoken):
-        refs = json.loads(row["interaction_json"]).get("request_source_ids", [])
+        meta = json.loads(row["interaction_json"])
+        refs = meta.get("request_source_ids", [])
         if isinstance(refs, list) and all(type(i) is int and cutoff < i < row["id"] for i in refs):
-            links[row["id"]] = (row["content"], refs)
-    ids = {i for _, refs in links.values() for i in refs}
+            links.append((row, meta, refs))
+    ids = {i for _, _, refs in links for i in refs}
     requests = {}
     if ids:
-        requests = {source_id: authored_text(content) for source_id, content in db.execute("""
-            SELECT id,content FROM messages_detail WHERE session_id=? AND timestamp>=? AND timestamp<?
+        requests = {r["id"]: r for r in db.execute("""
+            SELECT id,content,json_extract(interaction_json,'$.has_authored_text') AS has_text
+            FROM messages_detail WHERE session_id=? AND timestamp>=? AND timestamp<?
               AND role='user' AND is_thinking=0 AND id IN (SELECT value FROM json_each(?))
         """, (sid, since, until, encode(list(ids))))}
-    replies = {}
-    for source_id, (content, refs) in links.items():
+    for row, meta, refs in links:
         # Legacy replies have no links. Omit a linked exchange if a source became invalid.
-        if any(i not in requests for i in refs):
-            continue
-        pair = {"我的发言": content}
-        excerpt = "\n".join(requests[i] for i in refs if requests[i])
-        if excerpt:
-            pair["对应的群友请求摘录"] = excerpt[:240] + ("…" if len(excerpt) > 240 else "")
-        replies[source_id] = pair
+        if all(i in requests for i in refs):
+            yield row, meta, [requests[i] for i in refs]
+
+
+def _pair(content, excerpts):
+    pair = {"我的发言": content}
+    if excerpts:
+        # Reserve space for later instructions when several requests share a reply.
+        limit = max(1, 240 // len(excerpts))
+        pair["对应的群友请求摘录"] = "\n".join(s[:limit] + ("…" if len(s) > limit else "") for s in excerpts)
+    return pair
+
+
+def _local_replies(db, sid, persona, since, until):
+    replies = {}
+    for row, _, requests in _reply_rows(db, sid, persona, since, until):
+        excerpt = "\n".join(filter(None, (authored_text(r["content"]) for r in requests)))
+        replies[row["id"]] = _pair(row["content"], [excerpt] if excerpt else [])
     return replies
+
+
+def _quoted_responses(db, sid, since, until, replies):
+    """Only a later native quote of a specific, confirmed delivery is attributable."""
+    owners = {}
+    for reply, meta, _ in replies:
+        for mid in meta.get("message_ids", []):
+            if type(mid) is int:
+                owners[mid] = reply if mid not in owners else None
+    responses = {}
+    if owners:
+        for row in db.execute("""
+            SELECT id,content,timestamp,json_extract(interaction_json,'$.quoted_message_id') AS quoted
+            FROM messages_detail WHERE session_id=? AND timestamp>=? AND timestamp<?
+              AND role='user' AND is_thinking=0 AND json_extract(interaction_json,'$.quoted_bot')=1
+              AND json_extract(interaction_json,'$.has_authored_text')=1
+              AND json_extract(interaction_json,'$.quoted_message_id') IN (SELECT value FROM json_each(?))
+            ORDER BY timestamp,id
+        """, (sid, since, until, encode(list(owners)))):
+            reply = owners[row["quoted"]]
+            if (reply and row["id"] > reply["id"] and row["timestamp"] >= reply["timestamp"]
+                    and (text := authored_text(row["content"]))):
+                responses[reply["id"]] = (row, text)
+    return responses
+
+
+def _names(db, sid, since, until):
+    return {r[0] for r in db.execute("""
+        SELECT DISTINCT name FROM messages_detail
+        WHERE session_id=? AND timestamp>=? AND timestamp<? AND role='user' AND length(name)>=2
+    """, (sid, since, until))}
+
+
+def experiences(db, sid, persona, since, until, *, choice_at="") -> list[tuple[dict, dict[str, str]]]:
+    """Separate anonymous model input from its exact, group-local source hashes."""
+    if not sid.startswith("group_") or not sid[6:].isdecimal():
+        return []
+    # A new quote can refer to a delivery just before the previous window closed.
+    since = max(since, choice_at)
+    start = (datetime.fromisoformat(since) - INTERVAL).isoformat()
+    replies = list(_reply_rows(db, sid, persona, start, until, include_media=True))
+    if not replies:
+        return []
+    feedback = _quoted_responses(db, sid, since, until, replies)
+    names = sorted(_names(db, sid, start, until), key=len, reverse=True)
+
+    def clean(text):
+        text = re.sub(r"@[^@\n]*?\(QQ:\d+\)|@\S+|https?://\S+|\[CQ:[^\]]+\]|\d{5,}", "某人", text)
+        for name in names:
+            text = text.replace(name, "某人")
+        return text
+
+    result = []
+    for reply, meta, requests in replies:
+        if meta.get("document"):
+            continue
+        origin = meta.get("origin")
+        if not requests and not (origin == "idle" and meta.get("message_ids")):
+            continue
+        response = feedback.get(reply["id"])
+        if reply["timestamp"] < since and not response:
+            continue
+        excerpts = [clean(text) for r in requests if r["has_text"] != 0 and (text := authored_text(r["content"]))]
+        content, drawing = reply["content"], ""
+        if meta["kind"] == "media":
+            size = meta.get("caption_chars")
+            caption = content[-size:] if type(size) is int and 0 < size <= 600 else ""
+            content = caption if caption and digest(caption) == meta.get("caption_digest") else ""
+            drawing = meta.get("drawing") if meta["media_type"] == "image" else ""
+            if not meta.get("message_ids") or not (content or drawing):
+                continue
+        pair = _pair(clean(content), excerpts)
+        if drawing:
+            pair["我发出的画（实际画面描述）"] = clean(drawing)
+            if not content:
+                pair.pop("我的发言")
+        if reply["timestamp"] < choice_at:
+            pair["时序"] = "这次发言早于上次选择，只有引用回应是新收到的"
+        sources = [reply, *requests]
+        if origin in ("idle", "proactive"):
+            pair["发言方式"] = "空档分享" if origin == "idle" else "主动接话"
+        if response:
+            row, text = response
+            pair["后来明确引用这次发言的回应"] = clean(text)[:240]
+            sources.append(row)
+        result.append((pair, {str(r["id"]): digest(r["content"]) for r in sources}))
+    return result
 
 
 def _material(db, sid, persona, since, until):
@@ -188,10 +295,7 @@ def _material(db, sid, persona, since, until):
         """, (int(sid[6:]), since, until)).fetchall()
         if titles:
             data["读过的公开新闻标题"] = [r[0] for r in titles]
-    names = {r[0] for r in db.execute("""
-        SELECT DISTINCT name FROM messages_detail
-        WHERE session_id=? AND timestamp>=? AND timestamp<? AND role='user' AND length(name)>=2
-    """, args)}
+    names = _names(db, sid, since, until)
     return Material(data, names, _versions(db, sid))
 
 
@@ -315,9 +419,11 @@ async def reflect(path, *, now=None):
 @tracked_job
 async def reflect_on_recent_experience():
     from .memory import memory_manager
+    from .self_choices import reconsider
     if not config.enable_reflections or not memory_manager._db_initialized:
         return
-    try:
-        await reflect(memory_manager._db_path)
-    except Exception as error:
-        log.warning(f"[reflection] {type(error).__name__}, retry at next check")
+    for task in (reconsider, reflect):
+        try:
+            await task(memory_manager._db_path)
+        except Exception as error:
+            log.warning(f"[reflection] {task.__name__} {type(error).__name__}, retry at next check")

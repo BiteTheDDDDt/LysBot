@@ -472,7 +472,7 @@ async def _finalize_immediate_tool_turn(
             interrupted = ("text", status)
             logger.warning(f"[媒体回复] 收尾文字发送失败 group={group_id}: {exc}")
 
-    trace.sent(followup_text, image=image, voice=voice, text=bool(sent_caption), interrupted=interrupted,
+    trace.sent(followup_text, image=image, voice=voice, text=sent_caption, interrupted=interrupted,
                message_ids=() if caption_id is None else (caption_id,))
     media_id = _get_event_message_id(media) if media.get("delivery_status", "sent") == "sent" else None
     if group_id and (media_id is not None or sent_caption):
@@ -491,11 +491,14 @@ async def _finalize_immediate_tool_turn(
         )
 
     memory = format_sent_image_for_memory(image) if image else format_sent_voice_for_memory(voice)
+    metadata = trace.reply_interaction(media=True)
+    producer = getattr(followup_text, "model_spec", None) if sent_caption else None
+    if not sent_caption and metadata.get("drawing"):
+        producer = image["model"]
     try:
         await memory_manager.add_message(
             0 if group_id else user_id, "assistant", "\n".join(filter(None, (memory, sent_caption))), group_id,
-            model_spec=getattr(followup_text, "model_spec", None) if sent_caption else None,
-            interaction=trace.reply_interaction(media=True),
+            model_spec=producer, interaction=metadata,
         )
     except Exception as exc:
         logger.warning(f"[媒体回复] 写入记忆失败 group={group_id}: {exc}")

@@ -120,6 +120,16 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
             PRIMARY KEY (persona, created_at)
         )
     """)
+    # Separate from dreams. Even a decision to keep things as they are advances
+    # the review window, without becoming a new piece of evidence.
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS persona_choices (
+            persona TEXT NOT NULL, reviewed_at TEXT NOT NULL, session_id TEXT NOT NULL,
+            action TEXT NOT NULL, direction TEXT NOT NULL, trial TEXT NOT NULL,
+            reason TEXT NOT NULL, sources_json TEXT NOT NULL,
+            PRIMARY KEY (persona, reviewed_at)
+        )
+    """)
     # 元数据 kv 表（迁移标记等）
     await db.execute("""
         CREATE TABLE IF NOT EXISTS kv_meta (

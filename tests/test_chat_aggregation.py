@@ -186,7 +186,8 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(finalize_turn.await_args.kwargs["followup_text"], "聚合回复")
         self.assertTrue(callable(finalize_turn.await_args.kwargs["send_followup"]))
         bot.send.assert_awaited_once_with(first.event, "聚合回复")
-        add_message.assert_awaited_once_with(0, "assistant", "聚合回复", 99, model_spec=None, interaction={"kind": "reply"})
+        add_message.assert_awaited_once_with(0, "assistant", "聚合回复", 99, model_spec=None,
+                                             interaction={"kind": "reply", "message_ids": [700]})
         self.planner.assert_awaited_once()
         self.assertIn("第一条", self.planner.await_args.kwargs["current_message"])
         self.assertIn("第二条", self.planner.await_args.kwargs["current_message"])

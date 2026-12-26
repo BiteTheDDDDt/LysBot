@@ -552,7 +552,7 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.interaction_for(image))["decision"]["delivery"], "sent")
         async with self.db.execute("SELECT interaction_json FROM messages_detail WHERE role='assistant'") as cur:
             metadata = json.loads((await cur.fetchone())[0])
-        self.assertEqual(metadata, {"kind": "reply", "request_source_ids": [
+        self.assertEqual(metadata, {"kind": "reply", "message_ids": [700], "request_source_ids": [
             image._llm_memory_source_id, request._llm_memory_source_id]})
 
     async def test_requested_upload_is_independent_from_another_members_direct_question(self):

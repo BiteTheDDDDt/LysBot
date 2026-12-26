@@ -154,6 +154,8 @@ class IdleMemeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await idle.share_idle_meme(self.bot, 98765))
         self.assertIn("梦里画过铃", render.await_args.args[0][-1].content)
         self.assertIsNotNone(idle.followups.quoted_anchor(98765, 8))
+        self.assertEqual(self.remember.await_args.kwargs["interaction"],
+                         {"kind": "reply", "origin": "idle", "message_ids": [8]})
         self.bot.send_group_msg.assert_awaited_once()
         self.assertFalse(self.plan.await_args.kwargs["idle_meme_available"])
         self.pick.assert_not_awaited()
