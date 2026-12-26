@@ -6,8 +6,9 @@ import logging
 import time
 from copy import deepcopy
 from inspect import signature
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, Optional
 from functools import wraps
 from .conversation import ensure_send_allowed, ensure_current_session, session_key, activity_scope
 from .capabilities import (CAPABILITIES, READ_TOOLS, BASE_CHAT_TOOLS, MEDIA_CHAT_TOOLS,
@@ -22,6 +23,11 @@ from .capabilities import (
 )
 from .diagnostics import api_failure
 from . import community
+from .search_tools import (
+    query_history as query_history, read_history as read_history, recall_history as recall_history,
+    read_knowledge as read_knowledge, search_knowledge as search_knowledge,
+    read_web as read_web, search_web as search_web,
+)
 from .delivery import deliver_media, deliver_once
 from .qq_addressing import QQAddressing
 from .image_references import ImageReference, image_reference_store
@@ -192,10 +198,7 @@ def _configured_media_tool(required_tool: str):
     return media_tool
 
 
-# 保留完整清单供能力检查、测试和管理命令使用；它不再直接传给聊天模型。
-
-
-# 表情包发送上下文（由 chat 层在主流程包裹时设置）
+# Context setters return tokens so nested turns can restore their parent's state.
 _meme_context: ContextVar[Optional[Dict[str, Any]]] = ContextVar("meme_context", default=None)
 
 
@@ -207,7 +210,7 @@ def set_meme_context(
     addressing: QQAddressing = QQAddressing(),
     directed: bool = False,
 ):
-    _meme_context.set({
+    return _meme_context.set({
         "group_id": group_id,
         "user_id": user_id,
         "bot": bot,
@@ -235,14 +238,13 @@ def get_last_sent_meme() -> Optional[Dict[str, Any]]:
     return dict(sent) if isinstance(sent, dict) else None
 
 
-# 语音发送上下文（仅普通聊天入口注入；主动发言和通知事件不会自行发语音）
 _voice_context: ContextVar[Optional[Dict[str, Any]]] = ContextVar("voice_context", default=None)
 _voice_last_sent_at: Dict[str, float] = {}
 
 
 def set_voice_context(group_id: Optional[int], user_id: int, bot=None, *,
-                      addressing: QQAddressing = QQAddressing()) -> None:
-    _voice_context.set({
+                      addressing: QQAddressing = QQAddressing()):
+    return _voice_context.set({
         "group_id": group_id,
         "user_id": user_id,
         "bot": bot,
@@ -284,7 +286,6 @@ def format_sent_voice_for_memory(sent: Optional[Dict[str, Any]]) -> str:
     )
 
 
-# AI 图片发送上下文（只在普通聊天入口注入）。
 _image_context: ContextVar[Optional[Dict[str, Any]]] = ContextVar("image_context", default=None)
 _image_last_sent_at: Dict[str, float] = {}
 
@@ -295,11 +296,11 @@ def set_image_context(
     reference_images: Optional[list[ImageReference]] = None,
     missing_reference_images: bool = False,
     allow_auto_reference: bool = True,
-) -> None:
+):
     references = image_reference_store.snapshot(session_key(user_id, group_id))
     current = {ref.id: ref for ref in (reference_images or [])}
     references.update(current)
-    _image_context.set({
+    return _image_context.set({
         "group_id": group_id,
         "user_id": user_id,
         "bot": bot,
@@ -863,79 +864,15 @@ async def generate_image(
     )
 
 
-# TOOL_FUNCTIONS 在文件下方定义，这里 deferred 注册（见文件末尾）
-
-async def search_web(query: str) -> str:
-    """
-    网页搜索：优先走 MODEL_SEARCH 路由（GPT Responses 原生搜索或 DashScope enable_search），
-    失败则回退到本地代理 + DuckDuckGo。
-    """
-    from .logging_setup import general_logger
-    from .models import model_manager, Message
-
-    log = general_logger.bind(category="llm")
-    log.info(f"[search_web] role=search 联网: {query}")
-    try:
-        prompt = (
-            f"请使用联网搜索功能，查找关于 '{query}' 的最新客观信息并总结。"
-            "直接输出事实，包含具体数值，不要多余的寒暄。"
-        )
-        search_result = await model_manager.chat(
-            messages=[Message(role="user", content=prompt)],
-            role="search",
-            caller="tools:search_web",
-        )
-        log.info(f"[search_web] role=search 成功 preview={str(search_result)[:50]}...")
-        return f"搜索结果摘要如下:\n{search_result}"
-
-    except Exception as qwen_e:
-        log.warning(f"[search_web] role=search 失败 -> DDG: {qwen_e}")
-
-        try:
-            from duckduckgo_search import DDGS
-        except ImportError:
-            # The fallback is optional; a missing package must not break the tool.
-            log.warning("[search_web] duckduckgo-search 未安装，跳过 DDG 兜底")
-            return f"搜索失败：模型路由不可用，且未安装 duckduckgo-search 兜底 ({qwen_e})"
-
-        from .providers import get_provider_proxy
-        proxy = get_provider_proxy("google")
-        options = {"proxy": proxy} if proxy else {}
-
-        def ddg_search():
-            with DDGS(timeout=10, **options) as ddgs:
-                return list(ddgs.text(query, max_results=8))
-
-        try:
-            results = await asyncio.to_thread(ddg_search)
-        except Exception as e:
-            log.error(f"[search_web] DDG 也挂了: {e}")
-            return f"搜索失败：无法访问搜索引擎兜底 ({str(e)})"
-
-        if not results:
-            return "未能找到相关的搜索结果摘要，请尝试更换搜索词。"
-
-        result_texts = []
-        for i, r in enumerate(results):
-            title = r.get('title', '')
-            body = r.get('body', '')
-            result_texts.append(f"{i+1}. 标题: {title}\n摘要: {body}")
-
-        final_result = "\n\n".join(result_texts)
-        log.info(f"[search_web] DDG 成功 preview={final_result[:50]}...")
-        return f"搜索结果摘要如下:\n{final_result}"
-
-# 工具路由字典
-
-# 戳一戳操作的上下文存储（由事件处理器设置）
 _poke_context: ContextVar[Optional[Dict[str, Any]]] = ContextVar("poke_context", default=None)
+
 
 def set_poke_context(
     group_id: int, user_id: int, bot=None, *, history_request_ids: tuple[int, ...] = (), allow_sender_alias: bool = True,
     current_user_text: str = "",
 ):
     """设置戳一戳的上下文信息"""
-    _poke_context.set({
+    return _poke_context.set({
         "group_id": group_id,
         "user_id": user_id,
         "bot": bot,
@@ -945,9 +882,31 @@ def set_poke_context(
         "poke_results": {},
     })
 
+
 def clear_poke_context():
     """清除戳一戳上下文"""
     _poke_context.set(None)
+
+
+@contextmanager
+def turn_tools(
+    bot, group_id, user_id, *, addressing=QQAddressing(), directed=False, single_author=True,
+    history_request_ids=(), current_user_text="", reference_images=None, missing_reference_images=False,
+):
+    """Bind one speaker and delivery target for the turn, restoring any outer scope on exit."""
+    with ExitStack() as scope:
+        def bind(token):
+            scope.callback(token.var.reset, token)
+
+        bind(set_poke_context(group_id, user_id, bot, history_request_ids=history_request_ids,
+                              current_user_text=current_user_text, allow_sender_alias=single_author))
+        bind(set_meme_context(group_id, user_id, bot, addressing=addressing, directed=directed))
+        bind(set_voice_context(group_id, user_id, bot, addressing=addressing))
+        bind(set_image_context(group_id, user_id, bot, addressing=addressing,
+                               reference_images=reference_images, missing_reference_images=missing_reference_images,
+                               allow_auto_reference=single_author))
+        yield
+
 
 async def send_poke(target_id: str, reason: str = "") -> str:
     """One attempt per target in the current turn, including direct callers."""
@@ -959,7 +918,7 @@ async def send_poke(target_id: str, reason: str = "") -> str:
         return "戳一戳未执行：本轮有多位发言者，请根据当前请求明确指定目标QQ号，不能使用 sender。"
     target = str(context.get("user_id")) if use_sender else str(target_id)
     try:
-        target = str(int(target))
+        target = int(target)
     except ValueError:
         return "戳一戳失败：无效的目标QQ号"
     ensure_send_allowed(context.get("group_id"))
@@ -968,34 +927,17 @@ async def send_poke(target_id: str, reason: str = "") -> str:
         return attempts[target]
     # Set before awaiting so concurrent calls and cancellation cannot resend.
     attempts[target] = ToolDeliveryResult("戳一戳发送结果未知，已有执行尝试，不再重复发送", "unconfirmed")
-    result = await _send_poke_once(target, reason)
+    result = await _send_poke_once(context, target, reason)
     attempts[target] = result
     return result
 
 
-async def _send_poke_once(target_id: str, reason: str = "") -> str:
-    """
-    发送戳一戳
-    """
-    context = (_poke_context.get() or {}).copy()
-
+async def _send_poke_once(context, target_qq: int, reason: str) -> str:
     if not context.get("bot"):
         return "戳一戳失败：无法获取机器人实例"
 
     bot = context["bot"]
     group_id = context.get("group_id")
-    sender_id = context.get("user_id")
-    ensure_send_allowed(group_id)
-
-    # 解析目标ID
-    if target_id.lower() == "sender":
-        target_qq = sender_id
-    else:
-        try:
-            target_qq = int(target_id)
-        except ValueError:
-            return f"戳一戳失败：无效的目标QQ号 '{target_id}'"
-
     if not group_id:
         return "戳一戳失败：只能在群聊中使用戳一戳"
 
@@ -1040,112 +982,6 @@ async def _send_poke_once(target_id: str, reason: str = "") -> str:
         suffix = f"；API 失败：{detail}" if detail else ""
         return ToolDeliveryResult(f"戳一戳发送失败: {e}{suffix}", "unconfirmed")
 
-# 注册戳一戳函数
-
-
-def _parse_since(since: str) -> Optional[str]:
-    """把相对时间 ('24h'/'7d'/'30m') 或绝对 ISO 转成 ISO 时间戳字符串。失败返回 None。"""
-    from datetime import datetime, timedelta
-    if not since:
-        return None
-    s = since.strip().lower()
-    try:
-        if s.endswith("h"):
-            return (datetime.now() - timedelta(hours=int(s[:-1]))).isoformat()
-        if s.endswith("d"):
-            return (datetime.now() - timedelta(days=int(s[:-1]))).isoformat()
-        if s.endswith("m") and not s.endswith("month"):
-            return (datetime.now() - timedelta(minutes=int(s[:-1]))).isoformat()
-        # 当成 ISO 解析
-        return datetime.fromisoformat(s).isoformat()
-    except Exception:
-        return None
-
-
-async def recall_history(
-    query: str = "",
-    sources: Optional[List[str]] = None,
-    sender_ids: Optional[List[str]] = None,
-    sender_names: Optional[List[str]] = None,
-    since: str = "",
-    until: str = "",
-    roles: Optional[List[str]] = None,
-    match_mode: str = "all",
-    sort: str = "relevance",
-    limit: int = 20,
-    context_before: int = 0,
-    context_after: int = 0,
-    # 兼容旧版模型可能仍缓存着的参数名。
-    keyword: str = "",
-    sender_name: str = "",
-    role: str = "all",
-    keyword_mode: str = "",
-) -> str:
-    """让 Chat LLM 自主检索当前会话的多层 memory。"""
-    from .model_types import current_session_id
-    from .memory import memory_manager
-
-    sid = current_session_id.get() or "_unknown_"
-    if sid == "_unknown_":
-        return "召回失败：当前会话上下文未确定，无法检索历史。"
-
-    since_iso = _parse_since(since) if since else None
-    if since and not since_iso:
-        return f"召回失败：since 参数 '{since}' 无法解析。请用 '24h' / '7d' / '2025-01-01' 这类格式。"
-    until_iso = _parse_since(until) if until else None
-    if until and not until_iso:
-        return f"召回失败：until 参数 '{until}' 无法解析。请用 '24h' / '7d' / '2025-01-01' 这类格式。"
-
-    normalized_query = (query or keyword or "").strip()
-    normalized_sender_names = list(sender_names or [])
-    if sender_name and sender_name.strip():
-        normalized_sender_names.append(sender_name.strip())
-
-    normalized_roles = list(roles or [])
-    legacy_role = (role or "all").strip().lower()
-    if not normalized_roles and legacy_role in {"user", "assistant", "system"}:
-        normalized_roles = [legacy_role]
-    normalized_match_mode = (match_mode or keyword_mode or "all").strip().lower()
-    if normalized_match_mode not in {"all", "any"}:
-        normalized_match_mode = "all"
-
-    try:
-        result = await memory_manager.recall_memory(
-            session_id=sid,
-            query=normalized_query,
-            sources=sources,
-            sender_ids=sender_ids,
-            sender_names=normalized_sender_names,
-            since=since_iso,
-            until=until_iso,
-            roles=normalized_roles,
-            match_mode=normalized_match_mode,
-            sort=sort,
-            limit=limit if isinstance(limit, int) else 20,
-            context_before=context_before if isinstance(context_before, int) else 0,
-            context_after=context_after if isinstance(context_after, int) else 0,
-        )
-    except Exception as e:
-        logger.warning(f"[recall_history] 检索失败 sid={sid}: {e}")
-        return f"召回失败：{e}"
-
-    if not result.get("hits"):
-        return "未在历史中找到匹配的消息。"
-
-    # 保留结构化 ID / 来源 / 用户 / 时间，供模型按结果继续缩小检索；
-    # 同时限制单条长度，避免一次工具结果挤爆后续对话上下文。
-    for hit in result["hits"]:
-        content = str(hit.get("content") or "").strip()
-        if len(content) > 500:
-            hit["content"] = content[:500] + "…"
-        for context_item in hit.get("context") or []:
-            context_content = str(context_item.get("content") or "").strip()
-            if len(context_content) > 300:
-                context_item["content"] = context_content[:300] + "…"
-    return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
-
-
-
 async def execute_tool(func_name: str, args: Dict[str, Any]) -> str:
     """执行指定的工具函数"""
     from .capabilities import capability_available
@@ -1153,169 +989,35 @@ async def execute_tool(func_name: str, args: Dict[str, Any]) -> str:
     if not capability_available(func_name):
         return json.dumps({"status": "unavailable", "error": {"code": "capability_unconfigured"}})
     read_only = func_name in READ_TOOLS
-    if func_name in TOOL_FUNCTIONS:
-        func = TOOL_FUNCTIONS[func_name]
-        if func is None:
-            return f"工具 {func_name} 尚未初始化"
-        if read_only:
-            try:
-                if not isinstance(args,dict):
-                    raise TypeError("arguments_must_be_object")
-                signature(func).bind(**args)
-            except TypeError as error:
-                from .retrieval import failure
-                return json.dumps(failure(str(error),invalid=True),ensure_ascii=False)
-        if func_name in MEDIA_CHAT_TOOLS:
-            # Validate the call signature before entering the function. Do not
-            # classify exceptions raised during generation as safe to retry.
-            try:
-                signature(func).bind(**args)
-            except TypeError as error:
-                return MediaValidationFailure(f"{func_name} 参数校验失败：{error}")
+    if func_name not in TOOL_FUNCTIONS:
+        return f"找不到工具: {func_name}"
+    func = TOOL_FUNCTIONS[func_name]
+    if func is None:
+        return f"工具 {func_name} 尚未初始化"
+    if read_only or func_name in MEDIA_CHAT_TOOLS:
+        # Only failures before generation are safe to reclassify as bad arguments.
         try:
-            from .agent_runner import current_run
-            run = current_run.get()
-            with activity_scope(func_name, kind="capability", run_id=run.id if run else None,
-                                session_id=run.session_id if run else None):
-                return await func(**args)
-        except Exception as e:
+            if read_only and not isinstance(args, dict):
+                raise TypeError("arguments_must_be_object")
+            signature(func).bind(**args)
+        except TypeError as error:
             if read_only:
                 from .retrieval import failure
-                from .diagnostics import api_failure
-                payload = failure(type(e).__name__,retryable=True)
-                payload["error"] = api_failure(e, operation=func_name)
-                return json.dumps(payload,ensure_ascii=False)
-            return f"执行工具 {func_name} 时发生错误: {str(e)}"
-    return f"找不到工具: {func_name}"
-
-
-# Structured search tools share scoped sources; legacy parameter spellings remain
-# accepted for in-flight conversations, but new prompts expose the explicit API.
-_legacy_recall_history = recall_history
-_legacy_search_web = search_web
-
-
-async def recall_history(query="", mode="hybrid", sources=None, author_ids=None, subject_ids=None,
-                         sender_ids=None, sender_names=None, since="", until="", roles=None,
-                         exact_phrase="", match_mode="any", sort="relevance", limit=8,
-                         cursor=None, group_by=None, **legacy):
-    from .config import agentic_enabled
-    if not agentic_enabled():
-        return await _legacy_recall_history(query=query,sources=sources,sender_ids=sender_ids or author_ids,
-            sender_names=sender_names,since=since,until=until,roles=roles,match_mode=match_mode,
-            sort=sort,limit=limit,**legacy)
-    from .memory import memory_manager
-    from .model_types import current_session_id
-    from .retrieval import HistorySearch,failure
-    allowed={"keyword","sender_name","role","keyword_mode","context_before","context_after"}
-    if set(legacy)-allowed:
-        return json.dumps(failure("unknown_arguments",invalid=True),ensure_ascii=False)
-    query=query or legacy.get("keyword","")
-    if legacy.get("sender_name"):
-        sender_names=[*(sender_names or []),legacy["sender_name"]]
-    if not roles and legacy.get("role") in {"user","assistant","system"}:
-        roles=[legacy["role"]]
-    sid=current_session_id.get()
-    if not sid or sid=="_unknown_":
-        return json.dumps(failure("missing_session",invalid=True),ensure_ascii=False)
-    await memory_manager._get_db()
-    if sender_ids and not author_ids and sources and "messages" not in sources and "generated_media" not in sources:
-        subject_ids = subject_ids or sender_ids
-        sender_ids = None
-    from .agent_runner import current_run
-    run = current_run.get()
-    excluded = getattr(run, "request_source_ids", []) if run and run.session_id == sid else []
-    payload=await HistorySearch(memory_manager._db_path).search(sid,query=query,mode=mode,sources=sources,
-        author_ids=author_ids or sender_ids,subject_ids=subject_ids,sender_names=sender_names,since=since,
-        until=until,roles=roles,exact_phrase=exact_phrase,match_mode=match_mode,sort=sort,limit=limit,
-        cursor=cursor,group_by=group_by, exclude_message_ids=excluded)
-    payload["session_id"]=sid
-    return json.dumps(payload,ensure_ascii=False,separators=(",",":"))
-
-
-async def read_history(ids=None,anchor_id=None,before=3,after=3,cursor=None,limit=20):
-    from .memory import memory_manager
-    from .model_types import current_session_id
-    from .retrieval import HistorySearch,failure
-    if not current_session_id.get() or current_session_id.get()=="_unknown_":
-        return json.dumps(failure("missing_session",invalid=True),ensure_ascii=False)
-    await memory_manager._get_db()
-    payload=await HistorySearch(memory_manager._db_path).read(current_session_id.get(),ids=ids,
-        anchor_id=anchor_id,before=before,after=after,cursor=cursor,limit=limit)
-    return json.dumps(payload,ensure_ascii=False,separators=(",",":"))
-
-
-search_community = community.search_community
-read_community = community.read_community
-
-
-async def search_web(query,domains=None,freshness_days=None,limit=8,image_refs=None):
-    from .roles import role_available
-    if not role_available("search"):
-        return json.dumps({"status": "unavailable", "error": {"code": "search_unconfigured"}})
-    from .config import agentic_enabled
-    if not agentic_enabled():
-        if image_refs:
-            return json.dumps({"status":"invalid","error":{"code":"image_search_requires_agentic_mode"}})
-        return await _legacy_search_web(query)
-    from .web_search import search
-    return json.dumps(await search(query,domains=domains,freshness_days=freshness_days,limit=limit,image_refs=image_refs),ensure_ascii=False)
-
-
-async def read_web(source_id,focus="",cursor=None):
-    from .web_search import read
-    return json.dumps(await read(source_id,focus=focus,cursor=cursor),ensure_ascii=False)
-
-
-
-
-
-async def query_history(sql="", parameters=None, limit=30):
-    import re
-
-    from .config import agentic_enabled
-    from .history_sql import query_history_sql
-    from .memory import memory_manager
-    from .model_types import current_session_id
-    from .retrieval import failure
-
-    if not agentic_enabled():
-        return json.dumps(failure("agentic_search_disabled"), ensure_ascii=False)
-    sid = current_session_id.get()
-    if not sid or sid == "_unknown_":
-        return json.dumps(failure("missing_session", invalid=True), ensure_ascii=False)
-    await memory_manager._get_db()
-    payload = await query_history_sql(memory_manager._db_path, sid, sql, parameters, limit)
-    # SQL expressions are arbitrary. Never promote their text to evidence:
-    # independently reread only explicit original-message source handles.
-    source_columns = [i for i, column in enumerate(payload.get("columns", []))
-                      if column == "source_id" or column.endswith("_source_id")]
-    refs = list(dict.fromkeys(
-        value for row in payload.get("rows", []) for i in source_columns
-        if i < len(row) and isinstance(value := row[i], str)
-        and re.fullmatch(r"h:\d+:messages:\d+", value)
-    ))[:8]
-    if refs:
-        from .retrieval import HistorySearch
-        verified = await HistorySearch(memory_manager._db_path).read(sid, ids=refs, limit=8)
-        if verified.get("status") == "ok":
-            items = verified.get("items", [])
-            for item in items:
-                content = item.get("content", "")
-                item.update(content=content[:700], excerpt=content[:700],
-                            truncated=item.get("truncated", False) or len(content) > 700)
-                item["location"] = {"start": 0, "end": len(item["content"])}
-            payload["items"] = items
-            payload["read_hint"] = (
-                "items 是按 source_id 独立回读核验的原消息，不是 SQL 计算文本；仅附前 8 个来源及每条前 700 字。"
-                "具体断言以这些原文为依据。需要完整原文、更多来源或相邻对话时再调用 read_history。"
-            )
-        else:
-            payload["warnings"].append("sql_source_verification_failed_read_history_required")
-            payload["status"] = "partial"
-    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-
-
+                return json.dumps(failure(str(error), invalid=True), ensure_ascii=False)
+            return MediaValidationFailure(f"{func_name} 参数校验失败：{error}")
+    try:
+        from .agent_runner import current_run
+        run = current_run.get()
+        with activity_scope(func_name, kind="capability", run_id=run.id if run else None,
+                            session_id=run.session_id if run else None):
+            return await func(**args)
+    except Exception as e:
+        if read_only:
+            from .retrieval import failure
+            payload = failure(type(e).__name__, retryable=True)
+            payload["error"] = api_failure(e, operation=func_name)
+            return json.dumps(payload, ensure_ascii=False)
+        return f"执行工具 {func_name} 时发生错误: {str(e)}"
 
 
 def _group_context():
@@ -1507,23 +1209,6 @@ async def revise_memory(action, ref="", content=None, owner_id=None, assertion=N
     return json.dumps(payload, ensure_ascii=False)
 
 
-
-
-# Bind only after all implementations have been defined.
-async def search_knowledge(query="", limit=8, offset=0):
-    from .knowledge import KnowledgeStore
-    from .config import config
-    result = await asyncio.to_thread(KnowledgeStore(config.knowledge_dir).search, query, limit, offset)
-    return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
-
-
-async def read_knowledge(document_id, offset=0, max_chars=4000):
-    from .knowledge import KnowledgeStore
-    from .config import config
-    result = await asyncio.to_thread(KnowledgeStore(config.knowledge_dir).read, document_id, offset, max_chars)
-    return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
-
-
 async def get_daily_luck(user_id: str = ""):
     from .agent_runner import current_run
     from .daily_luck import daily_luck_score
@@ -1563,4 +1248,7 @@ async def start_fact_check():
                       ensure_ascii=False, separators=(",", ":"))
 
 
+# Bind only after all implementations are available.
+search_community = community.search_community
+read_community = community.read_community
 TOOL_FUNCTIONS = bind_handlers(globals())

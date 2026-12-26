@@ -478,7 +478,7 @@ async def _investigate_recent(bot: Bot, event: MessageEvent, topic: str):
     from .context_builder import build_context_messages
     from .incoming import user_link_text
     from .reply_policy import ReplyPolicy
-    from .tools import clear_poke_context, set_poke_context
+    from .tools import set_poke_context
     from .utils import clean_response
     from . import followups
 
@@ -496,18 +496,19 @@ async def _investigate_recent(bot: Bot, event: MessageEvent, topic: str):
         user_link_text=user_link_text(event, topic),
         recent_context=f"指令引用的消息：{quote[:1000]}" if quote else "",
     )
-    set_poke_context(group_id, user_id, bot, allow_sender_alias=False)
+
     async def send_progress(text):
         return await _send_research_progress(bot, event, text, user_id, group_id,
                                              payload=await _command_card("调查进展", str(text)))
 
+    token = set_poke_context(group_id, user_id, bot, allow_sender_alias=False)
     try:
         response = await model_manager.run_turn(
             messages, role="chat", caller="commands:dczx", session_id=sid, reply_policy=policy,
             progress_callback=send_progress,
         )
     finally:
-        clear_poke_context()
+        token.var.reset(token)
     text = clean_response(response)
     if not text:
         return
