@@ -135,6 +135,11 @@ def get_chat_tools(required_tool: Optional[str] = None):
                 function["parameters"]["required"] = ["platform", "query"]
             else:
                 fields["platform"] = platform
+        elif name == "search_knowledge":
+            from .knowledge import source_catalog
+            if source_catalog():
+                fields["scope"] = {"type": "string", "enum": ["docs", "source"]}
+                function["description"] = "默认搜文档。source 查自身源码，填文件名、符号或原文，空 query 列目录。"
         elif name == "read_community" and "xhs" not in platforms:
             del fields["include_comments"]
         elif name == "read_web":

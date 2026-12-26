@@ -120,11 +120,11 @@ async def query_history(sql="", parameters=None, limit=30):
     return _json(payload)
 
 
-async def search_knowledge(query="", limit=8, offset=0):
+async def search_knowledge(query="", limit=8, offset=0, scope="docs"):
     from .config import config
     from .knowledge import KnowledgeStore
 
-    result = await asyncio.to_thread(KnowledgeStore(config.knowledge_dir).search, query, limit, offset)
+    result = await asyncio.to_thread(KnowledgeStore(config.knowledge_dir).search, query, limit, offset, scope)
     return _json(result)
 
 

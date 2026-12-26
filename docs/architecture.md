@@ -52,6 +52,7 @@ LysBot 在一个 NoneBot2 进程里处理会话、模型调用和后台任务。
 | 上次回复的依据、某人的记忆变更 | `inspect_memory` 可以按执行记录或人物查看。纠正重要信息通过 `revise_memory` 的预览、确认、撤销流程，修改权限取自真实请求者 |
 | 项目说明、设定和参考图 | `search_knowledge` 找条目，`read_knowledge` 取正文和图片引用。`knowledge/` 是所有会话共享的资料目录 |
 | 当前群主、名片、成员、公告和头像 | `get_group_facts` 向 QQ 网关实时查询，实际字段取决于网关和权限 |
+| Lys 自己如何实现某个功能 | 从 [项目索引](../knowledge/project.md#项目索引) 找模块。已打包[公开核心源码](configuration.md#公开核心源码)时，用 `search_knowledge(scope="source")` 定位定义，`read_knowledge` 核对原文。跨轮保留已读区间和版本，搜索片段仍只算线索。当前开关和实际调用情况要查运行记录 |
 | 公开资料与群友给出的链接 | 同时启用 Web 和社区时，Planner 通过 `search_web` 选择 `platform`。选 `web` 调用搜索模型。`read_web` 单独处理用户明确给出的地址，搜索结果中的 URL 不会自动触发网页读取 |
 | [社区检索](configuration.md#社区检索) | 选 `zhihu` 或 `xhs` 直接执行 `search_community`，按需用 `read_community` 展开同题回答或笔记。只启用社区时直接提供社区工具 |
 

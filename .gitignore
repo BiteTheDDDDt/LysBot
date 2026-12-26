@@ -33,3 +33,6 @@ dist/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Optional Git snapshot bundled only in deployments that share public source.
+/src/lysbot-public.tar.gz

@@ -17,6 +17,24 @@ LysBot（磷叶石 Bot）是一个开源的 QQ 群聊机器人，默认人设为
 
 调查能查聊天原文、历史统计、静态资料和实时群信息。群聊长答可以整理成报告卡片或 QQ 合并转发。联网搜索、识图、语音、生图、今日博物志和新闻取决于配置。项目支持某项功能不代表它在当前会话可用，具体以本轮工具目录、运行状态和实际回执为准。
 
+## 项目索引
+
+支持源码检索的部署使用随版本打包的公开核心源码。下面是从中文功能找实现的入口，文件名和函数名可以一起查。
+
+| 功能 | 代码入口 |
+| --- | --- |
+| 双号值班、群归属、禁言 | onebot_accounts.py 的 owns、group_speech.py |
+| 群聊聚合、补充消息、等待重规划 | chat.py 的 handle_merged_chat、_GroupWait、_reply_to_messages |
+| 主动发言与冷却、接话、复读、冷场分享 | proactive.py、followups.py、repeat.py、idle_memes.py |
+| 参与判断、执行规划、模型回退 | planner.py 的 plan_chat_action、model_turn.py、agent_runner.py、roles.py、models.py |
+| 引用、提及、消息投递与回执 | qq_addressing.py、turns.py、interaction.py |
+| 今日人品 jrrp 计分和评语、调查真相 dczx | daily_luck.py 的 daily_luck_score、commands.py、tools.py |
+| 记忆提取、摘要、纠正、向量检索和 SQL | memory_facts.py、memory_selection.py、memory_changes.py、memory_index.py、retrieval.py、history_sql.py |
+| 联网、社区、知识库与源码查询 | search_tools.py、web_search.py、community.py、knowledge.py |
+| 做梦、自我认知与偏好 | reflections.py 的 reflect、self_choices.py |
+| 表情包随机抽取、识图、生图、语音 | memes.py 的 pick_random、models.py、image_generation.py、tts.py |
+| 群日报、今日博物志、卡片渲染 | briefing.py、card_renderer.py、card_text.py、markdown_card.py |
+
 ## 如何部署
 
 准备 Bot QQ、管理员 QQ、模型账号或 API 凭据和一台运行机器。由部署助手固定到最新正式 Release，阅读对应版本的 `AGENTS.md` 和 `QUICKSTART.md`，用 Docker Compose 构建并验证 QQ 连接与实际回复。

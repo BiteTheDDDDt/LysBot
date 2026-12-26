@@ -392,6 +392,45 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(note["sources"])
             self.assertNotIn(item["id"], run.evidence)
 
+    async def test_source_context_prioritizes_reads_and_preserves_location_under_budget(self):
+        item = {"id": "k:z:version:80", "document_id": "k:z:version", "title": "demo.py",
+                "kind": "knowledge", "path": "src/demo.py", "provenance": "project_source",
+                "location": {"start": 80, "end": 2080, "line_start": 6, "line_end": 205},
+                "excerpt": "value = 1\n" * 200, "read_state": "original", "truncated": True}
+        evidence = {}
+        for i in range(9):
+            key = f"k:{i}:version:0"
+            evidence[key] = {**item, "id": key, "document_id": key[:-2], "read_state": "search_snippet",
+                             "excerpt": "hit", "location": {"start": 0, "end": 3}}
+        evidence[item["id"]] = item
+        state = {"requester_id": 101, "evidence": evidence, "actions": {}}
+        await self.db.execute("INSERT INTO agent_runs VALUES(?,?,?,?,?,?)", (
+            "source-run", "group_7", 0, "complete", json.dumps(state), time.time(),
+        ))
+        await self.db.commit()
+        with patch("src.plugins.llm_chat.knowledge.refresh_evidence", side_effect=lambda old: old):
+            run = self.runner()
+            await restore_context(run)
+            self.assertNotIn("value = 1", run.working_context)
+            note = await expand_context(run, "source-run")
+            first, second = note["sources"][:2]
+            self.assertEqual(first["document_id"], item["document_id"])
+            self.assertEqual(first["path"], item["path"])
+            self.assertEqual(first["location"], {"start": 80, "end": 980, "line_start": 6, "line_end": 95})
+            self.assertEqual(first["excerpt"], item["excerpt"][:900])
+            self.assertTrue(first["truncated"])
+            self.assertEqual(second["read_state"], "search_snippet")
+            self.assertEqual(run.evidence[item["id"]]["location"], item["location"])
+            with patch.object(config, "agent_context_carry_chars", 420):
+                run = self.runner()
+                await restore_context(run)
+                note = await expand_context(run, "source-run")
+                locator, = note["sources"]
+                self.assertEqual(locator["offset"], 80)
+                self.assertEqual(locator["document_id"], item["document_id"])
+                self.assertNotIn("excerpt", locator)
+                self.assertNotIn(item["id"], run.evidence)
+
     async def test_plain_followup_restores_checked_evidence_without_replaying_actions(self):
         await self.save()
         with patch.object(agent_runner, "_runtime_path", self.manager._db_path):

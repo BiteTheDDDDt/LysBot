@@ -326,7 +326,7 @@ READ_KNOWLEDGE_TOOL = {
     "type": "function",
     "function": {
         "name": "read_knowledge",
-        "description": "读静态正文及 image_refs，用 next_offset 翻页。版本失效重搜。",
+        "description": "读静态正文及 image_refs。命中处用 offset=read_offset，翻页用 next_offset。版本失效重搜。",
         "parameters": {"type": "object", "properties": {
             "document_id": {"type": "string"},
             "offset": {"type": "integer", "minimum": 0, "maximum": 262144},

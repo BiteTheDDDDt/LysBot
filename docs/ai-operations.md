@@ -64,6 +64,8 @@ docker compose exec bot python scripts/database_maintenance.py snapshot /app/dat
 
 doctor 不调用模型，返回 `network_verified=false`。`capabilities` 只反映模型角色是否已填写，需实测账号权限、工具调用和备用链。启动仍报错时核对人设、定时格式、主备账号配置，按[旧配置迁移](configuration.md#旧配置迁移)处理 `ROLE_*` 和 `MODEL_IMAGE_DRIVER`。开启新闻须同时启用简报并配置 `MODEL_SEARCH`。
 
+供所有会话查询实现的部署，每次构建前从同一公开提交更新[源码快照](configuration.md#公开核心源码)。验收时可用 `search_knowledge` 的 `source` 范围查询 `daily_luck_score`，核对回读的提交号与运行版本。
+
 **升级后确认读到新容器的心跳。** 重新运行 `docker compose ps -q bot` 取得正式服务的容器 ID。用 `docker inspect --format '{{.State.StartedAt}} {{.Image}}' <容器ID>` 核对启动时刻和镜像，等 `data/health.json` 的 `updated_at`（Unix 秒）晚于本次启动，再看运行诊断。重启过程中该文件可能暂时不存在。同一项目留有一次性容器时，可用 `docker exec <容器ID> python scripts/healthcheck.py` 等命令指定正式容器。
 
 ### 按现象排查

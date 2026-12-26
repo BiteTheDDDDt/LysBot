@@ -71,7 +71,7 @@ def model_result(data):
                     del item["excerpt"]
                     break
     if len(items) > 1 and all(isinstance(i, dict) for i in items):
-        for key in ("kind", "provenance", "read_state", "evidence_kind"):
+        for key in ("kind", "provenance", "read_state", "evidence_kind", "commit"):
             value = items[0].get(key)
             if value and all(i.get(key) == value for i in items):
                 result.setdefault("item_defaults", {})[key] = value
@@ -98,6 +98,22 @@ def compact_answer(summary, field):
     if isinstance(text, str) and len(text) > 1000:
         summary[field] = text[:750] + "…" + text[-250:]
         summary["truncated"] = True
+
+
+def knowledge_excerpt(item, limit):
+    """Keep a contiguous, rereadable range, even when only the locator fits."""
+    note = {k: item[k] for k in ("id", "kind", "path", "document_id", "provenance", "read_state", "permalink") if k in item}
+    location = dict(item["location"])
+    if not limit:
+        return dict(note, offset=location["start"], truncated=True)
+    text = item["excerpt"][:limit]
+    location["end"] = location["start"] + len(text)
+    if "line_start" in location:
+        location["line_end"] = location["line_start"] + text[:-1].count("\n")
+    if item.get("title"):
+        note["title"] = item["title"]
+    return dict(note, excerpt=text, location=location,
+                truncated=bool(item.get("truncated") or len(text) < len(item["excerpt"])))
 
 
 def _deduplicate_pages(messages, newest):
@@ -178,7 +194,12 @@ def _earlier_result(message):
             continue
         excerpt = item.get("excerpt")
         if isinstance(excerpt, str) and len(excerpt) > 240:
-            item.update(excerpt=excerpt[:180] + "…" + excerpt[-60:], truncated=True)
+            if item.get("document_id") and "start" in (item.get("location") or {}):
+                item.update(knowledge_excerpt(item, 240))
+                if message["name"] == "read_knowledge":
+                    result["next_offset"] = item["location"]["end"]
+            else:
+                item.update(excerpt=excerpt[:180] + "…" + excerpt[-60:], truncated=True)
     summary = result.get("search_summary")
     if isinstance(summary, dict):
         compact_answer(summary, "content")
@@ -247,9 +268,14 @@ def bound_research(messages, evidence, *, measure, budget):
         excerpt = item.get("excerpt")
         if not excerpt or remaining <= 0:
             continue
-        brief = {"id": key, "excerpt": excerpt[:350], "source_ids": item.get("source_ids", [])}
-        if start is not None:
-            brief["location"] = item["location"]
+        if item.get("document_id") and "start" in (item.get("location") or {}):
+            brief = knowledge_excerpt(item, 350)
+            if len(_encode(brief)) + 1 > remaining:
+                brief = knowledge_excerpt(item, 0)
+        else:
+            brief = {"id": key, "excerpt": excerpt[:350], "source_ids": item.get("source_ids", [])}
+            if start is not None:
+                brief["location"] = item["location"]
         cost = len(_encode(brief)) + 1
         if cost <= remaining:
             notes.append(brief)

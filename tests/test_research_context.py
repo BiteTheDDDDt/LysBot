@@ -92,6 +92,34 @@ class ResearchContextTests(unittest.TestCase):
             self.assertIn("结论" + key, messages[-1]["content"])
         self.assertNotIn("公共标题", messages[-1]["content"])
 
+    def test_source_preview_preserves_reread_offset_and_contiguous_lines(self):
+        item = {"id": "k:demo:version:80", "kind": "knowledge", "provenance": "project_source",
+                "document_id": "k:demo:version", "path": "src/demo.py", "read_state": "original",
+                "location": {"start": 80, "end": 2080, "line_start": 6, "line_end": 205},
+                "excerpt": "value = 1\n" * 200, "truncated": True}
+        old = exchange("read_knowledge", "a", {"status": "ok", "items": [item], "next_offset": 2080})
+        latest = exchange("read_history", "b", {"status": "ok", "items": []})
+        evidence = {item["id"]: item}
+        messages = old + latest
+        bound_research(messages, evidence, measure=measure, budget=3500)
+        preview = json.loads(messages[1]["content"])
+        clipped, = preview["items"]
+        self.assertEqual(clipped["excerpt"], item["excerpt"][:240])
+        self.assertEqual(clipped["location"], {"start": 80, "end": 320, "line_start": 6, "line_end": 29})
+        self.assertEqual(preview["next_offset"], 320)
+        self.assertEqual(item["location"]["line_end"], 205)
+
+        messages = old + latest
+        budget = measure(latest) + 310
+        bound_research(messages, evidence, measure=measure, budget=budget)
+        self.assertEqual(messages[:2], latest)
+        locator, = json.loads(messages[-1]["content"].split("：", 1)[1])
+        self.assertEqual(locator["document_id"], item["document_id"])
+        self.assertEqual(locator["path"], item["path"])
+        self.assertEqual(locator["offset"], 80)
+        self.assertNotIn("excerpt", locator)
+        self.assertLessEqual(measure(messages), budget)
+
     def test_preview_only_for_recoverable_background(self):
         text = "开头" * 400 + "中间" * 500 + "结尾" * 150
         old = Message("assistant", text, source_id=17)

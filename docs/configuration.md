@@ -215,6 +215,25 @@ Markdown 可用独立一行 `![早期外观参考](phos.png)` 引用同目录或
 
 人设的 `image_reference_document` 填相对知识库根目录的 Markdown 路径。画当前角色时，若本轮没有附图或引用图，且未显式选择原图，默认取该文档前两张可用原图。显式传 `[]` 可取消默认参考。多位群友提供图片时需要明确选图。
 
+### 公开核心源码
+
+可选。启用后所有群友和私聊用户都能查询实现。仅为愿意公开分享的 LysBot 上游提交生成快照。源码引用通过文件和提交号定位到上游 GitHub。自定义分支、私人开发副本和扩展不要打包。
+
+在上游仓库根目录确定已公开的目标提交。从同一提交导出干净的构建目录和快照，避免本地文件改动或 Windows 自动换行转换导致校验失败。以下示例在临时目录中准备镜像构建上下文。
+
+```bash
+rev=$(git rev-parse HEAD)
+build=$(mktemp -d)
+git archive "$rev" | tar -x -C "$build"
+git archive --format=tar.gz --output="$build/src/lysbot-public.tar.gz" "$rev" bot.py "src/*.py" "lysbot/*.py"
+docker build -t "lysbot:$rev" "$build"
+```
+
+- 每次更新时用目标提交重新生成。镜像会随 `src/` 带入归档，Git 会忽略生成文件。无需给容器挂载仓库、配置 GitHub 凭据或部署向量服务。
+- 启动时核对 Git 提交标记和归档中每个核心 Python 文件的内容，校验通过后在进程内查询。快照缺失或与镜像不符时只提供普通文档查询。移除构建目录的归档并重建可单独关闭源码查询。清空 `KNOWLEDGE_DIR` 会关闭全部静态知识工具。
+- `search_knowledge` 默认搜文档。选择 `scope="source"` 可搜文件名、函数名或原文，空查询按文件列目录。用返回的 `document_id` 和 `offset=read_offset` 调用 `read_knowledge`，从命中位置读正文，结果带行号和当前提交的链接。
+- 默认导出范围只有 `bot.py`、`src/` 和 `lysbot/` 中已提交的 Python 文件，不包含部署配置、私人扩展、数据、测试和脚本。查询只读已校验的快照，不能执行代码或借此读取磁盘上其他文件。快照由部署者准备，内容一致性检查不验证该提交是否已公开。
+
 ## 简报与新闻
 
 | 配置项 | 默认值 | 用途 |

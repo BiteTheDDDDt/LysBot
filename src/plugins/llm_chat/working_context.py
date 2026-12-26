@@ -8,7 +8,7 @@ from itertools import zip_longest
 
 from .config import config
 from .memory_index import connect, generation
-from .research_context import compact_answer
+from .research_context import compact_answer, knowledge_excerpt
 from .retrieval import HistorySearch, read_cursor
 
 
@@ -186,7 +186,10 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
     research = {"web": answers}
     for ref, value in evidence.items():
         platform = _platform(value)
-        if platform != "web" and value.get("read_state") in {"original", "community_summary"}:
+        if ref.startswith("k:") and value.get("read_state") == "original":
+            # A broad search can fill all eight slots before the one document actually read.
+            research.setdefault("knowledge", []).append(ref)
+        elif platform != "web" and value.get("read_state") in {"original", "community_summary"}:
             research.setdefault(platform, []).append(ref)
     # A direct hit takes precedence over the same message in a wider window.
     direct = [ref for ref in evidence if ref.startswith("h:")]
@@ -240,9 +243,7 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
             fresh = await asyncio.to_thread(refresh_evidence, {**old, "id": ref})
             if fresh:
                 checked[ref] = fresh
-                sources.append({"id": ref, "kind": "knowledge", "title": fresh["title"],
-                                "document_id": fresh["document_id"], "excerpt": fresh["excerpt"][:900],
-                                "truncated": fresh["truncated"] or len(fresh["excerpt"]) > 900})
+                sources.append(knowledge_excerpt(fresh, 900))
         elif ref.startswith("qq:") and old.get("kind") in {"group_facts", "group_notice"}:
             sources.append({**old, "id": ref, "freshness": "previous_turn_not_refetched"})
         elif ref.startswith(("h:", "i:")):
@@ -286,7 +287,12 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
             source["citations_truncated"] = True
             if len(_json(note)) <= budget:
                 break
-        if source["id"] in cited_answers or (source["id"] in cited and source["id"].startswith("w:")):
+        if source.get("kind") == "knowledge":
+            sources[-1] = knowledge_excerpt(source, 0)
+            checked.pop(source["id"], None)
+            if len(_json(note)) <= budget:
+                break
+        elif source["id"] in cited_answers or (source["id"] in cited and source["id"].startswith("w:")):
             # A locator is still useful if the text won't fit.
             sources[-1] = {k: source[k] for k in ("id", "kind", "url", "related_sources", "freshness",
                                                    "provenance", "read_state")
