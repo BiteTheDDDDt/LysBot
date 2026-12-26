@@ -347,10 +347,11 @@ class ClaudeAdapter(ModelAdapter):
             payload.update(extra_body)
 
         async with httpx.AsyncClient(proxy=self.proxy_url) as client:
-            from .network_retry import request_with_retry
+            from .network_retry import ResponseError, request_with_retry
             async def request():
                 response = await client.post(f"{self.base_url}/v1/messages", headers=headers, json=payload, timeout=60.0)
-                response.raise_for_status()
+                if not response.is_success:
+                    raise ResponseError.from_http(response, prefix="Anthropic ")
                 return response
             response = await request_with_retry(request, operation=self.model_name)
             data = response.json()

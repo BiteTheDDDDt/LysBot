@@ -1,4 +1,6 @@
 import hashlib
+import io
+import tarfile
 import json
 import runpy
 import shutil
@@ -21,7 +23,7 @@ class DoctorTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         source = Path(__file__).resolve().parents[1]
         (self.root / "src/plugins/llm_chat").mkdir(parents=True)
-        for name in ("local_embedding.py", "providers.py"):
+        for name in ("local_embedding.py", "providers.py", "knowledge.py"):
             shutil.copy2(source / "src/plugins/llm_chat" / name, self.root / "src/plugins/llm_chat" / name)
         shutil.copytree(source / "personas", self.root / "personas")
 
@@ -41,6 +43,37 @@ class DoctorTests(unittest.TestCase):
         self.assertNotIn("private-onebot-value", output)
         self.assertNotIn("private-model-value", output)
         self.assertFalse((self.root / "data").exists())
+
+    def test_shared_text_check_uses_injected_keys_without_leaking_matches(self):
+        docs = self.root / "knowledge"
+        docs.mkdir()
+        marker = "opaque-test-doc-credential"
+        (docs / "notes.txt").write_text(marker, encoding="utf-8")
+        report = self.diagnose(ZHIHU_ACCESS_SECRET=marker)
+        self.assertFalse(report["ok"])
+        self.assertNotIn(marker, json.dumps(report))
+        self.assertIn("knowledge_document_credential", {r["code"] for r in report["checks"]})
+        (docs / "notes.txt").write_text("Set OPENAI_API_KEY before startup", encoding="utf-8")
+        self.assertTrue(self.diagnose()["ok"])
+        report = self.diagnose(KNOWLEDGE_OVERVIEW=marker, XHS_MCP_TOKEN=marker)
+        self.assertFalse(report["ok"])
+        self.assertNotIn(marker, json.dumps(report))
+        self.assertTrue(self.diagnose(KNOWLEDGE_OVERVIEW=marker, XHS_MCP_TOKEN=marker, KNOWLEDGE_DIR="")["ok"])
+
+    def test_public_archive_is_checked_against_deployment_and_literal_credentials(self):
+        archive = self.root / "src/lysbot-public.tar.gz"
+        for key in ("private-model-value", "sk-" + "A" * 32, ""):
+            source = f"token = {key!r}".encode()
+            (self.root / "bot.py").write_bytes(source)
+            with tarfile.open(archive, "w:gz", pax_headers={"comment": "1" * 40}) as stream:
+                member = tarfile.TarInfo("bot.py")
+                member.size = len(source)
+                stream.addfile(member, io.BytesIO(source))
+            report = self.diagnose()
+            self.assertEqual(report["ok"], not key)
+            if key:
+                self.assertIn("public_source_credential", {r["code"] for r in report["checks"]})
+                self.assertNotIn(key, json.dumps(report))
 
     def test_invalid_provider_and_incompatible_optional_model_are_errors(self):
         result = self.diagnose(MODEL_GENERAL="unknown:example", MODEL_TTS="openai:text-only")

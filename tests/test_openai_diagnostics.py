@@ -2,7 +2,8 @@
 
 import json
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import nonebot
@@ -10,8 +11,8 @@ import openai
 
 nonebot.init()
 
-from src.plugins.llm_chat import llm_logger, native_search, network_retry
-from src.plugins.llm_chat.diagnostics import api_failure, error_summary
+from src.plugins.llm_chat import agent_runner, llm_logger, models, native_search, network_retry, openai_compat, working_context
+from src.plugins.llm_chat.diagnostics import api_failure, error_summary, failure_summary
 
 
 def sdk_error(kind, status, body, headers=None):
@@ -80,3 +81,73 @@ class OpenAIDiagnosticsTests(unittest.TestCase):
         self.assertEqual(api_failure(error, operation="search")["retry_after_seconds"], 3600)
         self.assertEqual(error.body, {"code": "model_cooldown", "reset_seconds": 3600})
         self.assertNotIn("private", str(error))
+
+    def test_public_failure_text_keeps_only_status_code_and_classification(self):
+        error = RuntimeError("HTTP 403 private upstream text")
+        self.assertIn("HTTP 403 access_denied", failure_summary(error))
+        self.assertNotIn("private", failure_summary(error))
+        error = RuntimeError("arbitrary provider response containing private text")
+        self.assertNotIn("private", failure_summary(error))
+        self.assertIn("request_failed", failure_summary(error))
+
+    def test_generic_failure_and_log_previews_use_shared_redaction(self):
+        secret = "opaque-" * 45
+        with patch("src.redaction.runtime_credentials", return_value=(secret,)), patch.object(llm_logger, "llm_logger") as sink:
+            call = llm_logger.start_call(role="planner", model="test", messages=[{"role": "tool", "content": secret}])
+            llm_logger.finish_call(call, error=RuntimeError(f"unavailable: {secret}"))
+            self.assertNotIn("opaque", str(sink.mock_calls))
+            self.assertIn("unavailable", str(sink.mock_calls))
+            self.assertNotIn("opaque", str(api_failure(ValueError(), operation=f"test:{secret}")))
+
+    def test_retry_headers_do_not_keep_provider_cookies(self):
+        error = network_retry.ResponseError.from_http(httpx.Response(
+            429, headers={"Retry-After": "7", "Set-Cookie": "private", "X-Api-Key": "private"}, json={},
+        ))
+        self.assertEqual(network_retry.retry_delay(error), 7)
+        self.assertNotIn("private", str(vars(error)))
+
+
+class ToolDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tool_diagnostics_are_clean_before_replay_and_distinct_from_evidence(self):
+        for with_items in (True, False):
+            with self.subTest(with_items=with_items):
+                run = agent_runner.AgentRunner()
+                run.memory_path = None
+                payload = {
+                    "status": "partial", "error": {"operation": "search", "code": "rate_limited",
+                        "message": "服务限流 x-api-key: private", "observed_at": 1, "http_status": 429},
+                    "warnings": ["https://example.test?key=private"],
+                    "backend_errors": [{"headers": {"Authorization": "private"}}],
+                }
+                if with_items:
+                    payload["items"] = [{"id": "test", "excerpt": "ordinary upstream evidence"}]
+                tool = AsyncMock(return_value=json.dumps(payload))
+                result = await run.execute("search_web", "{}", tool)
+                self.assertNotIn("private", str((result, run.api_errors, run.outcomes, run.cache)))
+                self.assertEqual(run.api_errors[-1]["http_status"], 429)
+                self.assertIn("rate_limited", result)
+                if with_items:
+                    self.assertIn("ordinary upstream evidence", result)
+
+    async def test_old_diagnostic_is_scrubbed_before_truncation(self):
+        state = {"api_errors": [{"message": "x-api-key: " + "private" * 70, "operation": "vision", "code": "old"}]}
+        note = await working_context._details(agent_runner.AgentRunner(), "test", state, 1, "complete", 0, 3000)
+        self.assertNotIn("private", str(note))
+        self.assertEqual(note["api_errors"][0]["operation"], "vision")
+
+    async def test_unrecognized_responses_status_is_not_echoed(self):
+        client = SimpleNamespace(responses=SimpleNamespace(create=AsyncMock(
+            return_value=SimpleNamespace(status="private"))))
+        with self.assertRaisesRegex(RuntimeError, "status=unknown") as caught:
+            await openai_compat.tool_completion(client, {"model": "test", "messages": [], "max_completion_tokens": 5})
+        self.assertNotIn("private", str(caught.exception))
+
+    async def test_anthropic_failure_preserves_status_without_request_url_or_payload(self):
+        response = httpx.Response(401, json={"error": {"code": "invalid_api_key", "message": "private"}})
+        with patch("httpx.AsyncClient") as client:
+            client.return_value.__aenter__.return_value.post.return_value = response
+            adapter = models.ClaudeAdapter("test", "demo", "https://private.example", "demo")
+            with self.assertRaises(network_retry.ResponseError) as caught:
+                await adapter.chat([models.Message("user", "hi")])
+        self.assertIn("HTTP 401: invalid_api_key", str(caught.exception))
+        self.assertNotIn("private", str(caught.exception))

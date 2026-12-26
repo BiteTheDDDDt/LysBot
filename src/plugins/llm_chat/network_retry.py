@@ -29,7 +29,10 @@ class ResponseError(RuntimeError):
     def __init__(self, message, *, status_code, headers=None):
         super().__init__(message)
         self.status_code = status_code
-        self.headers = headers or {}
+        # The only response metadata consumed by retry_delay. Do not retain cookies
+        # or other provider headers on an exception passed to a fallback.
+        self.headers = {k.lower(): v for k, v in (headers or {}).items()
+                        if k.lower() in ("retry-after", "x-should-retry")}
 
     @classmethod
     def from_http(cls, response, prefix=""):

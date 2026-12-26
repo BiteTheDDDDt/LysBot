@@ -2,6 +2,8 @@
 import re
 import time
 
+from src.redaction import redact
+
 # A provider can echo the request, even in fields named "code" and "param".
 # Only expose recognized protocol constants, never arbitrary upstream strings.
 _PROVIDER_CODES = {
@@ -15,15 +17,10 @@ _REQUEST_PARAMS = {
     "max_tokens", "max_completion_tokens", "max_output_tokens", "model", "input", "messages",
     "temperature", "top_p", "reasoning_effort", "reasoning.effort", "tool_choice", "tools",
 }
-_SECRET = re.compile(r"(?i)\b(?:sk-[\w-]{12,}|bearer\s+[a-z0-9._~+/=-]+)", re.ASCII)
 
 
 class MissingSearchSources(RuntimeError):
     """The search completed but supplied no usable source metadata."""
-
-
-def redact_credentials(text: str) -> str:
-    return _SECRET.sub("[REDACTED]", text)
 
 
 def provider_error_code(payload) -> str:
@@ -50,13 +47,14 @@ def _code(item):
 
 def api_failure(error, *, operation):
     # Never copy arbitrary response bodies, headers, request URLs or tracebacks.
+    operation = redact(operation)
     chain = list(_chain(error))
     text = " ".join(f"{type(item).__name__} {_code(item)} {item}" for item in chain).lower()
     status = next((value for item in chain
                    if isinstance(value := (getattr(item, "status_code", None)
-                       or getattr(getattr(item, "response", None), "status_code", None)), int)), None)
+                       or getattr(getattr(item, "response", None), "status_code", None)), int) and 100 <= value < 600), None)
     if not isinstance(status, int):
-        match = re.search(r"(?:error code:|http)\s*(\d{3})", text)
+        match = re.search(r"(?:error code:|http)\s*([1-5]\d{2})\b", text)
         status = int(match[1]) if match else None
     code, reason, retryable = "request_failed", "请求失败，未取得有效结果", False
     if any(isinstance(item, MissingSearchSources) for item in chain):
@@ -116,6 +114,14 @@ def api_failure(error, *, operation):
     return result
 
 
+def failure_summary(error):
+    """Short, public-facing failure detail without arbitrary exception text."""
+    failure = api_failure(error, operation="diagnostic")
+    status = failure["http_status"]
+    prefix = f"HTTP {status} " if status else ""
+    return f"{prefix}{failure['code']} {failure['message']}"
+
+
 def error_summary(error):
     """Keep HTTP/SDK failures useful without logging their raw bodies or URLs."""
     if error is None:
@@ -131,7 +137,7 @@ def error_summary(error):
         prefix = f"HTTP {status} " if status else ""
         suffix = f" param={param}" if param else ""
         return f"{type(error).__name__}: {prefix}{code}{suffix}"
-    detail = redact_credentials(str(error).strip())
+    detail = redact(str(error).strip())
     if (not detail or detail.endswith(":")) and error.__cause__ is not None:
         detail = (detail + " " + error_summary(error.__cause__)).strip()
     if not detail:

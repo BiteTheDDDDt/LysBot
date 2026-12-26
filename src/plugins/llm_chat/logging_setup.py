@@ -16,10 +16,14 @@ ERROR+ 级别同时落入 data/logs/error/error-YYYY-MM-DD.log。
 from __future__ import annotations
 
 import sys
+import traceback
 from pathlib import Path
 
 from nonebot import logger
 
+from src.redaction import redact
+
+from .diagnostics import error_summary
 from .paths import data_path
 
 LOG_ROOT = data_path("logs")
@@ -39,9 +43,17 @@ def _ensure_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 
-def _patch_default_category(record: dict) -> None:
-    """给没显式 bind(category=...) 的日志补一个默认 category，避免格式串 KeyError"""
+def _prepare_record(record: dict) -> None:
+    """Sanitize once before console and file sinks format the same record."""
     record["extra"].setdefault("category", "general")
+    message = record["message"]
+    if exc := record.get("exception"):
+        # Keep locations, never let the sink render raw exception chains or frame locals.
+        frames = (f"{Path(frame.f_code.co_filename).name}:{line} {frame.f_code.co_name}"
+                  for frame, line in traceback.walk_tb(exc.traceback))
+        message += "\n" + error_summary(exc.value) + "\n" + " -> ".join(frames)
+        record["exception"] = None
+    record["message"] = redact(message)
 
 
 def _ensure_utf8_stdio() -> None:
@@ -70,7 +82,7 @@ def setup_logging() -> None:
     _ensure_dir(LOG_ROOT / "error")
     _ensure_dir(LOG_ROOT / "all")
 
-    logger.configure(patcher=_patch_default_category)
+    logger.configure(patcher=_prepare_record)
 
     for cat in CATEGORIES:
         logger.add(

@@ -23,7 +23,9 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
-from .diagnostics import error_summary, redact_credentials
+from src.redaction import redact
+
+from .diagnostics import error_summary
 from .logging_setup import llm_logger
 
 
@@ -121,7 +123,7 @@ def _format_message(msg: Any, idx: int, call_role: str = "") -> str:
         has_images = False
 
     # Redact before shortening: otherwise the preview may retain either end of a key.
-    content = redact_credentials(str(content)) if content is not None else ""
+    content = redact(str(content)) if content is not None else ""
     if role == "system":
         body = f"[hash={_hash(content)} len={len(content)}] {_short(content, SYSTEM_PROMPT_PREVIEW, 40)}"
     elif call_role == "planner" and role == "user":
@@ -266,7 +268,7 @@ def finish_call(
         usage_inline = ""
     tail_lines = []
     if tool_calls:
-        tail_lines.append(redact_credentials(f"  tool_calls={tool_calls}"))
+        tail_lines.append(redact(f"  tool_calls={tool_calls}"))
     if fallback_used:
         tail_lines.append(f"  fallback_used={fallback_used}")
     tail = ("\n" + "\n".join(tail_lines)) if tail_lines else ""
@@ -278,7 +280,7 @@ def finish_call(
     )
 
     max_chars = DEFAULT_RESPONSE_LOG_MAX_CHARS
-    response_body, truncated = _bounded(redact_credentials(text), max_chars)
+    response_body, truncated = _bounded(redact(text), max_chars)
     llm_logger.info(
         "[CALL_RESPONSE] id={cid} role={role} model={model} len={l} truncated={truncated} max_chars={max_chars}\n{body}",
         cid=call.call_id,

@@ -107,6 +107,18 @@ class SourceKnowledgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(self.store.read(forged.id)["items"])
         self.assertFalse(self.store.read(MODULE)["items"])
 
+    def test_runtime_rechecks_edits_and_hides_unsafe_snapshot(self):
+        secret = "opaque-knowledge-credential"
+        with patch.object(knowledge, "runtime_credentials", return_value=(secret,)):
+            store = knowledge.KnowledgeStore(self.store.root)
+            doc = store.search()["items"][0]
+            (store.root / "project.md").write_text(secret, encoding="utf-8")
+            self.assertFalse(store.search()["items"])
+            self.assertFalse(store.read(doc["document_id"])["items"])
+            self.files[MODULE] += "# " + secret
+            self.build()
+            self.assertFalse(store.search(scope="source")["items"])
+
     def test_mixed_deployment_disables_the_entire_snapshot(self):
         bot = self.store.search("bot.py", scope="source")["items"][0]
         (self.project / MODULE).write_bytes(b"PRIVATE")

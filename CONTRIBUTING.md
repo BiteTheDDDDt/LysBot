@@ -56,7 +56,7 @@ git diff --check
 | 评估历史召回 | `scripts/evaluate_agentic_search.py` 的 `prepare` 和 `retrieve` 使用合成资料及独立的 `agentic-eval` 数据库，`agent` 会调用真实模型并消耗额度 |
 | 比较分词策略 | 同一脚本的 `bigrams` 动作在内存中比较 FTS5 词项、命中和空间开销，调用 `scripts/evaluate_search_bigrams.py` |
 | 验证本地向量 | `scripts/evaluate_local_embedding.py` 使用已有 BGE 工件和独立目录验证召回、来源、隔离和延迟，禁止网络请求 |
-| 发布前检查 | `python scripts/check_release.py` 检查已跟踪文件及历史中的已知敏感路径与常见密钥格式。覆盖范围有限，仍需人工检查素材来源和私有数据 |
+| 发布前检查 | `python scripts/check_release.py` 检查工作树和暂存区中的常见密钥格式及已知敏感路径。推送前在本地执行，CI 也会复查。历史路径检查限当前检出的 Git 历史，仍需人工检查素材来源和私有数据 |
 
 实际命令见 [离线检索对照](docs/ai-operations.md#离线检索对照)。保留被忽略的 `data/` 作为本地结果目录。新增脚本应有明确的用途、使用入口和验证方式，临时排查和一次性迁移脚本留在本地。
 

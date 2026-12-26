@@ -422,4 +422,7 @@ async def read(source_id: str, *, focus="", cursor=None):
             effective_scope={"session_id": run.session_id, "run_id": run.id},
         )
     except (ValueError, TypeError, KeyError) as error:
-        return failure(str(error), invalid=True)
+        code = str(error)
+        if code in {"invalid_cursor", "expired_or_mismatched_cursor", "invalid_cache_run", "scope_changed"}:
+            return failure(code, invalid=True)
+        return failure("page_invalid_response")

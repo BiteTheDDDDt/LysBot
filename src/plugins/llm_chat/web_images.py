@@ -97,7 +97,7 @@ async def _search_commons(query: str) -> list[WebImage]:
         response.raise_for_status()
         payload = response.json()
     if "error" in payload:
-        raise ValueError("Wikimedia search failed: " + str(payload["error"].get("code")))
+        raise ValueError("Wikimedia search failed")
     results = []
     for page in sorted(payload.get("query", {}).get("pages", []), key=lambda p: p["index"]):
         info = next(iter(page.get("imageinfo", [])), {})

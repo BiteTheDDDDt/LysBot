@@ -64,6 +64,12 @@ docker compose exec bot python scripts/database_maintenance.py snapshot /app/dat
 
 doctor 不调用模型，返回 `network_verified=false`。`capabilities` 只反映模型角色是否已填写，需实测账号权限、工具调用和备用链。启动仍报错时核对人设、定时格式、主备账号配置，按[旧配置迁移](configuration.md#旧配置迁移)处理 `ROLE_*` 和 `MODEL_IMAGE_DRIVER`。开启新闻须同时启用简报并配置 `MODEL_SEARCH`。
 
+`shared_knowledge` 在部署前和运行诊断时检查共享文档、知识库概述和启用的公开源码快照。它在本机比对当前配置的模型、社区及 OneBot 凭据，同时检查常见密钥格式。诊断只返回类别，不显示匹配文本或文件名。
+
+- `knowledge_document_credential`、`knowledge_overview_credential` 或 `public_source_credential` 会让 doctor 返回失败。暂停切换，移除相应内容，修正源码后从干净的公开提交重建，再重新检查。如果凭据已公开，先轮换。
+- `knowledge_check_incomplete` 和 `public_source_unavailable` 是警告。检查挂载、读取上限或版本，未完成检查的范围不能视为已通过。
+- 运行时会跳过命中的文档、隐藏有问题的概述或停用有问题的源码快照。检查只覆盖读取范围内的文本，不检查图片里的文字，也不能识别所有未知密钥。旧日志、备份和数据库不会被改写。
+
 供所有会话查询实现的部署，每次构建前从同一公开提交更新[源码快照](configuration.md#公开核心源码)。验收时可用 `search_knowledge` 的 `source` 范围查询 `daily_luck_score`，核对回读的提交号与运行版本。
 
 **升级后确认读到新容器的心跳。** 重新运行 `docker compose ps -q bot` 取得正式服务的容器 ID。用 `docker inspect --format '{{.State.StartedAt}} {{.Image}}' <容器ID>` 核对启动时刻和镜像，等 `data/health.json` 的 `updated_at`（Unix 秒）晚于本次启动，再看运行诊断。重启过程中该文件可能暂时不存在。同一项目留有一次性容器时，可用 `docker exec <容器ID> python scripts/healthcheck.py` 等命令指定正式容器。

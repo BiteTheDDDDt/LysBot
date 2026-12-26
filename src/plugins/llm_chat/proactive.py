@@ -539,25 +539,13 @@ class ProactiveManager:
                 logger.info(f"[主动发言] 判断无意义，暂不发言")
 
         except Exception as e:
-            import traceback
-
             from .agent_runner import DeliveryUncertain
 
             if planner_decision is None:
                 trace.plan(None)
             else:
                 trace.finish("unconfirmed" if isinstance(e, DeliveryUncertain) else "failed", run_id=run_id)
-            error_msg = str(e)
-            error_type = type(e).__name__
-            stack_trace = traceback.format_exc()
-
-            # 记录完整错误信息
-            logger.error(
-                f"[主动发言] 群 {group_id} 处理异常\n"
-                f"  错误类型: {error_type}\n"
-                f"  错误信息: {error_msg}\n"
-                f"  堆栈跟踪:\n{stack_trace}"
-            )
+            logger.exception(f"[主动发言] 群 {group_id} 处理异常")
 
         return False
 

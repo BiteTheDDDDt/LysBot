@@ -8,13 +8,15 @@ from __future__ import annotations
 import argparse
 import re
 import subprocess
+import sys
 from pathlib import Path, PurePosixPath
 
-SECRET_PATTERN = re.compile(
-    rb"\b(?:sk-(?:proj-|or-v1-)?[A-Za-z0-9_-]{20,}|"
-    rb"AIza[A-Za-z0-9_-]{30,}|gh[pousr]_[A-Za-z0-9]{30,})\b"
-    rb"|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
-)
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from src.redaction import SECRET_PATTERN
+
+_LITERAL_BYTES = re.compile(SECRET_PATTERN.pattern.encode("ascii"))
 
 
 def private_path(name: str) -> bool:
@@ -46,7 +48,7 @@ def audit(root: Path) -> list[tuple[str, str]]:
         path = root / name
         if path.is_file():
             contents.append(path.read_bytes())
-        if any(SECRET_PATTERN.search(content) for content in contents):
+        if any(_LITERAL_BYTES.search(content) for content in contents):
             findings.add(('possible-credential', name))
     # Include deleted paths, renames and branches; do not print commit messages.
     history = git(root, 'log', '--all', '--format=', '--name-only', '-z').decode('utf-8')

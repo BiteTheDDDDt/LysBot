@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
+from src.redaction import contains_credential, credential_values, runtime_credentials
+
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 SOURCE_ARCHIVE = PROJECT_ROOT / "src" / "lysbot-public.tar.gz"
 SOURCE_REPO = "https://github.com/BiteTheDDDDt/LysBot"
@@ -75,8 +77,13 @@ class Document:
         return item
 
 
+class CredentialFound(ValueError):
+    """Intentionally carries neither the file path nor the matching content."""
+
+
 class KnowledgeStore:
-    def __init__(self, root):
+    def __init__(self, root, *, credentials=None):
+        self.credentials = runtime_credentials() if credentials is None else credentials
         self.root = Path(root).resolve()
 
     def _local_file(self, relative, suffixes):
@@ -114,6 +121,8 @@ class KnowledgeStore:
             text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
         except UnicodeError:
             raise ValueError("invalid_document_encoding") from None
+        if contains_credential(relative, self.credentials) or contains_credential(text, self.credentials):
+            raise CredentialFound()
         return Document(relative, text, hashlib.sha256(raw).hexdigest()), len(raw)
 
     def _document_by_id(self, document_id):
@@ -199,6 +208,9 @@ class KnowledgeStore:
                     elif entry.is_file(follow_symlinks=False) and path.suffix.lower() in {".md", ".txt"}:
                         try:
                             doc, size = self._document(path.relative_to(self.root).as_posix())
+                        except CredentialFound:
+                            warnings.add("knowledge_credential_skipped")
+                            continue
                         except (OSError, ValueError):
                             warnings.add("knowledge_document_skipped")
                             continue
@@ -273,8 +285,15 @@ class KnowledgeStore:
 
 @lru_cache(maxsize=1)
 def source_catalog():
+    try:
+        return _verified_sources(runtime_credentials())
+    except CredentialFound:
+        return {}
+
+
+def _verified_sources(credentials):
     """Only Git-exported core Python matching this build. Never enumerate the running tree."""
-    store = KnowledgeStore(PROJECT_ROOT)
+    store = KnowledgeStore(PROJECT_ROOT, credentials=credentials)
     catalog = {}
     total = 0
     try:
@@ -300,9 +319,34 @@ def source_catalog():
                     if hashlib.sha256(stream.read()).hexdigest() != doc.revision:
                         return {}
                 catalog[name] = Document(name, doc.text, doc.revision, commit)
+    except CredentialFound:
+        raise
     except (OSError, ValueError, EOFError, tarfile.TarError, zlib.error):
         return {}
     return catalog
+
+
+def check_shared_knowledge(values):
+    """Run the actual readers with deployment credentials, without starting NoneBot."""
+    directory = (values.get("KNOWLEDGE_DIR", "knowledge") or "").strip()
+    if not directory:
+        return "ok", "disabled"
+    credentials = credential_values(values)
+    if contains_credential(values.get("KNOWLEDGE_OVERVIEW") or "", credentials):
+        return "error", "knowledge_overview_credential"
+    store = KnowledgeStore(PROJECT_ROOT / directory, credentials=credentials)
+    _, warnings = store._documents()
+    if "knowledge_credential_skipped" in warnings:
+        return "error", "knowledge_document_credential"
+    if SOURCE_ARCHIVE.exists():
+        try:
+            if not _verified_sources(credentials):
+                return "warning", "public_source_unavailable"
+        except CredentialFound:
+            return "error", "public_source_credential"
+    if warnings:
+        return "warning", "knowledge_check_incomplete"
+    return "ok", "shared_text_checked"
 
 
 _DEFINITION = re.compile(r"^\s*(?:async\s+)?(?:def|class)\s+(\w+)")

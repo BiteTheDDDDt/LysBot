@@ -10,6 +10,8 @@ import uuid
 from contextvars import ContextVar
 from copy import deepcopy
 
+from src.redaction import redact, redact_fields
+
 from .config import config
 from .delivery import has_message_receipt, is_definite_send_failure
 from .logging_setup import general_logger
@@ -680,6 +682,11 @@ class AgentRunner:
             # Extension results may be plain text, including a number, null or a JSON array.
             if not isinstance(data, dict):
                 data = {}
+            # Tool diagnostics are replayed to other models and stored in the run.
+            # Redact these fields before any copies, preserving successful results.
+            for field in ("error", "backend_errors", "warnings"):
+                if data.get(field):
+                    data[field] = redact_fields(data[field])
             self.outcomes[key] = {
                 "tool": name,
                 "status": data.get("status"),
@@ -740,6 +747,8 @@ class AgentRunner:
             if isinstance(data.get("items"), list):
                 from .research_context import model_result
                 result = model_result(data)
+            elif data.get("error") or data.get("backend_errors") or data.get("warnings"):
+                result = json.dumps(data, ensure_ascii=False)
             if data.get("status") not in {"unavailable", "invalid_arguments"}:
                 self.cache[key] = str(result)
             self.no_new_evidence_calls = 0 if added or data.get("aggregation") or data.get("rows") else self.no_new_evidence_calls + 1
@@ -953,7 +962,7 @@ class AgentRunner:
                                 for call in tool_calls[call_index:end]
                             ))
                             parallel_results.update(enumerate(results, start=call_index))
-                    log.info(f"[tool_call] round={tool_round}/{max_tool_rounds} {func_name} args={str(raw_args)[:200]}")
+                    log.info(f"[tool_call] round={tool_round}/{max_tool_rounds} {func_name} args={redact(raw_args)[:200]}")
                     is_media = func_name in MEDIA_TOOLS
                     if is_media and media_attempted:
                         tool_result = "本轮已有媒体调用，其余媒体调用已跳过；不得重复生成或发送。"
@@ -984,7 +993,7 @@ class AgentRunner:
                                 required_tool_attempted = True
 
                     max_tool_chars = TOOL_RESULT_LOG_MAX_CHARS
-                    tool_result_text = str(tool_result)
+                    tool_result_text = redact(tool_result)
                     tool_result_truncated = False
                     if max_tool_chars > 0 and len(tool_result_text) > max_tool_chars:
                         tool_result_text = (

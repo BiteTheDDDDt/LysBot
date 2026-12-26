@@ -13,7 +13,10 @@ from typing import Any, Optional
 import httpx
 from nonebot import logger
 
+from src.redaction import redact
+
 from .config import config
+from .diagnostics import failure_summary
 from .llm_logger import NativeCall, native_usage
 from .providers import get_provider_proxy, parse_spec, provider_configured, supports_tts
 from .roles import resolve_role
@@ -114,10 +117,10 @@ def _extract_audio(payload: dict[str, Any]) -> tuple[bytes, str]:
         block_reason = feedback.get("blockReason") or feedback.get("block_reason")
         finish_reasons = {candidate.get("finishReason") or candidate.get("finish_reason")
                           for candidate in candidates} - {None, ""}
-        reasons = sorted(finish_reasons | ({block_reason} if block_reason else set()))
-        message = "Gemini 没有返回音频" + (f"，原因：{', '.join(reasons)}" if reasons else "")
-        if "SAFETY" in reasons:
-            raise TTSContentFilteredError(message)
+        # Only protocol constants are safe to repeat. Some providers echo input here.
+        message = "Gemini 没有返回音频"
+        if block_reason == "SAFETY" or "SAFETY" in finish_reasons:
+            raise TTSContentFilteredError(message + "，原因：SAFETY")
         if not block_reason and finish_reasons <= {"STOP", "FINISH_REASON_UNSPECIFIED"}:
             raise RetryableResponseError(message)
         raise TTSGenerationError(message)
@@ -143,7 +146,7 @@ def _audio_to_wav(audio: bytes, mime_type: str) -> bytes:
 
     normalized_mime = (mime_type or "").lower()
     if normalized_mime and not any(marker in normalized_mime for marker in ("l16", "pcm", "wav")):
-        raise TTSGenerationError(f"Gemini 返回了暂不支持的音频格式：{mime_type}")
+        raise TTSGenerationError("Gemini 返回了暂不支持的音频格式")
 
     rate_match = re.search(r"rate=(\d+)", normalized_mime)
     sample_rate = int(rate_match.group(1)) if rate_match else 24000
@@ -164,7 +167,8 @@ async def _post_with_retries(
         return await post_with_retry(client, url, headers=headers, body=body,
                                      operation='voice.generate', call=call, decode=decode)
     except Exception as error:
-        raise TTSGenerationError(f"请求失败：{error}") from error
+        detail = redact(error) if isinstance(error, TTSGenerationError) else failure_summary(error)
+        raise TTSGenerationError(f"请求失败：{detail}") from error
 
 
 async def _generate_google_speech(
@@ -259,7 +263,7 @@ async def _generate_google_speech(
                 model_spec=f"google:{model_id}",
             )
         except (ValueError, TypeError) as exc:
-            raise TTSGenerationError(f"Gemini TTS 返回格式异常：{exc}") from exc
+            raise TTSGenerationError("Gemini TTS 返回格式异常") from exc
 
 
 class TTSManager:
@@ -270,7 +274,7 @@ class TTSManager:
         try:
             primary, fallback_chain = resolve_role("tts")
         except Exception as exc:
-            raise TTSGenerationError(f"MODEL_TTS 路由解析失败：{exc}") from exc
+            raise TTSGenerationError("MODEL_TTS 路由解析失败") from exc
 
         candidates: list[str] = []
         for spec in [primary] + fallback_chain:
@@ -315,8 +319,9 @@ class TTSManager:
                     raise TTSGenerationError(f"TTS provider {provider!r} 尚未实现原生音频适配器")
             except Exception as exc:
                 last_error = exc
+                detail = redact(exc) if isinstance(exc, TTSGenerationError) else failure_summary(exc)
                 logger.warning(
-                    f"[tts:fallback] primary={primary} spec={spec} 失败: {exc}; "
+                    f"[tts:fallback] primary={primary} spec={spec} 失败: {detail}; "
                     f"剩余={len(candidates) - attempt - 1}"
                 )
                 continue
@@ -326,7 +331,7 @@ class TTSManager:
             return result
 
         raise TTSGenerationError(
-            f"MODEL_TTS 全部 {len(candidates)} 个候选均失败，最后错误：{last_error}"
+            f"MODEL_TTS 全部 {len(candidates)} 个候选均失败，最后错误：{detail}"
         ) from last_error
 
 

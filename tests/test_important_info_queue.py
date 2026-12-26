@@ -95,7 +95,7 @@ class ImportantInfoQueueTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failure_keeps_persisted_job_for_retry(self):
         job = await self._enqueue_and_load()
-        fake_chat = AsyncMock(side_effect=asyncio.TimeoutError())
+        fake_chat = AsyncMock(side_effect=asyncio.TimeoutError("upstream private content"))
 
         with patch.object(models_module.model_manager, "chat", fake_chat):
             await self.manager._process_important_info_job(job)
@@ -109,6 +109,7 @@ class ImportantInfoQueueTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(row[0], 1)
         self.assertIn("TimeoutError", row[1])
+        self.assertNotIn("upstream private content", row[1])
         self.assertTrue(fake_chat.await_args.kwargs["allow_fallback"])
 
     async def test_max_attempts_moves_job_to_dead_letter(self):

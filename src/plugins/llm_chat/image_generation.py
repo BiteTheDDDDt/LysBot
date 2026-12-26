@@ -14,8 +14,10 @@ from typing import Any, Optional
 import httpx
 from nonebot import logger
 
+from src.redaction import redact
+
 from .config import config
-from .diagnostics import api_failure
+from .diagnostics import failure_summary
 from .image_references import image_mime
 from .llm_logger import NativeCall, native_usage
 from .providers import (
@@ -120,9 +122,7 @@ async def _post_with_retries(
     except Exception as error:
         # An upstream error can echo credentials or a private edit prompt.
         # Keep the cause for retry/quota classification, not the raw body in logs.
-        failure = api_failure(error, operation="image.generate")
-        status = f"HTTP {failure['http_status']} " if failure["http_status"] else ""
-        raise ImageGenerationError(f"请求失败：{status}{failure['code']}") from error
+        raise ImageGenerationError(f"请求失败：{failure_summary(error)}") from error
 
 
 async def _download_remote_image(url: str, client: httpx.AsyncClient) -> bytes:
@@ -140,9 +140,9 @@ async def _download_remote_image(url: str, client: httpx.AsyncClient) -> bytes:
         )
         return data
     except (ValueError, OSError) as exc:
-        raise ImageGenerationError(f"生成图片来源不被允许：{exc}") from exc
+        raise ImageGenerationError("生成图片来源不被允许") from exc
     except httpx.HTTPError as exc:
-        raise ImageGenerationError(f"下载生成图片失败：{exc}") from exc
+        raise ImageGenerationError(f"下载生成图片失败：{failure_summary(exc)}") from exc
 
 
 async def _extract_generated_image(
@@ -246,7 +246,7 @@ async def _generate_openai_compatible_image(
                 revised_prompt=revised_prompt,
             )
         except (ValueError, TypeError) as exc:
-            raise ImageGenerationError(f"图片接口返回格式异常：{exc}") from exc
+            raise ImageGenerationError("图片接口返回格式异常") from exc
 
 
 class ImageGenerationManager:
@@ -257,7 +257,7 @@ class ImageGenerationManager:
         try:
             primary, fallback_chain = resolve_role("image_gen")
         except Exception as exc:
-            raise ImageGenerationError(f"MODEL_IMAGE_GEN 路由解析失败：{exc}") from exc
+            raise ImageGenerationError("MODEL_IMAGE_GEN 路由解析失败") from exc
 
         candidates: list[str] = []
         for spec in [primary] + fallback_chain:
@@ -325,8 +325,9 @@ class ImageGenerationManager:
                     )
             except Exception as exc:
                 last_error = exc
+                detail = redact(exc) if isinstance(exc, ImageGenerationError) else failure_summary(exc)
                 logger.warning(
-                    f"[image_gen:fallback] primary={primary} spec={spec} 失败: {exc}; "
+                    f"[image_gen:fallback] primary={primary} spec={spec} 失败: {detail}; "
                     f"剩余={len(candidates) - attempt - 1}"
                 )
                 continue
@@ -339,7 +340,7 @@ class ImageGenerationManager:
             return result
 
         raise ImageGenerationError(
-            f"MODEL_IMAGE_GEN 全部 {len(candidates)} 个候选均失败，最后错误：{last_error}"
+            f"MODEL_IMAGE_GEN 全部 {len(candidates)} 个候选均失败，最后错误：{detail}"
         ) from last_error
 
 

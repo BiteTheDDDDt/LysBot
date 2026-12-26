@@ -6,15 +6,13 @@ keeps keyword recall and text-only web search available without an agent run.
 
 import asyncio
 import json
-import logging
 import re
 
 from .config import agentic_enabled
 from .diagnostics import api_failure
+from .logging_setup import general_logger as logger
 from .model_types import current_session_id
 from .retrieval import HistorySearch, failure, parse_time
-
-logger = logging.getLogger(__name__)
 
 
 def _json(payload):
@@ -193,7 +191,7 @@ async def _basic_recall_history(sid, *, query, sources, sender_ids, sender_names
             context_after=context_after if isinstance(context_after, int) else 0,
         )
     except Exception as e:  # noqa: BLE001 - preserve the basic tool text response on backend errors
-        logger.warning("[recall_history] 检索失败 sid=%s: %s", sid, type(e).__name__)
+        logger.warning("[recall_history] 检索失败 sid={}: {}", sid, type(e).__name__)
         return f"召回失败：{type(e).__name__}"
 
     if not result.get("hits"):
@@ -217,10 +215,9 @@ async def _basic_search_web(query: str) -> str:
     网页搜索：优先走 MODEL_SEARCH 路由（GPT Responses 原生搜索或 DashScope enable_search），
     失败则回退到本地代理 + DuckDuckGo。
     """
-    from .logging_setup import general_logger
     from .models import Message, model_manager
 
-    log = general_logger.bind(category="llm")
+    log = logger.bind(category="llm")
     log.info("[search_web] role=search 联网")
     try:
         prompt = (

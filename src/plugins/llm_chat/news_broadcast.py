@@ -25,6 +25,7 @@ from .delivery_outbox import DeliveryOutbox
 from .card_renderer import save_card_image
 from .card_templates import render_card
 from .config import config
+from .diagnostics import provider_error_code
 from .llm_logger import finish_call, native_usage, start_call
 from .memory import memory_manager
 from .model_identity import format_model_spec_label
@@ -402,9 +403,8 @@ async def _dashscope_native_search(
                     data = response.json()
                     usage = native_usage(data.get("usage"))
                     if data.get("code"):
-                        raise RuntimeError(
-                            f"DashScope {data.get('code')}: {data.get('message') or data}"
-                        )
+                        code = provider_error_code(data) or "request_failed"
+                        raise RuntimeError(f"DashScope {code}")
                     content = _native_response_text(data)
                     sources = _native_sources(data)
                     if not content:

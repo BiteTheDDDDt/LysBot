@@ -158,8 +158,8 @@ class MemoryManager:
                 job, wait_seconds = await self._load_next_important_info_job()
             except asyncio.CancelledError:
                 raise
-            except Exception as e:
-                _log.exception(f"读取重要信息队列失败: {e}")
+            except Exception:
+                _log.exception("读取重要信息队列失败")
                 job, wait_seconds = None, IMPORTANT_INFO_WORKER_MAX_SLEEP
 
             if job is not None:
@@ -167,8 +167,8 @@ class MemoryManager:
                     await self._process_important_info_job(job)
                 except asyncio.CancelledError:
                     raise
-                except Exception as e:
-                    _log.exception(f"处理重要信息队列任务失败: {e}")
+                except Exception:
+                    _log.exception("处理重要信息队列任务失败")
                     await asyncio.sleep(5)
                 continue
 
@@ -406,7 +406,8 @@ class MemoryManager:
         max_attempts = max(1, int(config.important_info_max_attempts))
         dead_letter_at = now.isoformat() if attempts >= max_attempts else None
         next_retry_at = now + timedelta(seconds=delay_seconds)
-        error_text = f"{type(error).__name__}: {error}"[:1000]
+        from .diagnostics import failure_summary
+        error_text = f"{type(error).__name__}: {failure_summary(error)}"
 
         async with measured_write_lock(self._write_lock, "memory._defer_important_info_job"):
             db = await self._get_db()
@@ -903,7 +904,7 @@ class MemoryManager:
     ):
         """添加消息到历史"""
         session_id = self._get_session_id(user_id, group_id)
-        _log.debug(f"add_message: session_id={session_id}, role={role}, content={content[:30] if content else None}...")
+        _log.debug(f"add_message: session_id={session_id}, role={role}, chars={len(str(content or ''))}")
 
         async with self._session_lock(session_id):
             if session_id not in self._cache:

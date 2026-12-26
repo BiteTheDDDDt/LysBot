@@ -6,7 +6,12 @@ from pathlib import Path
 
 from src.bootstrap import prepare_environment
 prepare_environment()
-nonebot.init()
+# NoneBot logs its entire merged configuration at DEBUG before plugin filters exist.
+nonebot.logger.disable("nonebot")
+try:
+    nonebot.init()
+finally:
+    nonebot.logger.enable("nonebot")
 
 # A previous process's readiness marker must not make a failed plugin import look healthy.
 Path(os.environ.get("LLM_CHAT_DATA_DIR", "data"), "health.json").unlink(missing_ok=True)

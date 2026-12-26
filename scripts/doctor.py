@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import runpy
+import sys
 import time
 import tomllib
 from pathlib import Path
@@ -104,6 +105,11 @@ def diagnose(root, environment=None, *, runtime=False):
         available = importlib.util.find_spec(module) is not None
         check("dependency:" + module, "ok" if available else "error",
               "installed" if available else "dependency_missing", "Install this project or run inside its container")
+    knowledge = runpy.run_path(str(root / "src/plugins/llm_chat/knowledge.py"))
+    status, code = knowledge["check_shared_knowledge"](values)
+    check("shared_knowledge", status, code,
+          "Remove credentials from shared text and rebuild the snapshot" if status == "error" else
+          "Check knowledge mount, limits and source archive" if status == "warning" else "")
     if runtime:
         try:
             state = json.loads((data_dir / "health.json").read_text(encoding="utf-8"))
@@ -138,4 +144,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     raise SystemExit(main())

@@ -26,6 +26,9 @@ jobs:
           python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: pyproject.toml
+      - name: Check tracked files for private paths and common credential formats
+        if: runner.os == 'Linux' && matrix.python == '3.13'
+        run: python scripts/check_release.py
       - name: Install the same CJK and emoji rendering dependencies as the bot image
         if: runner.os == 'Linux'
         run: |

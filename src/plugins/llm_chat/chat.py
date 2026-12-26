@@ -536,8 +536,8 @@ async def delayed_process(bot: Bot, group_id: int):
                 await process_aggregated_messages(bot, group_id)
             except FinishedException:
                 pass
-            except Exception as error:
-                logger.exception(f"[消息聚合] 处理失败 group={group_id}: {error}")
+            except Exception:
+                logger.exception(f"[消息聚合] 处理失败 group={group_id}")
     finally:
         if buffer.task is asyncio.current_task():
             buffer.task = None
@@ -957,7 +957,7 @@ async def _enrich_group_record(bot, event, resolved, stored_message, sender_name
     formatted_content = _with_faces(formatted_content, faces)
 
     # 群聊使用 user_id=0 表示群组会话，而不是发送者的 user_id
-    logger.info(f"[群聊记忆] 记录消息: group_id={group_id}, sender={sender_name}, msg={formatted_content[:50]}...")
+    logger.info(f"[群聊记忆] 记录消息: group_id={group_id}, sender={sender_name}, chars={len(formatted_content)}")
     ensure_current_session()
     if stored_message is not None and formatted_content != stored_message.content:
         updated = await memory_manager.enrich_message(

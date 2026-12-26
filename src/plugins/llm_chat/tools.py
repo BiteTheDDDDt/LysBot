@@ -2,7 +2,6 @@ import asyncio
 import httpx
 import base64
 import json
-import logging
 import time
 from copy import deepcopy
 from inspect import signature
@@ -21,7 +20,8 @@ from .capabilities import (
     READ_WEB_TOOL as READ_WEB_TOOL, QUERY_HISTORY_TOOL as QUERY_HISTORY_TOOL,
     MEMORY_TOOLS as MEMORY_TOOLS,
 )
-from .diagnostics import api_failure
+from .diagnostics import api_failure, failure_summary
+from .logging_setup import general_logger as logger
 from . import community
 from .search_tools import (
     query_history as query_history, read_history as read_history, recall_history as recall_history,
@@ -31,8 +31,6 @@ from .search_tools import (
 from .delivery import deliver_media, deliver_once
 from .qq_addressing import QQAddressing
 from .image_references import ImageReference, image_reference_store
-
-logger = logging.getLogger(__name__)
 
 _media_inflight: set[tuple] = set()
 
@@ -515,8 +513,9 @@ async def send_picked_meme(planned: Optional[Dict[str, Any]], allow_reply: bool 
             session_id=f"group_{group_id}",
         )
     except Exception as e:
-        logger.error(f"[send_meme] 发送失败 id={meme_id}: {e}")
-        return ToolDeliveryResult(f"send_meme 发送失败: {e}", "failed")
+        detail = failure_summary(e)
+        logger.error(f"[send_meme] 发送失败 id={meme_id}: {detail}")
+        return ToolDeliveryResult(f"send_meme 发送失败: {detail}", "failed")
 
     ctx["sent_in_round"] = True
     if status != "sent":
@@ -535,7 +534,7 @@ async def send_picked_meme(planned: Optional[Dict[str, Any]], allow_reply: bool 
     except asyncio.CancelledError:
         raise
     except Exception as error:
-        logger.warning(f"[send_meme] 已发送，更新使用计数失败 id={meme_id}: {error}")
+        logger.warning(f"[send_meme] 已发送，更新使用计数失败 id={meme_id}: {type(error).__name__}")
     return ToolDeliveryResult(f"已发送 {topic} 表情包：{(description or '')[:80]}", "sent")
 
 
@@ -580,8 +579,8 @@ async def send_voice(text: str, emotion: str = "neutral") -> str:
     try:
         speech = await generate_speech(transcript, emotion=emotion)
     except TTSGenerationError as exc:
-        logger.warning(f"[send_voice] 生成失败 scope={scope_key}: {exc}")
         failure = api_failure(exc, operation="voice.generate")
+        logger.warning(f"[send_voice] 生成失败 scope={scope_key}: {failure}")
         reason = {
             "tts_content_filtered": "这段被语音服务拦了，没生成音频。",
             "empty_audio": "这次语音服务没返回音频。",
@@ -590,8 +589,8 @@ async def send_voice(text: str, emotion: str = "neutral") -> str:
             "connection_failed": "这次没连上语音服务。",
         }.get(failure["code"], "这次没合成出语音。")
         return MediaExecutionFailure(reason)
-    except Exception:
-        logger.exception(f"[send_voice] 未预期的生成错误 scope={scope_key}")
+    except Exception as exc:
+        logger.error(f"[send_voice] 未预期的生成错误 scope={scope_key}: {failure_summary(exc)}")
         return MediaExecutionFailure("这次没合成出语音。")
 
     try:
@@ -599,7 +598,7 @@ async def send_voice(text: str, emotion: str = "neutral") -> str:
             bot, group_id=group_id, user_id=user_id, media_type="voice", data=speech.wav_bytes,
             addressing=ctx.get("addressing", QQAddressing()))
     except Exception as exc:
-        logger.error(f"[send_voice] QQ投递明确失败 scope={scope_key}: {exc}")
+        logger.error(f"[send_voice] QQ投递明确失败 scope={scope_key}: {failure_summary(exc)}")
         return MediaExecutionFailure("语音生成了，但这次没发到 QQ。")
 
     _voice_last_sent_at[scope_key] = time.monotonic()
@@ -667,7 +666,7 @@ async def send_web_image(image_id: str) -> str:
     try:
         data = await download_preview(image)
     except (OSError, ValueError, httpx.HTTPError) as error:
-        logger.warning("[send_web_image] download failed: %s", type(error).__name__)
+        logger.warning("[send_web_image] download failed: {}", type(error).__name__)
         remaining = ctx["web_images"]
         remaining.pop(image_id, None)
         if remaining:
@@ -776,19 +775,18 @@ async def generate_image(
     try:
         reference_args = {"reference_images": originals} if originals else {}
         generated = await generate_image_bytes(clean_prompt, orientation=orientation, **reference_args)
-    except ImageGenerationError as exc:
-        logger.warning(f"[generate_image] 生成失败 scope={scope_key}: {exc}")
-        return MediaExecutionFailure("图片生成失败：" + str(api_failure(exc, operation="image.generate")["code"]))
     except Exception as exc:
-        logger.exception(f"[generate_image] 未预期的生成错误 scope={scope_key}")
-        return MediaExecutionFailure("图片生成失败：" + str(api_failure(exc, operation="image.generate")["code"]))
+        failure = api_failure(exc, operation="image.generate")
+        log = logger.warning if isinstance(exc, ImageGenerationError) else logger.error
+        log(f"[generate_image] 生成失败 scope={scope_key}: {failure}")
+        return MediaExecutionFailure("图片生成失败：" + failure["code"])
 
     try:
         delivery_status, send_result = await deliver_media(
             bot, group_id=group_id, user_id=user_id, media_type="image", data=generated.image_bytes,
             addressing=ctx.get("addressing", QQAddressing()))
     except Exception as exc:
-        logger.error(f"[generate_image] QQ投递明确失败 scope={scope_key}: {exc}")
+        logger.error(f"[generate_image] QQ投递明确失败 scope={scope_key}: {failure_summary(exc)}")
         return MediaExecutionFailure("图片已生成，但 QQ 投递失败")
 
     _image_last_sent_at[scope_key] = time.monotonic()
@@ -844,7 +842,7 @@ async def generate_image(
         except Exception as exc:
             logger.warning(
                 f"[generate_image] 实际画面描述失败，记忆将保留生成依据 "
-                f"scope={scope_key}: {exc}"
+                f"scope={scope_key}: {failure_summary(exc)}"
             )
     logger.info(
         f"[generate_image] 已发送 scope={scope_key} model={generated.model_spec} "
@@ -949,7 +947,6 @@ async def _send_poke_once(context, target_qq: int, reason: str) -> str:
     if not target_qq:
         return "戳一戳失败：无法确定目标用户"
 
-    api_errors = []
     try:
         # NapCat / OneBot 实现的 poke action 命名不完全统一，优先尝试 API。
         for action_name in ("send_poke", "group_poke", "send_group_poke"):
@@ -961,8 +958,7 @@ async def _send_poke_once(context, target_qq: int, reason: str) -> str:
                 logger.info(f"[send_poke] action={action_name} group={group_id} target={target_qq}")
                 return ToolDeliveryResult(f"戳一戳已发送给 {target_qq}{reason_hint}", "sent")
             except Exception as e:
-                api_errors.append(f"{action_name}: {e}")
-                logger.debug(f"[send_poke] action={action_name} 失败: {e}")
+                logger.debug(f"[send_poke] action={action_name} 失败: {failure_summary(e)}")
                 info=getattr(e,"info",{})
                 unsupported=isinstance(info,dict) and (info.get("retcode") in {404,1404} or
                     any(term in str(info.get("wording",info.get("message",""))).lower()
@@ -977,15 +973,13 @@ async def _send_poke_once(context, target_qq: int, reason: str) -> str:
         )
 
         reason_hint = f"（原因：{reason}）" if reason else ""
-        logger.info(f"[send_poke] fallback=CQ group={group_id} target={target_qq} api_errors={api_errors[:2]}")
+        logger.info(f"[send_poke] fallback=CQ group={group_id} target={target_qq}")
         return ToolDeliveryResult(
             f"戳一戳已尝试通过 CQ 码发送给 {target_qq}{reason_hint}，"
             "但当前平台可能不支持，请不要承诺已经戳到", "unconfirmed",
         )
     except Exception as e:
-        detail = "; ".join(api_errors[-3:])
-        suffix = f"；API 失败：{detail}" if detail else ""
-        return ToolDeliveryResult(f"戳一戳发送失败: {e}{suffix}", "unconfirmed")
+        return ToolDeliveryResult(f"戳一戳发送失败: {failure_summary(e)}", "unconfirmed")
 
 async def execute_tool(func_name: str, args: Dict[str, Any]) -> str:
     """执行指定的工具函数"""
@@ -1022,7 +1016,7 @@ async def execute_tool(func_name: str, args: Dict[str, Any]) -> str:
             payload = failure(type(e).__name__, retryable=True)
             payload["error"] = api_failure(e, operation=func_name)
             return json.dumps(payload, ensure_ascii=False)
-        return f"执行工具 {func_name} 时发生错误: {str(e)}"
+        return f"执行工具 {func_name} 时发生错误: {failure_summary(e)}"
 
 
 def _group_context():

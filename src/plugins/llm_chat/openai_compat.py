@@ -123,7 +123,8 @@ async def tool_completion(client, kwargs: dict):
         request["reasoning"] = {"effort": effort}
     response = await client.responses.create(**request)
     if response.status != "completed":
-        raise RuntimeError(f"OpenAI Responses 未正常完成 (status={response.status})")
+        status = response.status if response.status in ("failed", "incomplete", "cancelled", "queued", "in_progress") else "unknown"
+        raise RuntimeError(f"OpenAI Responses 未正常完成 (status={status})")
 
     texts, calls, replay = [], [], []
     for item in response.output:

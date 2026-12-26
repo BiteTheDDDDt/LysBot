@@ -6,6 +6,8 @@ import json
 import time
 from itertools import zip_longest
 
+from src.redaction import redact_fields
+
 from .config import config
 from .memory_index import connect, generation
 from .research_context import compact_answer, knowledge_excerpt
@@ -265,7 +267,7 @@ async def _details(run, rid, state, updated, status, cutoff, budget, target=None
     if errors := state.get("api_errors"):
         note["api_errors"] = [
             {"operation": e.get("operation"), "code": e.get("code"), "message": str(e.get("message", ""))[:200]}
-            for e in errors[-2:]
+            for e in redact_fields(errors[-2:])
         ]
     if verdict:
         note["identity"] = verdict

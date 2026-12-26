@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from .diagnostics import error_summary
 from .logging_setup import memory_logger as log
 
 CHUNK_VERSION = "windows-v1-8-800-2-128"
@@ -345,7 +346,7 @@ class MemoryIndex:
             await self._thread(self._prepare_vectors)
             self.vector_available = True
         except Exception as error:  # noqa: BLE001 -- extension/provider setup must preserve lexical availability.
-            self.last_error = str(error)
+            self.last_error = error_summary(error)
             log.warning(f"[memory_index] vector disabled, lexical search remains available: {error}")
         self.task = asyncio.create_task(self._worker(), name="memory-index")
 
@@ -593,7 +594,7 @@ class MemoryIndex:
                     WHERE id=? AND revision=?""",
                     (
                         time.time() + min(3600, 30 * 2 ** min(job["attempts"], 7)),
-                        str(error)[:500],
+                        error_summary(error)[:500],
                         job["id"],
                         job["revision"],
                     ),
@@ -654,7 +655,7 @@ class MemoryIndex:
                     (
                         row["vector_attempts"] + 1,
                         time.time() + min(3600, 30 * 2 ** min(row["vector_attempts"], 7)),
-                        str(error)[:500],
+                        error_summary(error)[:500],
                         row["id"],
                         row["content_hash"],
                     )
@@ -746,10 +747,10 @@ class MemoryIndex:
                             if isinstance(outcome, BaseException):
                                 if isinstance(outcome, asyncio.CancelledError):
                                     raise outcome
-                                self.last_error = str(outcome)
+                                self.last_error = error_summary(outcome)
                                 await self._thread(self._defer_vectors, batch, outcome)
                                 log.warning(
-                                    f"[memory_index] embedding deferred: {type(outcome).__name__} code={str(outcome)[:80]}"
+                                    f"[memory_index] embedding deferred: {self.last_error[:80]}"
                                 )
                             else:
                                 await self._thread(self._commit_vectors, batch, outcome)
@@ -763,6 +764,6 @@ class MemoryIndex:
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 -- persistent worker retries unexpected I/O and backend failures.
-                self.last_error = str(error)
+                self.last_error = error_summary(error)
                 log.warning(f"[memory_index] worker retry: {error}")
             await asyncio.sleep(0.05 if worked else 5)

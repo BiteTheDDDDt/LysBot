@@ -8,16 +8,15 @@
 """
 import asyncio
 import hashlib
-import logging
 import re
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import aiosqlite
-from .paths import data_path
 
-logger = logging.getLogger(__name__)
+from .logging_setup import general_logger as logger
+from .paths import data_path
 
 # 受控 topic 词表 —— LLM 只能从中选
 ALLOWED_TOPICS = {

@@ -1,6 +1,7 @@
 """命令处理"""
 import asyncio
 import re
+from .diagnostics import failure_summary
 from nonebot import logger, on_command
 from nonebot.permission import SUPERUSER
 from nonebot.exception import FinishedException
@@ -240,8 +241,8 @@ async def handle_model(event: MessageEvent, args: Message = CommandArg()):
 
     except FinishedException:
         raise
-    except ValueError as e:
-        await _finish_card(model_cmd, "聊天模型", str(e))
+    except ValueError:
+        await _finish_card(model_cmd, "聊天模型", "无法切换模型，请检查 provider:model_id 格式和模型配置")
 
 
 # 帮助命令 - 仅超级用户
@@ -581,7 +582,7 @@ async def handle_usage(event: MessageEvent, args: Message = CommandArg()):
     except FinishedException:
         raise
     except Exception as e:
-        await _finish_card(usage_cmd, "Token 用量", f"统计查询失败：{e}")
+        await _finish_card(usage_cmd, "Token 用量", f"统计查询失败：{failure_summary(e)}")
 
 
 meme_cmd = _command("meme", {"meme stats"})

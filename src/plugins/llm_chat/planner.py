@@ -8,6 +8,7 @@ from src.onebot_accounts import group_bot_ids
 from nonebot import logger
 
 from .config import config
+from .diagnostics import failure_summary
 from .qq_addressing import ADDRESSING_GUIDE, MessageIndex, MessageTarget, QQAddressing, select_addressing
 from .memory import memory_manager
 from .memes import ALLOWED_TOPICS
@@ -783,7 +784,7 @@ async def plan_chat_action(
                 logger.warning(f"[planner] 主动窗口进度保存失败 session={session_id}: {type(exc).__name__}")
         return decision
     except Exception as e:
-        logger.warning(f"[planner] 决策失败，终止本轮: {type(e).__name__}: {e}")
+        logger.warning(f"[planner] 决策失败，终止本轮: {type(e).__name__}: {failure_summary(e)}")
         raise
 
 
@@ -801,7 +802,8 @@ async def execute_planned_side_effect(decision: Optional[PlannerDecision]) -> st
             logger.info(f"[planner] 预执行戳一戳 target={target_id}: {result[:80]}")
             return result
         except Exception as e:
-            logger.warning(f"[planner] 预执行戳一戳失败: {e}")
-            return f"send_poke failed: {e}"
+            detail = failure_summary(e)
+            logger.warning(f"[planner] 预执行戳一戳失败: {detail}")
+            return f"send_poke failed: {detail}"
 
     return ""
