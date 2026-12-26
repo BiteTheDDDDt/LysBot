@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import json
 from types import SimpleNamespace
 import unittest
@@ -5,8 +6,29 @@ from unittest.mock import AsyncMock, patch
 
 import nonebot
 nonebot.init()
-from src.plugins.llm_chat import agent_runner, commands, models, tools
+from src.plugins.llm_chat import agent_runner, commands, daily_luck, models, tools
 from test_tool_rounds import FakeToolMessage, make_response, make_tool_call
+
+
+class DailyLuckTests(unittest.TestCase):
+    def test_score_rolls_over_at_beijing_midnight(self):
+        # UTC instants bracket Beijing midnight, the old 20:00 boundary and the next midnight.
+        for instant, expected in (
+            ("2024-12-31 15:59:59", 12),
+            ("2024-12-31 16:00:00", 92),
+            ("2025-01-01 11:59:59", 92),
+            ("2025-01-01 12:00:00", 92),
+            ("2025-01-01 15:59:59", 92),
+            ("2025-01-01 16:00:00", 56),
+        ):
+            with self.subTest(utc=instant), patch.object(daily_luck, "datetime") as clock:
+                clock.now.side_effect = datetime.fromisoformat(instant).replace(tzinfo=timezone.utc).astimezone
+                self.assertEqual(daily_luck.daily_luck_score(101), expected)
+
+    def test_explicit_day_still_uses_the_same_score(self):
+        with patch.object(daily_luck, "datetime") as clock:
+            self.assertEqual(daily_luck.daily_luck_score(101, day_index=20089), 92)
+            clock.now.assert_not_called()
 
 
 class JrrpPlanningTests(unittest.IsolatedAsyncioTestCase):
