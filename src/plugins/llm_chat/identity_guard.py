@@ -67,7 +67,7 @@ def review_sources(evidence, draft):
 
 
 async def verify_identity(run, draft, backend, client, kwargs, *, refs=None):
-    from .model_types import _extract_openai_usage
+    from .model_types import OUTPUT_SCHEMA_EXTRA_KEY, _extract_openai_usage
 
     run.identity_verdict = {"status": "insufficient"}
     if not run.memory_path or run.remaining() < 4:
@@ -121,7 +121,16 @@ async def verify_identity(run, draft, backend, client, kwargs, *, refs=None):
         '{"id":"已选的原消息ID","text":"原文中直接体现对应关系的短句"}。'
         '证据不足或冲突无法消解输出{"person_id":null,"evidence_ids":[]}。不要生成用户可见答案。'
     )
-    request = {k: v for k, v in kwargs.items() if k not in {"tools", "tool_choice", "messages", "response_format"}}
+    request = {k: v for k, v in kwargs.items() if k not in {
+        "tools", "tool_choice", "messages", "response_format", "output_config", OUTPUT_SCHEMA_EXTRA_KEY,
+    }}
+    if extra := request.get("extra_body"):
+        extra = {key: value for key, value in extra.items()
+                 if key not in {"output_config", OUTPUT_SCHEMA_EXTRA_KEY}}
+        if extra:
+            request["extra_body"] = extra
+        else:
+            request.pop("extra_body")
     limit_key = "max_completion_tokens" if "max_completion_tokens" in request else "max_tokens"
     request[limit_key] = 500
     request["messages"] = [

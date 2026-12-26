@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 REQUEST_TIMEOUT_EXTRA_KEY = "_request_timeout"
 REQUEST_MAX_RETRIES_EXTRA_KEY = "_request_max_retries"
+OUTPUT_SCHEMA_EXTRA_KEY = "_output_schema"
 
 
 class ModelTurnTimeout(asyncio.TimeoutError):
@@ -159,8 +160,10 @@ def _step_tokens(response: Any) -> dict[str, int | None]:
         "prompt_tokens": field(usage, "prompt_tokens"),
         "completion_tokens": field(usage, "completion_tokens"),
         "total_tokens": field(usage, "total_tokens"),
-        "cached_tokens": field(field(usage, "prompt_tokens_details"), "cached_tokens"),
+        "cached_tokens": field(usage, "cached_tokens"),
     }
+    if tokens["cached_tokens"] is None:
+        tokens["cached_tokens"] = field(field(usage, "prompt_tokens_details"), "cached_tokens")
     return {key: int(n) if (type(n) is int and n >= 0) or (isinstance(n, str) and n.isdecimal()) else None
             for key, n in tokens.items()}
 
