@@ -1,5 +1,6 @@
 """Business data -> shared card documents. No model routing or delivery side effects."""
 
+from .card_text import prefix
 from .card_renderer import (
     CardBlock,
     CardDocument,
@@ -98,7 +99,7 @@ def journal_card(data, name):
 
 def build_card(template, data, *, group_name, group_id, date_label, activity_text="", portrait=None,
                member_portraits=None, activity_chart=None):
-    label = f"{date_label}  ·  {str(group_name or group_id)[:48]}"
+    label = f"{date_label}  ·  {prefix(str(group_name or group_id), 48)}"
     blocks = []
     if template == "briefing":
         member_heading, member_entries = briefing_member_section(data)

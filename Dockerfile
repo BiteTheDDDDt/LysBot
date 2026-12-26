@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates fonts-noto-cjk tzdata \
+    && apt-get install -y --no-install-recommends ca-certificates fonts-noto-cjk fonts-noto-color-emoji libfribidi0 tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml /tmp/lysbot-pyproject.toml

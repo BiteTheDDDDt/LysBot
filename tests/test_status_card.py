@@ -11,11 +11,26 @@ from PIL import Image
 
 nonebot.init()
 
-from src.plugins.llm_chat import models, status, web_search
+from src.plugins.llm_chat import models, status, status_card, web_search
+from src.plugins.llm_chat.card_text import graphemes, text_width
 from src.plugins.llm_chat.status_card import _route_symbol, render_status_card
 
 
 class StatusCardTests(unittest.TestCase):
+    def test_long_model_label_keeps_emoji_intact_on_both_sides_of_ellipsis(self):
+        label = "🧑🏼‍🚀" * 60 + "🇨🇳000123"
+        # A platform without a color ligature can use a much wider text label.
+        width = round(text_width("🧑🏼‍🚀…🇨🇳000123", status_card._get_font(21))) + 1
+        image = Image.new("RGBA", (width + 60, 60))
+        with patch.object(status_card, "draw_text", wraps=status_card.draw_text) as paint:
+            status_card._text(image, width + 30, 30, label, 26, width=width, align="r")
+        text = paint.call_args.args[2]
+        head, tail = text.split("…")
+        self.assertEqual(set(graphemes(head)), {"🧑🏼‍🚀"})
+        self.assertEqual(tail, "🇨🇳000123")
+        self.assertLessEqual(text_width(text, paint.call_args.kwargs["font"]), width)
+        self.assertEqual(paint.call_args.kwargs["anchor"], "ra")
+
     def test_route_symbols_have_smooth_transparent_edges(self):
         for state in ("ok", "error", "paused", "idle", "arrow"):
             with self.subTest(state=state):

@@ -334,11 +334,13 @@ async def handle_summary(event: MessageEvent, cmd_arg: Message = CommandArg(), b
 
     # 详细模式私聊发送
     if detail:
+        from .card_text import prefix
+
         # 摘要
         if summaries:
             result_text += "\n【历史摘要】\n"
             for i, s in enumerate(summaries, 1):
-                result_text += f"{i}. [{s['time_range']}]: {s['content'][:100]}"
+                result_text += f"{i}. [{s['time_range']}]: {prefix(s['content'], 100)}"
                 if len(s['content']) > 100:
                     result_text += "..."
                 result_text += "\n"
@@ -358,7 +360,7 @@ async def handle_summary(event: MessageEvent, cmd_arg: Message = CommandArg(), b
             for info in important_info:
                 type_name = type_names.get(info['type'], info['type'])
                 user_label = f"[用户{info['user_id']}]" if info['user_id'] != 0 else "[群体]"
-                result_text += f"- {user_label} {type_name}: {info['content'][:50]}"
+                result_text += f"- {user_label} {type_name}: {prefix(info['content'], 50)}"
                 if len(info['content']) > 50:
                     result_text += "..."
                 result_text += "\n"
@@ -586,6 +588,7 @@ meme_cmd = _command("meme", {"meme stats"})
 
 @meme_cmd.handle()
 async def handle_meme():
+    from .card_text import prefix
     from .memes import ALLOWED_TOPICS, meme_manager
 
     stats = await meme_manager.stats()
@@ -597,6 +600,6 @@ async def handle_meme():
     if recent:
         lines.append("\n最近入库")
         for item in recent:
-            desc = (item["description"] or "")[:30]
+            desc = prefix(item["description"] or "", 30)
             lines.append(f"  [{item['topic']}] {desc}  ·  已用 {item['used_count']} 次")
     await _finish_card(meme_cmd, "表情包库", "\n".join(lines))

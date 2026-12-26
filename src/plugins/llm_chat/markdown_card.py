@@ -22,6 +22,7 @@ from .card_renderer import (
     card_png,
     rounded_box,
 )
+from .card_text import draw_text, text_bbox, text_width, words
 from .config import PERSONA
 from .status_card import _header_art
 
@@ -33,7 +34,6 @@ class MarkdownCardUnsupported(ValueError):
 _LEFT, _WIDTH = 68, SVG_WIDTH - 136
 _PANEL_TOP, _PANEL_BOTTOM = 29, 32
 _COPYABLE = re.compile(r"://|www\.|\]\(|\\(?:\[|\(|begin\{)|\$\$|(?<!\\)\$[^\s$][^$\n]*\$(?!\d)", re.IGNORECASE)
-_WORD = re.compile(r"\n|(?:[A-Za-z0-9]+(?:[.,:][0-9]+)*%?|.)[，。！？、；：,.!?）】」]*")
 
 
 def _parse(text):
@@ -77,9 +77,9 @@ def _lines(node, size, width, bold=False):
     line, used = [], 0
     for text, strong in _runs(node, bold):
         font = _get_font(size, strong)
-        for word in _WORD.findall(text):
+        for word in words(text, markdown=True):
             # A line break has no advance. Some RAQM builds reject it as a glyph.
-            length = 0 if word == "\n" else font.getlength(word)
+            length = 0 if word == "\n" else text_width(word, font)
             if length > width:
                 raise MarkdownCardUnsupported("unbreakable_word")
             if word == "\n" or used + length > width:
@@ -96,17 +96,17 @@ def _lines(node, size, width, bold=False):
     return rows
 
 
-def _write(draw, rows, x, y, width, size, *, color=TEXT_SECONDARY, highlight="#087b68", align="left"):
+def _write(image, rows, x, y, width, size, *, color=TEXT_SECONDARY, highlight="#087b68", align="left"):
     for line, length in rows:
         offset = width - length
         at = x + (offset if align == "right" else offset / 2 if align == "center" else 0)
         for text, bold in line:
             font = _get_font(size, bold)
-            bounds = draw.textbbox((at, y), text, anchor="lm", font=font)
-            if bounds[0] < x - 6 or bounds[2] > x + width + 6 or bounds[3] > MAX_CARD_HEIGHT:
+            left, _, right, bottom = text_bbox(text, font, anchor="lm")
+            if at + left < x - 6 or at + right > x + width + 6 or y + bottom > MAX_CARD_HEIGHT:
                 raise MarkdownCardUnsupported("text_overflow")
-            draw.text((at, y), text, font=font, fill=highlight if bold else color, anchor="lm")
-            at += font.getlength(text)
+            draw_text(image, (at, y), text, font=font, fill=highlight if bold else color, anchor="lm")
+            at += text_width(text, font)
         y += size + 16
     return y
 
@@ -124,8 +124,9 @@ def _column_widths(rows):
     preferred = minimum.copy()
     for index, row in enumerate(rows):
         for col, cell in enumerate(row.children):
-            lengths = [_get_font(29, strong).getlength(word)
-                       for text, strong in _runs(cell, bold=not index) for word in _WORD.findall(text) if word != "\n"]
+            lengths = [text_width(word, _get_font(29, strong))
+                       for text, strong in _runs(cell, bold=not index)
+                       for word in words(text, markdown=True) if word != "\n"]
             minimum[col] = max(minimum[col], ceil(max(lengths, default=0)) + 32)
             preferred[col] = max(preferred[col], ceil(sum(lengths)) + 32)
     if sum(minimum) > _WIDTH:
@@ -158,7 +159,7 @@ def _table_row(row, widths, *, header):
         for cell, lines, width in zip(row.children, cells, widths):
             align = cell.attrs.get("style", "").removeprefix("text-align:")
             mid = y + (height - (len(lines) - 1) * 45) // 2
-            _write(draw, lines, x, mid, width - 32, 29, align=align,
+            _write(layer, lines, x, mid, width - 32, 29, align=align,
                    highlight="#315e5b" if header else "#087b68")
             x += width
 
@@ -171,7 +172,7 @@ def _heading(node, number, accent):
     def paint(layer, draw, y):
         rounded_box(layer, (_LEFT, y + 3, _LEFT + 66, y + 48), 15, accent)
         draw.text((_LEFT + 33, y + 25), f"{number:02d}", font=_get_font(24, True), fill="white", anchor="mm")
-        _write(draw, rows, _LEFT + 86, y + 25, _WIDTH - 86, 35, highlight=TEXT_PRIMARY)
+        _write(layer, rows, _LEFT + 86, y + 25, _WIDTH - 86, 35, highlight=TEXT_PRIMARY)
 
     return _Band(len(rows) * 51 + 15, paint)
 
@@ -186,7 +187,7 @@ def _list_item(item, index, ordered, indent, accent):
             draw.text((_LEFT, y + 24), f"{index}.", font=_get_font(30, True), fill=accent, anchor="lm")
         else:
             rounded_box(layer, (_LEFT + 4, y + 17, _LEFT + 18, y + 31), 7, accent)
-        _write(draw, lines, _LEFT + indent, y + 24, _WIDTH - indent, 32)
+        _write(layer, lines, _LEFT + indent, y + 24, _WIDTH - indent, 32)
 
     return _Band(len(lines) * 48 + 8, paint)
 
@@ -201,14 +202,14 @@ def _bands(node, accent):
         yield _Band(26, lambda layer, draw, y: draw.line((_LEFT, y + 7, _LEFT + _WIDTH, y + 7), fill="#b8d0c9", width=2))
     elif node.type == "paragraph":
         rows = _lines(node, 32, _WIDTH)
-        yield _Band(len(rows) * 48 + 14, lambda layer, draw, y: _write(draw, rows, _LEFT, y + 24, _WIDTH, 32))
+        yield _Band(len(rows) * 48 + 14, lambda layer, draw, y: _write(layer, rows, _LEFT, y + 24, _WIDTH, 32))
     elif node.type == "blockquote" and node.children:
         quotes = [_lines(child, 28, _WIDTH - 28) for child in node.children]
 
         def paint(layer, draw, y):
             start = y
             for lines in quotes:
-                y = _write(draw, lines, _LEFT + 28, y + 22, _WIDTH - 28, 28, color=TEXT_MUTED) - 14
+                y = _write(layer, lines, _LEFT + 28, y + 22, _WIDTH - 28, 28, color=TEXT_MUTED) - 14
             rounded_box(layer, (_LEFT, start, _LEFT + 5, y - 8), 2, accent)
 
         yield _Band(sum(len(lines) * 44 + 8 for lines in quotes) + 4, paint)
@@ -261,10 +262,10 @@ def render_markdown_card(text: str) -> bytes:
     if title:
         rounded_box(image, (28, 28, 1052, 242), 34, _header_art())
         font = _get_font(32, True)
-        if "\n" in PERSONA.name or font.getlength(PERSONA.name) > 850:
+        if "\n" in PERSONA.name or text_width(PERSONA.name, font) > 850:
             raise MarkdownCardUnsupported("name_width")
-        draw.text((154, 80), PERSONA.name, font=font, fill="#d4fff5", anchor="lm")
-        _write(draw, title, _LEFT, 168 if len(title) == 1 else 139, _WIDTH, 44, highlight="white")
+        draw_text(image, (154, 80), PERSONA.name, font=font, fill="#d4fff5", anchor="lm")
+        _write(image, title, _LEFT, 168 if len(title) == 1 else 139, _WIDTH, 44, highlight="white")
 
     for accent, bands, height in panels:
         bottom = y + height - _PANEL_BOTTOM + 14

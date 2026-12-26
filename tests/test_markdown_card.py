@@ -7,6 +7,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 nonebot.init()
 
+from src.plugins.llm_chat import markdown_card
+from src.plugins.llm_chat.card_text import graphemes, text_width
 from src.plugins.llm_chat.markdown_card import MarkdownCardUnsupported, render_markdown_card
 
 
@@ -16,6 +18,25 @@ def _ranking(count):
 
 
 class MarkdownCardTests(unittest.TestCase):
+    def test_emoji_wrap_as_whole_glyphs_in_bold_text_and_table_cells(self):
+        emoji = ["🧑🏼‍🚀", "🇨🇳", "1️⃣", "❤️"]
+        cell = "".join(emoji) * 22
+        source = f"# 排行🏆\n\n**点赞👍🏼**\n\n| 地区 | 反应 |\n| --- | ---: |\n| 甲 | {cell} |"
+        with patch.object(markdown_card, "draw_text", wraps=markdown_card.draw_text) as paint:
+            data = render_markdown_card(source)
+        with Image.open(BytesIO(data)) as image:
+            image.verify()
+        runs = [c.args[2] for c in paint.call_args_list]
+        self.assertIn("排行🏆", runs)
+        self.assertIn("点赞👍🏼", runs)
+        rows = paint.call_args_list[runs.index("甲") + 1:]
+        self.assertGreater(len(rows), 1)
+        self.assertEqual("".join(c.args[2] for c in rows), cell)
+        for call in rows:
+            _, (x, _), text = call.args
+            self.assertLessEqual(set(graphemes(text)), set(emoji))
+            self.assertAlmostEqual(x + text_width(text, call.kwargs["font"]), 1080 - 68 - 16, delta=1)
+
     def test_report_preserves_rich_text_lists_and_table_cells_on_one_sheet(self):
         source = """# 消息量统计
 

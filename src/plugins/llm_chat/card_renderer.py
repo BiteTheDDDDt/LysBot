@@ -6,9 +6,9 @@ from datetime import datetime
 from io import BytesIO
 from itertools import islice
 from pathlib import Path
-import re
 import uuid
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter
+from .card_text import draw_text, graphemes, prefix, text_bbox, text_width, words
 from .paths import data_path
 
 
@@ -47,7 +47,7 @@ def render_document(document: CardDocument) -> Image.Image:
 
     def lines(text, size, width, maximum, bold=False):
         font = _get_font(size, bold)
-        wrapped = wrap_card_text(str(text)[:6000], font, width, measure)
+        wrapped = wrap_card_text(prefix(str(text), 6000), font, width, measure)
         return _clamp_wrapped_lines(wrapped, maximum, font, width)
 
     labels = lines(document.label, 20, content_width, 2)
@@ -88,28 +88,26 @@ def render_document(document: CardDocument) -> Image.Image:
     if height > MAX_CARD_HEIGHT:
         raise ValueError("card_too_tall")
     image = _paint_editorial_background(height)
-    draw = ImageDraw.Draw(image)
     y = SVG_TOP_PADDING
     for text in labels:
-        draw.text((SVG_HORIZONTAL_PADDING, y), text, font=_get_font(20), fill=TEXT_MUTED)
+        draw_text(image, (SVG_HORIZONTAL_PADDING, y), text, font=_get_font(20), fill=TEXT_MUTED)
         y += 26
     y += label_gap
     for text in titles:
-        draw.text((SVG_HORIZONTAL_PADDING, y), text, font=_get_font(48, True), fill=TEXT_PRIMARY)
+        draw_text(image, (SVG_HORIZONTAL_PADDING, y), text, font=_get_font(48, True), fill=TEXT_PRIMARY)
         y += 56
     y += 6
     for text in subtitles:
-        draw.text((SVG_HORIZONTAL_PADDING, y), text, font=_get_font(26), fill=TEXT_SECONDARY)
+        draw_text(image, (SVG_HORIZONTAL_PADDING, y), text, font=_get_font(26), fill=TEXT_SECONDARY)
         y += 32
     _draw_accent_rule(image, y + 4)
     y += 16
     for text in activity:
-        draw.text((SVG_HORIZONTAL_PADDING, y), text, font=_get_font(20), fill=TEXT_ACCENT)
+        draw_text(image, (SVG_HORIZONTAL_PADDING, y), text, font=_get_font(20), fill=TEXT_ACCENT)
         y += 26
     y += 12
     for index, (block, headings, body, meta, thumbnail, body_offset, height) in enumerate(prepared, 1):
         _draw_translucent_panel(image, (left, y, right, y + height), accent=block.accent)
-        draw = ImageDraw.Draw(image)
         if headings:
             _draw_pill(
                 image,
@@ -122,26 +120,23 @@ def render_document(document: CardDocument) -> Image.Image:
                 padding_y=5,
             )
         for i, text in enumerate(headings):
-            draw.text((text_left + 76, y + PANEL_TOP + i * 36), text, font=_get_font(30, True), fill=TEXT_PRIMARY)
+            draw_text(image, (text_left + 76, y + PANEL_TOP + i * 36), text, font=_get_font(30, True), fill=TEXT_PRIMARY)
         text_y = y + body_offset
         if thumbnail is not None:
             image.alpha_composite(thumbnail, (text_left + (text_width - thumbnail.width) // 2, text_y))
             text_y += thumbnail.height + (10 if body else 0)
-            draw = ImageDraw.Draw(image)
         for text in body:
-            draw.text((text_left, text_y), text, font=_get_font(block.body_size), fill=block.body_color)
+            draw_text(image, (text_left, text_y), text, font=_get_font(block.body_size), fill=block.body_color)
             text_y += block.body_size + 10
         if meta:
             text_y += 8
         for text in meta:
-            draw.text((text_left, text_y), text, font=_get_font(19), fill=TEXT_MUTED)
+            draw_text(image, (text_left, text_y), text, font=_get_font(19), fill=TEXT_MUTED)
             text_y += 25
         y += height + (SECTION_GAP if index < len(prepared) else 0)
     y += footer_gap
     for text in footer:
-        width = draw.textlength(text, font=_get_font(18))
-        draw.text((SVG_WIDTH - SVG_HORIZONTAL_PADDING - width, y), text,
-                  font=_get_font(18), fill=TEXT_MUTED)
+        draw_text(image, (right, y), text, font=_get_font(18), fill=TEXT_MUTED, anchor="ra")
         y += 26
     rendered = image.convert("RGB")
     # Only text that actually made it onto this page. No metadata is embedded in the PNG.
@@ -228,7 +223,7 @@ def wrap_text_pixel(text: str, font, max_pixel_width: int, draw: ImageDraw.Image
     def _measure(s: str) -> int:
         if not s:
             return 0
-        bbox = draw.textbbox((0, 0), s, font=font)
+        bbox = text_bbox(s, font)
         return bbox[2] - bbox[0]
 
     wrapped_lines: list[str] = []
@@ -239,7 +234,7 @@ def wrap_text_pixel(text: str, font, max_pixel_width: int, draw: ImageDraw.Image
             continue
 
         current = ""
-        for char in line:
+        for char in graphemes(line):
             candidate = current + char
             if current and _measure(candidate) > max_pixel_width:
                 wrapped_lines.append(current)
@@ -407,8 +402,10 @@ def _clamp_wrapped_lines(lines: list[str], max_lines: int, font, width: int) -> 
     clamped = lines[:max_lines]
     last = clamped[-1].rstrip()
     # The ellipsis can be wider than several narrow Latin characters.
-    while last and font.getbbox(last + "…")[2] > width:
-        last = last[:-1].rstrip()
+    units = graphemes(last)
+    while units and text_bbox(last + "…", font)[2] > width:
+        units.pop()
+        last = "".join(units).rstrip()
     clamped[-1] = last + "…"
     return clamped
 
@@ -416,21 +413,20 @@ def _clamp_wrapped_lines(lines: list[str], max_lines: int, font, width: int) -> 
 def wrap_card_text(text: str, font, width: int, draw) -> list[str]:
     """Keep ordinary Latin words intact while wrapping mixed Chinese text."""
     lines, current = [], ""
-    for token in re.findall(r"[A-Za-z0-9]+|[^A-Za-z0-9]", text):
+    for token in words(text):
         if token == "\n":
             lines.append(current.rstrip())
             current = ""
             continue
         candidate = current + token
-        box = draw.textbbox((0, 0), candidate, font=font)
+        box = text_bbox(candidate, font)
         if current and box[2] - box[0] > width:
             lines.append(current.rstrip())
             current = token.lstrip()
         else:
             current = candidate
         # Very long identifiers still have to fit within the card.
-        box = draw.textbbox((0, 0), current, font=font)
-        if box[2] - box[0] > width:
+        if box[2] - box[0] > width and text_width(current, font) > width:
             pieces = wrap_text_pixel(current, font, width, draw)
             lines.extend(pieces[:-1])
             current = pieces[-1]
