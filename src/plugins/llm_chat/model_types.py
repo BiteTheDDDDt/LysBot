@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 REQUEST_TIMEOUT_EXTRA_KEY = "_request_timeout"
 REQUEST_MAX_RETRIES_EXTRA_KEY = "_request_max_retries"
+OUTPUT_SCHEMA_EXTRA_KEY = "_output_schema"
 
 
 class ModelTurnTimeout(asyncio.TimeoutError):

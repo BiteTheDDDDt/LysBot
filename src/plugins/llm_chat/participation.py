@@ -33,6 +33,7 @@ class ActionRequest:
     session_id: str
     caller: str
     question: ChoiceQuestion | None = None
+    output_schema: dict | None = None
 
 
 class ActionBackend(Protocol):
@@ -48,9 +49,11 @@ class LLMBackend:
         self.manager = manager
 
     async def decide(self, request: ActionRequest) -> dict:
+        schema_args = {"output_schema": request.output_schema} if request.output_schema is not None else {}
         result = await self.manager.chat(
             [Message(role="user", content=request.prompt)],
             role="planner", caller=request.caller, session_id=request.session_id,
+            **schema_args,
         )
         raw = (result or "").strip()
         try:

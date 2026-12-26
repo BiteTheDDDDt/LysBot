@@ -222,6 +222,16 @@ class QQAddressing:
         return "".join(plain), message
 
 
+def addressing_schema_properties() -> dict:
+    return {
+        "reply_to_message_id": {"type": ["integer", "string", "null"]},
+        **{
+            field: {"type": ["array", "null"], "items": {"type": ["integer", "string"]}}
+            for field in ("audience_user_ids", "mention_user_ids", "handoff_user_ids")
+        },
+    }
+
+
 def select_addressing(payload: dict, candidates: list[MessageTarget], *, bot_self_id: str,
                       allow_reply: bool) -> QQAddressing:
     bot_ids = group_bot_ids(bot_self_id)

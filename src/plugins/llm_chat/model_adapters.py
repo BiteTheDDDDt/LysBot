@@ -15,9 +15,10 @@ from .llm_logger import native_usage
 from .openai_compat import chat_wire_message, normalize_chat_kwargs, requires_responses, tool_completion
 from .providers import parse_spec, model_supports_tools, model_supports_forced_tools
 from .streaming import collect_completion
+from .logging_setup import general_logger
 from .model_types import (
     Message, current_session_id,
-    REQUEST_TIMEOUT_EXTRA_KEY, REQUEST_MAX_RETRIES_EXTRA_KEY,
+    REQUEST_TIMEOUT_EXTRA_KEY, REQUEST_MAX_RETRIES_EXTRA_KEY, OUTPUT_SCHEMA_EXTRA_KEY,
 )
 
 
@@ -232,6 +233,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
             merged_extra.update(extra_body)
         request_timeout = merged_extra.pop(REQUEST_TIMEOUT_EXTRA_KEY, None)
         request_max_retries = merged_extra.pop(REQUEST_MAX_RETRIES_EXTRA_KEY, None)
+        merged_extra.pop(OUTPUT_SCHEMA_EXTRA_KEY, None)
         if merged_extra:
             kwargs["extra_body"] = merged_extra
 
@@ -328,6 +330,8 @@ class ClaudeAdapter(ModelAdapter):
         self.model_id = model_id
         self.proxy_url = proxy_url
         self._provider = "anthropic"
+        # ModelManager reuses this adapter for the configured endpoint and model.
+        self._output_config_unsupported = False
 
     def _uses_buffered_stream(self):
         return False
@@ -339,6 +343,7 @@ class ClaudeAdapter(ModelAdapter):
         merged_extra = dict(extra_body or {})
         request_timeout = merged_extra.pop(REQUEST_TIMEOUT_EXTRA_KEY, None)
         merged_extra.pop(REQUEST_MAX_RETRIES_EXTRA_KEY, None)
+        output_schema = merged_extra.pop(OUTPUT_SCHEMA_EXTRA_KEY, None)
         if "tools" in merged_extra:
             raise RuntimeError("Anthropic tools 由 AgentRunner 管理，不接受 extra_body.tools")
         supports_tools = bool(tools_enabled and model_supports_tools(self.model_name))
@@ -354,6 +359,8 @@ class ClaudeAdapter(ModelAdapter):
                 break
 
         kwargs = dict(merged_extra)
+        if output_schema is not None or "output_config" in kwargs:
+            kwargs["output_config"] = self._normalize_output_config(kwargs.get("output_config", {}), output_schema)
         system_parts = []
         for message in formatted:
             if message.get("role") != "system":
@@ -384,6 +391,106 @@ class ClaudeAdapter(ModelAdapter):
         timeout = max(1.0, float(request_timeout)) if request_timeout is not None else max(1.0, float(config.llm_request_timeout))
         kwargs["timeout"] = timeout
         return None, kwargs, formatted, supports_tools, selected_tools
+
+    @staticmethod
+    def _normalize_json_schema(schema):
+        # Remove validation constraints outside the common Anthropic grammar subset.
+        constraints = {
+            "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+            "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties",
+            "uniqueItems", "pattern", "format", "default", "examples",
+        }
+        schema_maps = {"properties", "$defs", "definitions"}
+        schema_lists = {"anyOf", "allOf"}
+        keywords = schema_maps | schema_lists | {
+            "type", "title", "description", "enum", "const", "required",
+            "additionalProperties", "items", "$ref", "$schema",
+        }
+
+        def visit(node):
+            if not isinstance(node, dict):
+                raise ValueError("Anthropic output_config.format.schema 的节点必须是对象")
+            if unknown := node.keys() - keywords - constraints:
+                raise ValueError(f"Anthropic JSON Schema 不支持关键字 {', '.join(sorted(unknown))}")
+            result = {key: value for key, value in node.items() if key not in constraints}
+            for key in schema_maps & node.keys():
+                if not isinstance(node[key], dict):
+                    raise ValueError(f"Anthropic JSON Schema 的 {key} 必须是对象")
+                result[key] = {name: visit(child) for name, child in node[key].items()}
+            for key in schema_lists & node.keys():
+                if not isinstance(node[key], list) or not node[key]:
+                    raise ValueError(f"Anthropic JSON Schema 的 {key} 必须是非空数组")
+                result[key] = [visit(child) for child in node[key]]
+            if "items" in node:
+                result["items"] = visit(node["items"])
+            schema_type = result.get("type")
+            if ("properties" in result or schema_type == "object"
+                    or isinstance(schema_type, list) and "object" in schema_type):
+                result["additionalProperties"] = False
+            return result
+
+        normalized = visit(schema)
+        if normalized.get("type") != "object":
+            raise ValueError("Anthropic output_config.format.schema 顶层必须是 object")
+        return normalized
+
+    @classmethod
+    def _normalize_output_config(cls, output_config, schema):
+        if not isinstance(output_config, dict):
+            raise ValueError("Anthropic output_config 必须是对象")
+        normalized = dict(output_config)
+        if schema is not None:
+            normalized.setdefault("format", {"type": "json_schema", "schema": schema})
+        output_format = normalized.get("format")
+        if isinstance(output_format, dict) and output_format.get("type") == "json_schema":
+            normalized["format"] = {
+                **output_format, "schema": cls._normalize_json_schema(output_format.get("schema")),
+            }
+        return normalized
+
+    @staticmethod
+    def _output_config_unsupported_response(response):
+        # Require a field-specific error. For example, "unknown field tools"
+        # and validation errors inside a supported schema must propagate.
+        field = r"""(?:\boutput_config(?:\.format)?\b(?![.\[])|\bjson_schema\b|["'\x60]format["'\x60])"""
+        bare_format = r"\bformat\b(?![.\[])"
+        rejection = (
+            r"(?:extra inputs? (?:are |is )?not permitted|extra fields? (?:are |is )?not permitted|"
+            r"unknown(?: (?:field|parameter|key|argument))?|"
+            r"unrecognized(?: (?:request )?(?:field|parameter|key|argument)(?: supplied)?)?|"
+            r"unsupported(?: (?:field|parameter|key|argument))?|not (?:supported|recognized|allowed|permitted)|"
+            r"unexpected (?:field|parameter|key|argument)|not (?:yet )?implemented)"
+        )
+        boundary = r"""[\s"'\x60:]*"""
+        messages = [response.text]
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if isinstance(body, dict):
+            error = body.get("error")
+            if isinstance(error, dict):
+                messages.append(error.get("message"))
+            else:
+                messages.append(error)
+            messages.extend((body.get("message"), body.get("detail")))
+        for message in messages:
+            if not isinstance(message, str):
+                continue
+            if re.search(
+                rf"(?:{field}|^\s*{bare_format}){boundary}(?:(?:is|are)\s+)?{rejection}\b|"
+                rf"\b{rejection}{boundary}(?:{field}|{bare_format})",
+                message, re.IGNORECASE,
+            ):
+                return True
+        # Pydantic/FastAPI often reports the field and message in separate keys.
+        detail = body.get("detail") if isinstance(body, dict) else None
+        return isinstance(detail, list) and any(
+            isinstance(item, dict) and item.get("type") in {"extra_forbidden", "value_error.extra"}
+            and isinstance(item.get("loc"), list)
+            and item["loc"][-2:] in (["body", "output_config"], ["output_config", "format"])
+            for item in detail
+        )
 
     @staticmethod
     def _anthropic_tool_choice(choice):
@@ -500,16 +607,14 @@ class ClaudeAdapter(ModelAdapter):
         source_messages = kwargs.get("messages", [])
         system = self._system_prompt(source_messages)
         payload = {key: value for key, value in kwargs.items()
-                   if key not in {"messages", "system", "tools", "tool_choice", "timeout"}}
+                   if key not in {"messages", "system", "tools", "tool_choice", "timeout", OUTPUT_SCHEMA_EXTRA_KEY}}
         payload["model"] = kwargs.get("model", self.model_id)
         payload["max_tokens"] = kwargs.get("max_tokens", config.model_max_tokens)
         tools = [{"name": tool["function"]["name"],
                   "description": tool["function"].get("description", ""),
                   "input_schema": tool["function"].get("parameters", {"type": "object", "properties": {}})}
                  for tool in kwargs.get("tools", [])]
-        system = self._system_prompt(source_messages)
         payload["messages"] = self._anthropic_messages(source_messages, system, tools)
-        payload.pop("system", None)
         if system:
             payload["system"] = system
         if kwargs.get("tools"):
@@ -517,6 +622,8 @@ class ClaudeAdapter(ModelAdapter):
         choice = kwargs.get("tool_choice")
         requested_tool_choice = self._anthropic_tool_choice(choice) if choice else None
         if choice:
+            if requested_tool_choice.get("type") in {"any", "tool"} and (payload.get("output_config") or {}).get("format"):
+                raise RuntimeError("Anthropic output_config.format 不允许强制 tool_choice")
             if requested_tool_choice.get("type") in {"any", "tool"} and not model_supports_forced_tools(self.model_name, payload):
                 raise RuntimeError(f"模型 {self.model_name} 不支持强制 Anthropic tool_choice")
             if requested_tool_choice.get("type") in {"any", "tool"} and not payload.get("tools"):
@@ -525,9 +632,23 @@ class ClaudeAdapter(ModelAdapter):
                 payload["tool_choice"] = requested_tool_choice
         request_prefix = self._prefix_digest(system, payload["messages"], tools)
         headers = {"x-api-key": self.api_key, "anthropic-version": "2023-06-01", "Content-Type": "application/json"}
+        if self._output_config_unsupported:
+            payload.pop("output_config", None)
         async with httpx.AsyncClient(proxy=self.proxy_url, timeout=kwargs.get("timeout")) as http:
             response = await http.post(self.messages_url, headers=headers,
                                        json=payload, timeout=kwargs.get("timeout"))
+            if (
+                "output_config" in payload
+                and response.status_code == 400
+                and self._output_config_unsupported_response(response)
+            ):
+                general_logger.warning(
+                    f"[anthropic] endpoint 不支持 output_config，降级重试 model={self.model_id}"
+                )
+                self._output_config_unsupported = True
+                retry_payload = {key: value for key, value in payload.items() if key != "output_config"}
+                response = await http.post(self.messages_url, headers=headers,
+                                           json=retry_payload, timeout=kwargs.get("timeout"))
         response.raise_for_status()
         data = response.json()
         blocks = data.get("content") or []

@@ -42,6 +42,7 @@ from .model_types import (
     current_model_call,
     REQUEST_TIMEOUT_EXTRA_KEY as REQUEST_TIMEOUT_EXTRA_KEY,
     REQUEST_MAX_RETRIES_EXTRA_KEY as REQUEST_MAX_RETRIES_EXTRA_KEY,
+    OUTPUT_SCHEMA_EXTRA_KEY,
     _attach_response_context as _attach_response_context,
     _extract_openai_usage as _extract_openai_usage,
     _add_usage as _add_usage,
@@ -248,6 +249,7 @@ class ModelManager:
         _orchestrate: bool = False,
         progress_callback=None,
         reply_policy=None,
+        output_schema: dict | None = None,
     ) -> str:
         # 解析最终 session_id：显式 > contextvar > _unknown_
         return await execute_model_call(
@@ -263,6 +265,7 @@ class ModelManager:
             _orchestrate=_orchestrate,
             progress_callback=progress_callback,
             reply_policy=reply_policy,
+            output_schema=output_schema,
         )
 
     async def _run_stages(self, messages, *, model, role, caller, session_id,
@@ -290,6 +293,7 @@ class ModelManager:
         required_tool: Optional[str],
         media_followup: bool,
         tools_enabled: bool = False,
+        output_schema: dict | None = None,
     ) -> str:
         primary, candidates = self._resolve_candidates(
             role=role,
@@ -366,6 +370,8 @@ class ModelManager:
 
             if role == "planner" and not tools_enabled:
                 extra = {**(extra or {}), REQUEST_TIMEOUT_EXTRA_KEY: min(20.0, config.planner_total_timeout)}
+            if output_schema is not None and parse_spec(spec)[0] == "anthropic":
+                extra = {**(extra or {}), OUTPUT_SCHEMA_EXTRA_KEY: output_schema}
 
             attempt_messages = render_attempt_messages(messages) if role == "chat" else messages
             call = start_call(

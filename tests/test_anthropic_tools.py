@@ -1,4 +1,5 @@
 """Offline regression tests for the native Anthropic Messages adapter."""
+import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -8,11 +9,13 @@ import nonebot
 
 nonebot.init()
 
-from src.plugins.llm_chat import model_adapters, models, providers, tools
+from src.plugins.llm_chat import identity_guard, model_adapters, models, participation, planner, providers, tools
 from src.plugins.llm_chat.agent_runner import AgentRunner, current_run
 from src.plugins.llm_chat.openai_compat import chat_wire_message
 from src.plugins.llm_chat.providers import model_supports_forced_tools
-from src.plugins.llm_chat.model_types import _step_tokens
+from src.plugins.llm_chat.model_types import OUTPUT_SCHEMA_EXTRA_KEY, _step_tokens
+from src.plugins.llm_chat.qq_addressing import MessageTarget, QQAddressing
+from src.plugins.llm_chat.reply_policy import ReplyPolicy
 
 
 def tool_completion(tool_id="toolu_cross"):
@@ -81,6 +84,398 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kwargs["temperature"], 0.2)
         self.assertEqual(kwargs["max_tokens"], 1234)
         self.assertEqual(kwargs["stop_sequences"], ["done"])
+
+    def anthropic_transport(self, handler):
+        client = httpx.AsyncClient
+        return patch.object(model_adapters.httpx, "AsyncClient", side_effect=lambda **options: client(
+            transport=httpx.MockTransport(handler), **options,
+        ))
+
+    @staticmethod
+    def text_response(value):
+        return httpx.Response(200, json={
+            "content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}],
+            "stop_reason": "end_turn",
+        })
+
+    async def test_output_config_normalizes_nested_schemas_and_preserves_native_options(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "format": {"type": "string", "minLength": 1},
+                "nested": {"type": "array", "maxItems": 2, "items": {"anyOf": [
+                    {"type": "object", "properties": {"value": {"type": "integer", "minimum": 1}}},
+                    {"type": "null"},
+                ]}},
+            },
+            "required": ["format"], "additionalProperties": True,
+        }
+        adapter = self.adapter()
+        payloads = []
+
+        def endpoint(request):
+            payloads.append(json.loads(request.content))
+            return self.text_response({"format": "test"})
+
+        with self.anthropic_transport(endpoint):
+            for options in (
+                {OUTPUT_SCHEMA_EXTRA_KEY: schema, "output_config": {"effort": "low"}},
+                {"output_config": {"effort": "low", "format": {"type": "json_schema", "schema": schema}}},
+            ):
+                await adapter.chat([models.Message("user", "plan")], extra_body=options)
+
+        self.assertEqual(payloads[0], payloads[1])
+        self.assertNotIn(OUTPUT_SCHEMA_EXTRA_KEY, payloads[0])
+        output_config = payloads[0]["output_config"]
+        self.assertEqual(output_config["effort"], "low")
+        self.assertEqual(output_config["format"]["type"], "json_schema")
+        normalized = output_config["format"]["schema"]
+        self.assertIs(normalized["additionalProperties"], False)
+        self.assertEqual(normalized["properties"]["format"], {"type": "string"})
+        nested = normalized["properties"]["nested"]
+        self.assertNotIn("maxItems", nested)
+        item = nested["items"]["anyOf"][0]
+        self.assertIs(item["additionalProperties"], False)
+        self.assertEqual(item["properties"]["value"], {"type": "integer"})
+        self.assertIs(schema["additionalProperties"], True)
+        self.assertIn("minLength", schema["properties"]["format"])
+
+    async def test_planning_schema_stays_off_openai_and_deepseek_wire(self):
+        manager = models.ModelManager()
+        for provider in ("openai", "deepseek"):
+            with self.subTest(provider=provider):
+                spec = f"{provider}:test"
+                adapter = models.OpenAICompatibleAdapter(spec, "key", "https://example.test/v1", "test")
+                self.addAsyncCleanup(adapter.client.close)
+                sdk_answer = SimpleNamespace(choices=[SimpleNamespace(
+                    message=SimpleNamespace(content='{"action":"silent"}'), finish_reason="stop",
+                )], usage=None)
+                sdk = AsyncMock(return_value=sdk_answer)
+                client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=sdk)))
+                client.with_options = lambda **_: client
+                with (
+                    patch.object(adapter, "client", client),
+                    patch.object(manager, "_resolve_candidates", return_value=(spec, [spec])),
+                    patch.object(manager, "get_or_build_adapter", return_value=adapter),
+                ):
+                    await manager.chat([models.Message("user", "plan")], role="planner",
+                                       output_schema={"type": "object"})
+                    await adapter.chat([models.Message("user", "plan")],
+                                       extra_body={OUTPUT_SCHEMA_EXTRA_KEY: {"type": "object"}})
+                self.assertEqual(sdk.await_count, 2)
+                for call in sdk.await_args_list:
+                    for options in (call.kwargs, call.kwargs.get("extra_body", {})):
+                        self.assertNotIn(OUTPUT_SCHEMA_EXTRA_KEY, options)
+                        self.assertNotIn("output_config", options)
+
+    async def test_output_config_proxy_downgrade_retries_once_and_caches(self):
+        errors = (
+            {"error": {"message": "output_config is not supported"}},
+            {"error": "unknown field: format"},
+            {"error": "format is not supported by this endpoint"},
+            {"error": "unrecognized request argument supplied: output_config"},
+            {"error": "json_schema is not supported"},
+            {"detail": [{"loc": ["body", "output_config", "format"], "type": "extra_forbidden",
+                         "msg": "Extra inputs are not permitted"}]},
+        )
+        for error in errors:
+            with self.subTest(error=error):
+                adapter = self.adapter()
+                requests = []
+
+                def endpoint(request):
+                    requests.append(json.loads(request.content))
+                    if len(requests) == 1:
+                        return httpx.Response(400, json=error)
+                    return self.text_response({"action": "reply"})
+
+                with self.anthropic_transport(endpoint):
+                    for _ in range(2):
+                        answer = await adapter.chat(
+                            [models.Message("user", "plan")], tools_enabled=True,
+                            extra_body={OUTPUT_SCHEMA_EXTRA_KEY: {"type": "object"}},
+                        )
+                        self.assertEqual(json.loads(answer), {"action": "reply"})
+                first, retry, cached = requests
+                self.assertIn("output_config", first)
+                self.assertEqual(retry, {k: v for k, v in first.items() if k != "output_config"})
+                self.assertEqual(cached, retry)
+                self.assertEqual(retry["tool_choice"], {"type": "auto"})
+
+    async def test_output_config_does_not_retry_unrelated_400s_or_a_second_rejection(self):
+        schema_extra = {OUTPUT_SCHEMA_EXTRA_KEY: {"type": "object"}}
+        for extra, error in (
+            (schema_extra, "unknown field: max_tokens"),
+            (schema_extra, "invalid image format not supported"),
+            (schema_extra, "json_schema has invalid properties"),
+            ({}, "output_config is not supported"),
+        ):
+            with self.subTest(extra=extra, error=error):
+                adapter = self.adapter()
+                requests = []
+
+                def endpoint(request):
+                    requests.append(request)
+                    return httpx.Response(400, json={"error": error})
+
+                with self.anthropic_transport(endpoint), self.assertRaises(httpx.HTTPStatusError):
+                    _, kwargs, *_ = adapter.prepare_request([models.Message("user", "plan")], extra)
+                    await adapter._create_completion(None, kwargs)
+                self.assertEqual(len(requests), 1)
+                self.assertFalse(adapter._output_config_unsupported)
+
+        adapter = self.adapter()
+        requests = []
+
+        def reject_both(request):
+            requests.append(json.loads(request.content))
+            return httpx.Response(400, json={"error": "output_config is not supported"})
+
+        with self.anthropic_transport(reject_both), self.assertRaises(httpx.HTTPStatusError):
+            _, kwargs, *_ = adapter.prepare_request([models.Message("user", "plan")], schema_extra)
+            await adapter._create_completion(None, kwargs)
+        self.assertEqual(len(requests), 2)
+        self.assertNotIn("output_config", requests[-1])
+
+    async def test_participation_plans_send_schemas_for_repeat_idle_group_and_private(self):
+        manager = models.ModelManager()
+        adapter = self.adapter("claude-sonnet-5-5")
+        spec = adapter.model_name
+        candidate = MessageTarget(91, 12345, "接着问", origin="current")
+        cases = (
+            ("repeat", {}, {"action": "repeat", "reason": "接梗"}, {"action", "reason"}),
+            ("idle", {"trigger_kind": "idle", "idle_meme_available": False},
+             {"action": "reply", "reason": "想分享", "parts": [{"type": "text"}]},
+             {"action", "reason", "parts"}),
+            ("followup", {"is_direct": False, "followup_context": "上轮", "followup_anchors": (17,),
+                          "current_targets": (candidate,)},
+             {"action": "reply", "reason": "正在追问", "parts": [{"type": "text"}],
+              "reply_hint": [91], "audience_user_ids": [12345], "requested_format": "forward",
+              "followup_target": "bot", "followup_anchor_id": "17"},
+             {"action", "reason", "parts", "reply_mode", "topic_state", "wait_seconds", "route",
+              "poke_target_id", "requested_format", "reply_hint", "reply_to_message_id",
+              "audience_user_ids", "mention_user_ids", "handoff_user_ids", "followup_target", "followup_anchor_id"}),
+            ("private", {"group_id": 0, "session_id": "user_1"},
+             {"action": "reply", "reason": "回答", "parts": [{"type": "text"}]},
+             {"action", "reason", "parts", "reply_mode", "topic_state", "wait_seconds"}),
+            ("proactive", {"mode": "proactive", "is_direct": False},
+             {"action": "silent", "reason": "旁听", "parts": []},
+             {"action", "reason", "parts", "reply_mode", "topic_state", "wait_seconds", "route", "poke_target_id"}),
+        )
+        with (
+            patch.object(manager, "_resolve_candidates", return_value=(spec, [spec])),
+            patch.object(manager, "get_or_build_adapter", return_value=adapter),
+            patch.object(planner, "participation_router", participation.ParticipationRouter(lambda _: None)),
+            patch.object(planner.memory_manager, "get_recent_session_messages", AsyncMock(return_value=[])),
+            patch.object(planner.memory_manager, "self_context", AsyncMock(return_value="")),
+            patch("src.plugins.llm_chat.proactive.proactive_manager.get_recent_targets", return_value=[]),
+        ):
+            for kind, options, answer, fields in cases:
+                with self.subTest(kind=kind):
+                    requests = []
+
+                    def endpoint(request):
+                        requests.append(json.loads(request.content))
+                        return self.text_response(answer)
+
+                    with self.anthropic_transport(endpoint):
+                        if kind == "repeat":
+                            decision = await planner.plan_repeat(group_id=7, text="原文", recent_context="上下文")
+                        else:
+                            defaults = {"session_id": "group_7", "group_id": 7, "current_message": "你好"}
+                            decision = await planner.plan_chat_action(**(defaults | options))
+
+                    self.assertEqual(decision.action, answer["action"])
+                    self.assertEqual(decision.reason, answer["reason"])
+                    payload, = requests
+                    self.assertNotIn("tools", payload)
+                    self.assertNotIn("tool_choice", payload)
+                    schema = payload["output_config"]["format"]["schema"]
+                    self.assertEqual(set(schema["properties"]), fields)
+                    actions = {
+                        "repeat": ("repeat", "silent"), "idle": ("silent", "reply"), "private": planner.CHAT_ACTIONS,
+                    }.get(kind, (*planner.CHAT_ACTIONS, "poke"))
+                    self.assertEqual(schema["properties"]["action"]["enum"], list(actions))
+                    if kind == "idle":
+                        self.assertEqual(schema["properties"]["parts"]["items"]["properties"]["type"]["enum"], ["text"])
+                    if kind == "followup":
+                        self.assertEqual(decision.followup_anchor, 17)
+                        self.assertEqual(decision.reply_hint, (candidate,))
+                        self.assertEqual(decision.addressing.audience, (12345,))
+                        self.assertEqual(decision.requested_format, "forward")
+                    if kind == "proactive":
+                        self.assertEqual(schema["properties"]["poke_target_id"]["enum"], ["sender"])
+
+    async def test_proactive_execution_keeps_schema_after_tools_and_renders_an_approved_reply(self):
+        manager = models.ModelManager()
+        adapter = self.adapter("claude-sonnet-5-5")
+        spec = adapter.model_name
+        answer = {
+            "response_mode": "factual", "verify_group_identity": False, "content": "查到正在维护",
+            "should_reply": True, "reply_requirements": ["交代进度"], "reply_mode": "sentence",
+            "reply_format": "text", "text_parts": 1, "answer_draft": "",
+            "addressing": None, "requested_image_from": None,
+        }
+        for round_limit in (2, 3):
+            with self.subTest(round_limit=round_limit):
+                requests = []
+
+                def endpoint(request):
+                    requests.append(json.loads(request.content))
+                    if len(requests) <= 2:
+                        n = len(requests)
+                        return httpx.Response(200, json={"content": [{
+                            "type": "tool_use", "id": f"toolu_{n}", "name": "search_web", "input": {"query": f"q{n}"},
+                        }], "stop_reason": "tool_use"})
+                    return self.text_response(answer)
+
+                renderer = SimpleNamespace(chat=AsyncMock(return_value="还在维护呢"))
+                with (
+                    self.anthropic_transport(endpoint),
+                    patch.object(models.config, "llm_max_tool_rounds", round_limit),
+                    patch.object(manager, "_resolve_candidates", side_effect=lambda *, role, **_: (
+                        (spec, [spec]) if role == "planner" else ("openai:test", ["openai:test"])
+                    )),
+                    patch.object(manager, "get_or_build_adapter", side_effect=lambda name: (
+                        adapter if name == spec else renderer
+                    )),
+                    patch.object(planner.memory_manager, "self_context", AsyncMock(return_value="")),
+                    patch.object(tools, "execute_tool", AsyncMock(return_value="正在维护")) as execute,
+                ):
+                    result = await manager.run_turn(
+                        [models.Message("system", "按角色口吻表达"), models.Message("user", "现在什么进度")],
+                        session_id="group_7", caller="proactive:speak",
+                        reply_policy=ReplyPolicy(scene="proactive", addressing=QQAddressing()),
+                    )
+
+                self.assertEqual(result, "还在维护呢")
+                self.assertIs(result.agent_run.should_reply, True)
+                self.assertEqual(result.agent_run.planning_result, answer["content"])
+                self.assertEqual(execute.await_count, 2)
+                renderer.chat.assert_awaited_once()
+                self.assertIsNone(renderer.chat.await_args.kwargs["extra_body"])
+                first, second, final = requests
+                self.assertTrue(first["tools"])
+                self.assertEqual(first["tool_choice"], {"type": "auto"})
+                self.assertEqual(second["tool_choice"], {"type": "auto"})
+                self.assertEqual(final.get("tool_choice"), {"type": "auto"} if round_limit == 3 else None)
+                self.assertEqual(first["output_config"], second["output_config"])
+                self.assertEqual(second["output_config"], final["output_config"])
+                schema = final["output_config"]["format"]["schema"]
+                self.assertIn("should_reply", schema["required"])
+                self.assertIs(schema["properties"]["addressing"]["additionalProperties"], False)
+                self.assertEqual(schema["properties"]["text_parts"]["enum"], [0, 1, 2])
+                self.assertEqual(schema["properties"]["requested_image_from"]["type"], ["integer", "string", "null"])
+                result_ids = [block["tool_use_id"] for message in final["messages"] for block in message["content"]
+                              if block["type"] == "tool_result"]
+                self.assertEqual(result_ids, ["toolu_1", "toolu_2"])
+
+    async def test_structured_execution_suspends_schema_only_for_the_named_tool_step(self):
+        manager = models.ModelManager()
+        adapter = self.adapter("claude-sonnet-4-6")
+        handoff = {
+            "response_mode": "social", "verify_group_identity": False, "content": "语音后补一句问候",
+            "should_reply": True, "reply_requirements": [], "reply_mode": "sentence",
+            "text_parts": 1, "answer_draft": "",
+        }
+
+        def tool_response(name, arguments):
+            return httpx.Response(200, json={
+                "content": [{"type": "tool_use", "id": f"toolu_{name}", "name": name, "input": arguments}],
+                "stop_reason": "tool_use",
+            })
+
+        for reads_first in (False, True):
+            with self.subTest(reads_first=reads_first):
+                first_response = (
+                    tool_response("search_web", {"query": "问候"}) if reads_first else self.text_response(handoff)
+                )
+                responses = iter((first_response, tool_response("send_voice", {"text": "你好"}),
+                                  self.text_response(handoff)))
+                requests = []
+
+                def endpoint(request):
+                    requests.append(json.loads(request.content))
+                    return next(responses)
+
+                renderer = SimpleNamespace(chat=AsyncMock(return_value="也祝你今天顺利"))
+                execute = AsyncMock(return_value="完成")
+                with (
+                    self.anthropic_transport(endpoint),
+                    patch.object(models.config, "llm_max_tool_rounds", 2),
+                    patch.object(manager, "_resolve_candidates", side_effect=lambda *, role, **_: (
+                        (adapter.model_name, [adapter.model_name]) if role == "planner" else ("openai:test", ["openai:test"])
+                    )),
+                    patch.object(manager, "get_or_build_adapter", side_effect=lambda name: (
+                        adapter if name == adapter.model_name else renderer
+                    )),
+                    patch.object(planner.memory_manager, "self_context", AsyncMock(return_value="")),
+                    patch.object(tools, "execute_tool", execute),
+                    patch.object(tools, "voice_was_sent_this_round", side_effect=lambda: any(
+                        call.args[0] == "send_voice" for call in execute.await_args_list
+                    )),
+                ):
+                    reply = await manager.run_turn(
+                        [models.Message("user", "发段语音，再补一句")],
+                        session_id="group_7", required_tool="send_voice",
+                    )
+
+                initial, forced, final = requests
+                self.assertEqual(initial["tool_choice"], {"type": "auto"})
+                self.assertEqual(initial["output_config"]["format"]["type"], "json_schema")
+                self.assertEqual(forced["tool_choice"], {"type": "tool", "name": "send_voice"})
+                self.assertNotIn("output_config", forced)
+                self.assertNotIn("tools", final)
+                self.assertNotIn("tool_choice", final)
+                self.assertEqual(final["output_config"], initial["output_config"])
+                result_ids = [block["tool_use_id"] for message in final["messages"] for block in message["content"]
+                              if block["type"] == "tool_result"]
+                self.assertEqual(result_ids, ["toolu_search_web", "toolu_send_voice"] if reads_first
+                                 else ["toolu_send_voice"])
+                self.assertEqual([call.args[0] for call in execute.await_args_list],
+                                 ["search_web", "send_voice"] if reads_first else ["send_voice"])
+                self.assertEqual(reply.agent_run.planning_result, handoff["content"])
+                self.assertEqual(reply, "也祝你今天顺利")
+
+    async def test_identity_verification_excludes_planner_output_config(self):
+        adapter = self.adapter()
+        schema = {"type": "object", "properties": {"action": {"type": "string"}}}
+        client, kwargs, *_ = adapter.prepare_request(
+            [models.Message("user", "plan")], {OUTPUT_SCHEMA_EXTRA_KEY: schema}, tools_enabled=True,
+        )
+        kwargs[OUTPUT_SCHEMA_EXTRA_KEY] = schema
+        requests = []
+
+        def endpoint(request):
+            requests.append(json.loads(request.content))
+            return self.text_response({"person_id": None, "evidence_ids": []})
+
+        review = SimpleNamespace(
+            memory_path="stub", session_id="group_1", remaining=lambda: 20,
+            user_question="测试", context_questions=[],
+            step=AsyncMock(),
+        )
+        async def step(backend, client, request):
+            return await backend._create_completion(client, request)
+
+        review.step.side_effect = step
+        item = {"kind": "messages", "role": "user", "content": "测试", "sender_id": 12345, "id": "h:0:messages:1"}
+        with (
+            self.anthropic_transport(endpoint),
+            patch.object(identity_guard, "HistorySearch") as history,
+            patch.object(identity_guard, "_accounts", return_value=({"12345": "test"}, {})),
+        ):
+            history.return_value.read = AsyncMock(return_value={"status": "ok", "items": [item]})
+            await identity_guard.verify_identity(review, "draft", adapter, client, kwargs, refs=[item["id"]])
+
+        sent = review.step.await_args.args[2]
+        payload, = requests
+        for key in ("output_config", OUTPUT_SCHEMA_EXTRA_KEY, "tools", "tool_choice"):
+            self.assertNotIn(key, sent)
+            self.assertNotIn(key, payload)
+        self.assertEqual(payload["max_tokens"], 500)
+        self.assertIn("身份核验器", payload["system"])
+        self.assertIn("output_config", kwargs)
 
     def test_anthropic_endpoint_defaults_and_prefix_variants(self):
         self.assertEqual(models.config.anthropic_base_url, "https://api.anthropic.com")
