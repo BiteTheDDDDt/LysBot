@@ -3,7 +3,7 @@
 所有模型通过 spec 字符串引用，格式 `provider:model_id`，例如
 `nvidia:moonshotai/kimi-k2.5`。Adapter 按 spec 懒建并缓存。
 
-业务调用 `model_manager.chat(messages, role="judge", caller="...", session_id="...")`，
+业务调用 `model_manager.chat(messages, role="planner", caller="...", session_id="...")`，
 路由由 `roles.resolve_role(role)` 决定主+回退链。
 """
 from typing import List, Optional, Dict
@@ -587,6 +587,19 @@ class ModelManager:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self._vision_pending.clear()
+
+    async def close_clients(self) -> None:
+        """Release cached transports after all model consumers have stopped."""
+        adapters = list(self._adapters.items())
+        self._adapters.clear()
+        for spec, adapter in adapters:
+            close = getattr(getattr(adapter, "client", None), "close", None)
+            if close is not None:
+                try:
+                    await close()
+                except Exception as error:
+                    general_logger.warning(f"[shutdown] 关闭模型客户端 {spec} 失败: {type(error).__name__}")
 
     async def _analyze_image_for_meme_uncached(
         self,

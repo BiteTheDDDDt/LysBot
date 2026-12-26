@@ -27,13 +27,8 @@ if _role_errors:
     raise RuntimeError(_msg)
 _gl.bind(category="llm").info("[startup] Role 路由配置校验通过")
 
-from .chat import *
-from .commands import *
-from .events import *
-from .briefing import *
-from .news_broadcast import *
-from .idle_memes import *
-from . import reflections as _reflections
+# Import in registration order without exporting each plugin's incidental imports.
+from . import chat, commands, events, briefing, news_broadcast, idle_memes, reflections  # noqa: F401
 
 
 # ---- 资源清理：关闭 db / OpenAI 客户端，缓解 Ctrl+C 关停卡死 ----
@@ -45,8 +40,7 @@ _driver = _nb.get_driver()
 @_driver.on_startup
 async def _llm_chat_start_background_workers():
     from src.onebot_accounts import accounts
-    from .chat import pause_group_replies
-    accounts.on_group_muted = pause_group_replies
+    accounts.on_group_muted = chat.pause_group_replies
     from .model_identity import refresh_proxy_model_identity
     await refresh_proxy_model_identity()
     from .memory import memory_manager
@@ -59,64 +53,39 @@ async def _llm_chat_start_background_workers():
 
 @_driver.on_shutdown
 async def _llm_chat_cleanup():
-    log = _gl.bind(category="llm")
-    from . import conversation, health
-    from .chat import close_chat_tasks, close_incoming_tasks
+    from . import conversation, health, usage_db
+    from .llm_logger import drain_usage_tasks
+    from .memes import meme_manager
+    from .memory import memory_manager
+    from .models import model_manager
     from .multimodal import close_downloads
     from .proactive import proactive_manager
-    await health.close()
-    for group_id in list(proactive_manager._wait_tasks):
-        proactive_manager.cancel_wait(group_id)
-    await close_chat_tasks()
-    await close_incoming_tasks()
-    await conversation.close()
-    await close_downloads()
-    from .models import model_manager
-    await model_manager.close_pending()
-    # 1. 关 aiosqlite 连接（它内部跑非守护线程，不关进程退不了）
-    try:
-        from .memory import memory_manager
-        await memory_manager.close()
-        log.info("[shutdown] 记忆后台任务和 aiosqlite 连接已关闭")
-    except Exception as e:
-        log.warning(f"[shutdown] 关 db 失败: {e}")
 
-    # 2. 关所有缓存的 AsyncOpenAI / httpx 客户端
-    try:
-        from .models import model_manager
-        for spec, adapter in list(model_manager._adapters.items()):
-            client = getattr(adapter, "client", None)
-            if client is not None and hasattr(client, "close"):
-                try:
-                    await client.close()
-                except Exception as ce:
-                    log.warning(f"[shutdown] 关 client {spec} 失败: {ce}")
-        log.info(f"[shutdown] 已关闭 {len(model_manager._adapters)} 个 adapter client")
-    except Exception as e:
-        log.warning(f"[shutdown] 关 adapters 失败: {e}")
+    # Stop producers before their consumers. Keep the clients available to
+    # memory workers, then flush accounting before closing its database.
+    for name, close in (
+        ("health", health.close),
+        ("proactive", proactive_manager.close_waits),
+        ("chat", chat.close_chat_tasks),
+        ("incoming", chat.close_incoming_tasks),
+        ("conversation", conversation.close),
+        ("downloads", close_downloads),
+        ("vision", model_manager.close_pending),
+        ("memory", memory_manager.close),
+        ("models", model_manager.close_clients),
+        ("usage", drain_usage_tasks),
+        ("usage_db", usage_db.close_db),
+        ("memes", meme_manager.close),
+    ):
+        try:
+            await close()
+        except Exception as error:
+            _gl.bind(category="llm").warning(f"[shutdown] 关闭 {name} 失败: {type(error).__name__}")
 
-    from .llm_logger import drain_usage_tasks
-    await drain_usage_tasks()
-
-    # 3. 关 usage_db 的 aiosqlite 连接
-    try:
-        from .usage_db import close_db as _close_usage_db
-        await _close_usage_db()
-        log.info("[shutdown] usage_db 连接已关闭")
-    except Exception as e:
-        log.warning(f"[shutdown] 关 usage_db 失败: {e}")
-
-    # 4. 关 memes db
-    try:
-        from .memes import meme_manager
-        await meme_manager.close()
-        log.info("[shutdown] memes db 连接已关闭")
-    except Exception as e:
-        log.warning(f"[shutdown] 关 memes db 失败: {e}")
 
 __plugin_meta__ = PluginMetadata(
     name="LysBot",
     description="有记忆、能检索历史的磷叶石群友",
-    usage="直接发送消息即可与AI对话，群聊需要触发词或@机器人",
+    usage="私聊可直接发送消息，群里可 @、引用或接着聊。管理员可发 /help 查看命令。",
     config=Config,
 )

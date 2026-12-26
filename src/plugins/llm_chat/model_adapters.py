@@ -307,7 +307,7 @@ class ClaudeAdapter(ModelAdapter):
     ):
         super().__init__(model_name)
         self.api_key = api_key
-        self.base_url = base_url.rstrip("/") if base_url else ""
+        self.base_url = (base_url or "").rstrip("/").removesuffix("/v1")
         self.model_id = model_id
         self.proxy_url = proxy_url
 

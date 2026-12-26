@@ -1,7 +1,7 @@
 import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import nonebot
 
@@ -151,6 +151,32 @@ class ModelRoutingTests(unittest.TestCase):
 
 
 class RoutingExecutionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shutdown_releases_all_clients_even_if_one_close_fails(self):
+        manager = models.ModelManager()
+        first, last = AsyncMock(side_effect=RuntimeError()), AsyncMock()
+        adapters = {
+            "one": SimpleNamespace(client=SimpleNamespace(close=first)),
+            "native": SimpleNamespace(),
+            "two": SimpleNamespace(client=SimpleNamespace(close=last)),
+        }
+        with patch.object(manager, "_adapters", adapters):
+            await manager.close_clients()
+            await manager.close_clients()
+            self.assertFalse(manager._adapters)
+        first.assert_awaited_once()
+        last.assert_awaited_once()
+
+    async def test_anthropic_messages_path_accepts_versioned_and_unversioned_roots(self):
+        for suffix in ("", "/", "/v1", "/v1/"):
+            with self.subTest(suffix=suffix), patch("httpx.AsyncClient") as client:
+                response = Mock()
+                response.json.return_value = {"content": [{"text": "ok"}]}
+                post = client.return_value.__aenter__.return_value.post
+                post.return_value = response
+                adapter = models.ClaudeAdapter("test", "test", "https://example.test/ai" + suffix, "demo")
+                await adapter.chat([models.Message("user", "你好")])
+                self.assertEqual(post.await_args.args[0], "https://example.test/ai/v1/messages")
+
     async def test_retry_same_model_after_other_candidate_and_stop_at_first_success(self):
         for role, first, second in (
             ('chat', 'openai:a', 'openai:b'),
