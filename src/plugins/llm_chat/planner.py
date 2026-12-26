@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Optional
 
 from src.onebot_accounts import group_bot_ids
+from src.qq_official import qq_official_channel_enabled
 
 from nonebot import logger
 
@@ -472,6 +473,8 @@ def _normalize_decision(data: Optional[dict], default_action: str) -> PlannerDec
     raw_action = _coerce_str(data, "action", default_action).lower()
     legacy_meme_action = raw_action == "meme"
     action = "reply" if legacy_meme_action else raw_action
+    if action == "poke" and qq_official_channel_enabled():
+        action = default_action if default_action in CHAT_ACTIONS else "reply"
     if action not in (*CHAT_ACTIONS, "poke"):
         action = default_action
 
@@ -550,6 +553,14 @@ async def plan_repeat(*, group_id: int, text: str, recent_context: str) -> Plann
     return decision
 
 
+def _available_planner_actions(*, group_id, idle):
+    if idle:
+        return ("silent", "reply")
+    if group_id and not qq_official_channel_enabled():
+        return CHAT_ACTIONS + ("poke",)
+    return CHAT_ACTIONS
+
+
 async def plan_chat_action(
     *,
     session_id: str,
@@ -577,9 +588,7 @@ async def plan_chat_action(
     """Choose an interaction from the actions available for this trigger."""
     idle = trigger_kind == "idle"
     proactive = mode == "proactive"
-    actions = CHAT_ACTIONS + ("poke",) if group_id else CHAT_ACTIONS
-    if idle:
-        actions = ("silent", "reply")
+    actions = _available_planner_actions(group_id=group_id, idle=idle)
     if proactive or idle:
         default_action = "silent"
 
@@ -671,8 +680,9 @@ async def plan_chat_action(
                 "只凭眼前对话接个梗或表达情绪，单条纯文字可直接交给 chat 时填 route=chat。"
                 "有问题要答、事实要查、任务要做或拿不准时省略，留给执行规划。",
                 "可按人读 QQ 头像。接梗或表达情绪优先贴切的 meme，可单发，topic 选自 " + "、".join(sorted(ALLOWED_TOPICS)),
-                "poke 可单独或配合 parts。poke_target_id 填 QQ 号或 sender，主动模式只用 sender。被戳自由回应或旁听。",
             ))
+            if "poke" in actions:
+                rules.append("poke 可单独或配合 parts。poke_target_id 填 QQ 号或 sender，主动模式只用 sender。被戳自由回应或旁听。")
             types.append("meme")
         part = {"type": "|".join(types)}
         if group_id:
@@ -823,6 +833,9 @@ async def plan_chat_action(
 async def execute_planned_side_effect(decision: Optional[PlannerDecision]) -> str:
     """Execute safe side effects selected by planner before final generation."""
     if not decision:
+        return ""
+
+    if decision.action == "poke" and qq_official_channel_enabled():
         return ""
 
     if decision.action == "poke":

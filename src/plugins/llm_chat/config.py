@@ -17,6 +17,8 @@ class Config(BaseModel):
     )
     enable_model_card: bool = False
     enable_reflections: bool = False  # 同一人设跨群参考梦的片段，需部署者明确开启
+    qq_official_channel: bool = False
+    qq_official_allow_virtual_ids: bool = False
 
     # API密钥
     deepseek_api_key: str = ""

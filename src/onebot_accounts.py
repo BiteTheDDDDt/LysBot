@@ -16,6 +16,10 @@ from nonebot.message import event_preprocessor
 
 from .group_speech import GroupSpeech
 from .onebot_receipts import has_message_receipt, is_definite_send_failure
+from .qq_official import (
+    qq_official_channel_enabled,
+    qq_official_virtual_ids_allowed,
+)
 
 
 _event_group = ContextVar("onebot_event_group", default=None)
@@ -235,6 +239,8 @@ class Accounts:
             if time.monotonic() < self._speech_refresh.get(key, 0):
                 return
             previous = self.speech.get(key)
+            official_channel = qq_official_channel_enabled()
+            virtual_ids_allowed = qq_official_virtual_ids_allowed()
 
             async def read(action, **params):
                 try:
@@ -245,9 +251,16 @@ class Accounts:
                     logger.warning(f"群发言状态刷新失败: {type(exc).__name__}")
                 return {}
 
-            member, info = await asyncio.gather(
-                read(bot.get_group_member_info, user_id=int(bot.self_id)), read(bot.get_group_info),
-            )
+            if official_channel:
+                info = await read(bot.get_group_info)
+                member = (
+                    await read(bot.get_group_member_info, user_id=int(bot.self_id))
+                    if virtual_ids_allowed else {}
+                )
+            else:
+                member, info = await asyncio.gather(
+                    read(bot.get_group_member_info, user_id=int(bot.self_id)), read(bot.get_group_info),
+                )
             if not self.can_serve(bot, group) or self.speech.get(key) is not previous:
                 return  # A newer notice or another connection won the race.
             if str(member.get("user_id")) != bot.self_id:
@@ -255,7 +268,11 @@ class Accounts:
             now = int(time.time())
             state = (previous or GroupSpeech()).reconcile(member, info, now)
             self._set_speech(bot.self_id, group, state)
-            self._speech_refresh[key] = float("inf") if member and info else time.monotonic() + 60
+            if official_channel:
+                needs_retry = not info or (virtual_ids_allowed and not member)
+                self._speech_refresh[key] = time.monotonic() + 300 if needs_retry else float("inf")
+            else:
+                self._speech_refresh[key] = float("inf") if member and info else time.monotonic() + 60
 
     async def observe(self, bots, now):
         async with self._observe_lock:

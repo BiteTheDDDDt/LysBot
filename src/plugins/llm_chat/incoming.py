@@ -1,6 +1,6 @@
 """Normalize OneBot messages, mentions, quotes and forwards within bounded budgets.
 
-Owns only parsing and the mention cache; no handlers, model calls or memory writes.
+Normalizes messages for handlers and uses bounded local quote and mention caches.
 """
 import asyncio
 import json
@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from src.onebot_accounts import group_bot_ids
+from src.qq_official import qq_official_channel_enabled
+from src.qq_official_cache import find_message, find_sender, remember_message
 
 from nonebot import logger
 from nonebot.adapters.onebot.v11 import Bot, Message, MessageEvent
@@ -128,6 +130,7 @@ def _image_url_from_data(data: dict) -> Optional[str]:
 
 # Names are scoped to the bot and group: a member can use different cards in different groups.
 _mention_names: OrderedDict[tuple, tuple[float, str]] = OrderedDict()
+UNKNOWN_OFFICIAL_REPLY_AUTHOR = "未知（QQ 官方未提供）"
 
 
 def _remember_sender(sender: Any, budget: _ExpansionBudget, *, cache: bool = False) -> None:
@@ -210,6 +213,65 @@ async def _render_current_text(bot: Bot, event: MessageEvent, budget: _Expansion
 
 def _message_bot_ids(context):
     return group_bot_ids(context.self_id) if getattr(context, "group_id", None) else (str(context.self_id),)
+
+
+def _message_cache_scope(event):
+    group_id = getattr(event, "group_id", None)
+    if group_id is not None:
+        return "group", str(group_id)
+    return "private", str(getattr(event, "user_id", ""))
+
+
+def _event_message_indexes(event) -> list[str]:
+    values = []
+    direct = object_value(event, "msg_idx", "") or object_value(event, "message_idx", "")
+    if direct:
+        values.append(str(direct))
+    scene = object_value(event, "message_scene", None)
+    for item in object_value(scene, "ext", []) or []:
+        if isinstance(item, str) and item.startswith("msg_idx="):
+            values.append(item.partition("=")[2])
+    return list(dict.fromkeys(value for value in values if value))
+
+
+async def _cache_incoming_message(event: MessageEvent, excerpt: str) -> None:
+    if not qq_official_channel_enabled():
+        return
+    message_id = object_value(event, "message_id", None)
+    if message_id is None:
+        return
+    scope_type, scope_id = _message_cache_scope(event)
+    sender = object_value(event, "sender", {}) or {}
+    sender_id = str(object_value(sender, "user_id", "") or getattr(event, "user_id", ""))
+    sender_name = format_sender_name(
+        str(object_value(sender, "card", "") or object_value(sender, "nickname", "") or "")
+    )
+    avatar_url = str(
+        object_value(sender, "avatar", "") or object_value(event, "avatar", "") or ""
+    )
+    message = {
+        "message_id": str(message_id),
+        "sender_id": sender_id,
+        "sender_name": sender_name,
+        "excerpt": str(excerpt or "")[:500],
+        "is_bot": sender_id in _message_bot_ids(event),
+        "avatar_url": avatar_url,
+    }
+    lookups = [("message_id", message["message_id"])]
+    lookups.extend(("msg_idx", value) for value in _event_message_indexes(event))
+    lookups.append(("sender", sender_id))
+    await remember_message(scope_type, scope_id, lookups, message)
+
+
+async def cached_qq_sender(group_id, user_id) -> Optional[dict[str, Any]]:
+    return await find_sender(group_id, user_id)
+
+
+async def cached_qq_avatar_url(group_id, user_id) -> Optional[str]:
+    row = await cached_qq_sender(group_id, user_id)
+    if row and row.get("avatar_url", "").startswith("https://"):
+        return row["avatar_url"]
+    return None
 
 
 def user_link_text(event, text: str) -> str:
@@ -515,23 +577,58 @@ async def _resolve_reply_context(
     budget: _ExpansionBudget,
 ) -> tuple[Optional[str], list[str | None], Any]:
     reply_info = getattr(event, "reply", None)
-    reply_id = None
-
-    if reply_info is None:
-        for source in (
-            getattr(event, "original_message", None),
-            getattr(event, "message", None),
-        ):
-            for segment in as_segment_list(source):
-                seg_type, data = segment_type_and_data(segment)
-                if seg_type == "reply":
-                    reply_id = data.get("id")
-                    break
-            if reply_id:
+    reply_data = {}
+    for source in (
+        getattr(event, "original_message", None),
+        getattr(event, "message", None),
+    ):
+        for segment in as_segment_list(source):
+            seg_type, data = segment_type_and_data(segment)
+            if seg_type == "reply":
+                reply_data = data
                 break
+        if reply_data:
+            break
 
-        if not reply_id:
-            return None, [], None
+    reply_id = str(reply_data.get("id") or object_value(reply_info, "message_id", "") or "")
+    msg_idx = str(reply_data.get("msg_idx") or "")
+    has_reply_segment = bool(reply_data)
+    official_channel = qq_official_channel_enabled()
+
+    if reply_info is None and not has_reply_segment:
+        return None, [], None
+
+    scope_type, scope_id = _message_cache_scope(event)
+    cached = None
+    if official_channel and (msg_idx or reply_id):
+        cached = await find_message(scope_type, scope_id, msg_idx=msg_idx, message_id=reply_id)
+    if cached is not None and (msg_idx or official_channel or reply_info is None):
+        reply_info = {
+            "message_id": cached["message_id"],
+            "msg_idx": msg_idx,
+            "sender": {
+                "user_id": cached["sender_id"],
+                "card": cached["sender_name"],
+                "nickname": cached["sender_name"],
+            },
+            "message": cached["excerpt"],
+            "is_bot": cached["is_bot"],
+            "avatar": cached["avatar_url"],
+        }
+    elif (official_channel or msg_idx) and not object_value(reply_info, "sender", None):
+        attached_content = reply_data.get("content")
+        if attached_content is None:
+            attached_content = object_value(reply_info, "message", None)
+        if attached_content is None:
+            attached_content = "[引用正文未随事件提供]"
+        reply_info = {
+            "message_id": reply_id,
+            "msg_idx": msg_idx,
+            "sender": {"nickname": UNKNOWN_OFFICIAL_REPLY_AUTHOR},
+            "message": attached_content,
+            "author_unknown": True,
+        }
+    elif reply_info is None and (reply_id.isdecimal() or (reply_id.startswith("-") and reply_id[1:].isdecimal())):
         try:
             reply_info = await _call_message_api(
                 bot,
@@ -545,13 +642,19 @@ async def _resolve_reply_context(
             logger.debug(f"[message_expand] get_msg 失败 id={reply_id}: {exc}")
             budget.unavailable_images = True
             return "[引用回复]\n原消息：[无法读取，可能已撤回]", [], {"message_id": reply_id}
+    elif reply_info is None:
+        return None, [], None
 
     sender = object_value(reply_info, "sender", {}) or {}
     _remember_sender(sender, budget)
     replied_user_id = object_value(sender, "user_id", "")
-    if replied_user_id and str(replied_user_id) in _message_bot_ids(event):
+    if (replied_user_id and str(replied_user_id) in _message_bot_ids(event)) or object_value(reply_info, "is_bot", False):
         event.to_me = True
-    name = _sender_label(sender, event)
+    name = (
+        UNKNOWN_OFFICIAL_REPLY_AUTHOR
+        if object_value(reply_info, "author_unknown", False)
+        else _sender_label(sender, event)
+    )
     quoted, image_urls = await _render_message_value(
         bot,
         await _quoted_message(reply_info, budget, reply_id),
@@ -671,6 +774,7 @@ async def resolve_incoming_message(
         faces=await get_faces_from_message(event),
         reply_info=reply_info,
     )
+    await _cache_incoming_message(event, plain_text)
     try:
         setattr(event, "_llm_resolved_incoming_message", result)
     except Exception as exc:
@@ -724,9 +828,10 @@ FACE_EMOJI_MAP = {
 async def get_faces_from_message(event: MessageEvent) -> list[str]:
     """从消息中提取QQ内置表情"""
     faces = []
-    for seg in event.message:
-        if seg.type == "face":
-            emoji_id = seg.data.get("id") or seg.data.get("emoji_id")
+    for segment in as_segment_list(event.message):
+        seg_type, data = segment_type_and_data(segment)
+        if seg_type == "face":
+            emoji_id = str(data.get("id") or data.get("emoji_id") or "")
             face_name = FACE_EMOJI_MAP.get(emoji_id, f"表情{emoji_id}")
             faces.append(face_name)
     return faces

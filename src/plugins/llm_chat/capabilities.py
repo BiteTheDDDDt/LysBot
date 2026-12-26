@@ -427,6 +427,9 @@ def bind_handlers(namespace):
 
 
 def capability_available(name):
+    if name == "send_poke":
+        from src.qq_official import qq_official_channel_enabled
+        return not qq_official_channel_enabled()
     if name in {"search_community", "read_community"}:
         from .community import platforms
         return bool(platforms())

@@ -129,6 +129,26 @@ class TaskOwnershipTests(unittest.IsolatedAsyncioTestCase):
         bot.call_api.assert_awaited_once_with("_get_group_notice", group_id=7)
         self.assertEqual((await read("group", group_id=8))["status"], "invalid_arguments")
 
+    async def test_member_list_from_gensokyo_seen_cache_is_labeled(self):
+        from src.plugins.llm_chat.model_types import current_session_id
+
+        bot = SimpleNamespace(
+            self_id=999,
+            get_group_member_list=AsyncMock(return_value=[{
+                "group_id": 7, "user_id": 42, "nickname": "未知", "card": "未知",
+                "role": "member", "source": "local_seen_cache",
+            }]),
+        )
+        token = current_session_id.set("group_7")
+        tools.set_poke_context(7, 42, bot)
+        try:
+            result = json.loads(await tools.get_group_facts("members"))
+        finally:
+            tools.clear_poke_context()
+            current_session_id.reset(token)
+        self.assertEqual(result["items"][0]["read_state"], "cached")
+        self.assertIn("本地已见成员缓存（非全群实时名单）", result["items"][0]["excerpt"])
+
     async def test_group_facts_use_actual_group_and_preserve_displayed_model_suffix(self):
         from src.plugins.llm_chat.model_types import current_session_id
 

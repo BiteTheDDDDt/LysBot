@@ -905,6 +905,9 @@ def turn_tools(
 
 async def send_poke(target_id: str, reason: str = "") -> str:
     """One attempt per target in the current turn, including direct callers."""
+    from src.qq_official import qq_official_channel_enabled
+    if qq_official_channel_enabled():
+        return "戳一戳不可用：QQ 官方渠道不支持此 OneBot 动作"
     context = _poke_context.get()
     if not context:
         return "戳一戳失败：无法获取机器人实例"
@@ -1020,8 +1023,9 @@ def _group_context():
 
 
 async def _attach_qq_avatar(item, group_id, target, describe):
-    from .qq_avatar import fetch_qq_avatar
+    from .qq_avatar import fetch_qq_avatar, fetch_qq_avatar_url
     from .retrieval import failure
+    from src.qq_official import qq_official_channel_enabled
 
     is_group = target is None
     label = f"{item['group_name']} 的群头像" if is_group else f"{item['display_name']} (QQ:{target}) 的头像"
@@ -1029,8 +1033,20 @@ async def _attach_qq_avatar(item, group_id, target, describe):
     img_ctx = _image_context.get()
     if not img_ctx or img_ctx["group_id"] != group_id:
         return failure("missing_group_image_context")
+    avatar_url = None
+    if qq_official_channel_enabled() and target is not None:
+        from .incoming import cached_qq_avatar_url
+        avatar_url = await cached_qq_avatar_url(group_id, target)
+        if not avatar_url:
+            img_ctx["missing_reference_images"] = True
+            return failure("qq_avatar_unavailable", retryable=False)
     async with httpx.AsyncClient(timeout=5) as client:
-        avatar = await fetch_qq_avatar(client, group_id if is_group else target, size=640, group=is_group)
+        if avatar_url:
+            avatar = await fetch_qq_avatar_url(client, avatar_url, size=640)
+        elif qq_official_channel_enabled():
+            avatar = None
+        else:
+            avatar = await fetch_qq_avatar(client, group_id if is_group else target, size=640, group=is_group)
     ensure_current_session()
     if not avatar:
         img_ctx["missing_reference_images"] = True
@@ -1058,7 +1074,7 @@ def _register_group_members(group_id, items):
     addressing = getattr(run.reply_policy, "addressing", None)
     if addressing is not None:
         for item in items:
-            if not item["is_bot"]:
+            if not item["is_bot"] and item["read_state"] == "live":
                 addressing.add_verified_member(int(item["user_id"]), item["card"], item["nickname"])
 
 
@@ -1068,6 +1084,7 @@ async def get_group_facts(scope: str, user_id: str = "", describe: bool = False,
     """Read current QQ member facts in the real turn's group."""
     from datetime import datetime
     from .retrieval import failure
+    from src.qq_official import qq_official_channel_enabled
 
     context = _group_context()
     if not context:
@@ -1083,6 +1100,39 @@ async def get_group_facts(scope: str, user_id: str = "", describe: bool = False,
             or (scope != "members" and (query or role))
             or (scope not in {"members", "notices"} and (offset or limit != 15))):
         return json.dumps(failure("invalid_group_facts_query", invalid=True))
+    member_query = (scope in {"member", "avatar"} and type(user_id) in (str, int)
+                    and str(user_id).isascii() and str(user_id).isdecimal()
+                    and len(str(user_id)) <= 20 and int(user_id) > 0)
+    if scope in {"member", "avatar"} and not member_query:
+        return json.dumps(failure("invalid_group_facts_query", invalid=True))
+    if scope == "bot" and user_id:
+        return json.dumps(failure("invalid_group_facts_query", invalid=True))
+    if qq_official_channel_enabled() and scope in {"avatar", "member", "bot"}:
+        from .incoming import cached_qq_sender
+        target = int(user_id) if scope in {"avatar", "member"} else self_id
+        cached = await cached_qq_sender(group_id, target)
+        if cached is None:
+            code = "qq_avatar_unavailable" if scope == "avatar" else "qq_official_member_cache_miss"
+            return json.dumps(failure(code), ensure_ascii=False)
+        if (scope == "avatar" or include_avatar or describe) and not cached.get("avatar_url"):
+            return json.dumps(failure("qq_avatar_unavailable"), ensure_ascii=False)
+        observed_at = datetime.now().isoformat(timespec="seconds")
+        row = {
+            "user_id": str(target), "group_id": str(group_id),
+            "nickname": cached.get("sender_name", ""), "card": cached.get("sender_name", ""),
+            "role": "unknown",
+        }
+        ensure_current_session()
+        item = member_item(row, scope, self_id, observed_at)
+        item["is_bot"] = bool(cached.get("is_bot"))
+        item["read_state"] = "cached"
+        item["excerpt"] += " · 本地已见消息缓存（非全群实时名单）"
+        items = [item]
+        if scope == "avatar" or include_avatar or describe:
+            error = await _attach_qq_avatar(items[0], group_id, target, describe)
+            if error:
+                return json.dumps(error, ensure_ascii=False)
+        return json.dumps({"status": "ok", "items": items, "observed_at": observed_at}, ensure_ascii=False)
     if scope in {"group", "members", "leadership", "bot_admin", "notices"} and not user_id:
         if scope == "group":
             result = await group_details(bot, group_id)
@@ -1099,9 +1149,6 @@ async def get_group_facts(scope: str, user_id: str = "", describe: bool = False,
             _register_group_members(group_id, result["items"])
         return json.dumps(result, ensure_ascii=False)
 
-    member_query = (scope in {"member", "avatar"} and type(user_id) in (str, int)
-                    and str(user_id).isascii() and str(user_id).isdecimal()
-                    and len(str(user_id)) <= 20 and int(user_id) > 0)
     if not member_query and not (scope == "bot" and not user_id):
         return json.dumps(failure("invalid_group_facts_query", invalid=True))
     target = int(user_id) if member_query else self_id
