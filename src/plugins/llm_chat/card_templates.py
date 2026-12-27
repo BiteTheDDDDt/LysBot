@@ -76,12 +76,17 @@ def journal_card(data, name):
     title = f"{name} 的旧随笔" if archived else f"{name} 的梦"
     accent = ACCENT_BLUE if archived else ACCENT_VIOLET
     choices = data.get("choices", [])
+    impressions = data.get("impressions", [])
+    if choices or impressions:
+        title = f"{name} 的近况"
     blocks = [
-        CardBlock(("梦  ·  " if choices else "") + stamp[5:16].replace("T", " "), [note], accent=accent)
+        CardBlock(("梦  ·  " if choices or impressions else "") + stamp[5:16].replace("T", " "), [note], accent=accent)
         for stamp, note in data["notes"]
     ]
+    if impressions:
+        blocks.insert(0, CardBlock("最近的印象", [f"{stamp[5:10]}  {view}" for stamp, view in impressions],
+                                   accent=ACCENT_BLUE))
     for choice in reversed(choices):
-        title = f"{name} 的近况"
         label = {"choose": "想做的事", "adjust": "换个做法", "release": "已经放下",
                  "adopt": "想留下的习惯", "retire": "改变了看法"}[choice["action"]]
         lines = [choice["direction"], choice["reason"]]

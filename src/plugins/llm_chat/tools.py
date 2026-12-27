@@ -146,6 +146,14 @@ def get_chat_tools(required_tool: Optional[str] = None):
             fields["target_id"]["description"] = "多位发言者，填目标 QQ 号"
         elif name == "search_web" and not agentic:
             function["parameters"]["properties"] = {"query": fields["query"]}
+        elif (name == "recall_history" and agentic and config.enable_reflections
+              and run and run.session_id.startswith("group_")
+              and getattr(run.reply_policy, "scene", None) != "jrrp"):
+            fields["sources"]["items"]["enum"].append("impressions")
+            function["description"] += (
+                "查自己对人或事的主观看法指定 sources=[\"impressions\"]，按人填 subject_ids。"
+                "问缘由可用 read_history 回读 supporting_source_ids。"
+            )
         elif name == "recall_history" and not agentic:
             function["description"] = "按关键词查当前会话，author_ids 查作者，sender_names 模糊查历史昵称，时间填 24h、7d 或 ISO 日期。"
             for key in ("mode", "subject_ids", "exact_phrase", "cursor", "group_by"):

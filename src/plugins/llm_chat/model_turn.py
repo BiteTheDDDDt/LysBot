@@ -196,10 +196,21 @@ def _social_history(background, *, handoff=False):
                             "\n".join(f"{m.role}: {unsolicited_view(m.content)[:400]}" for m in recent))]
 
 
-async def _render_social(manager, runner, instructions, background, request, *, model, caller, allow_fallback):
-    """Render a completed participation plan without a second planner or a tool catalog."""
+async def _own_context(runner, request):
+    from .impressions import involved_people
     from .memory import memory_manager
 
+    policy = runner.reply_policy
+    targets = getattr(getattr(policy, "addressing", None), "candidates", ())
+    return await memory_manager.self_context(
+        runner.session_id, live_only=not runner.memory_path or getattr(policy, "scene", "") == "jrrp",
+        query=request.content if request else "", people=involved_people(targets, runner.requester_id),
+        runner=runner,
+    )
+
+
+async def _render_social(manager, runner, instructions, background, request, *, model, caller, allow_fallback):
+    """Render a completed participation plan without a second planner or a tool catalog."""
     policy = runner.reply_policy
     plan = policy.social_reply
     runner.response_mode = "social"
@@ -210,7 +221,7 @@ async def _render_social(manager, runner, instructions, background, request, *, 
     prompts = list(instructions)
     if policy.addressing and policy.addressing.audience:
         prompts.append(Message("system", policy.addressing.rendering_hint()))
-    own = await memory_manager.self_context(runner.session_id, live_only=not runner.memory_path, query=request.content)
+    own = await _own_context(runner, request)
     if own:
         prompts.append(Message("user", own, is_reference=True, context_section="self"))
     prompts.extend(_social_history(background))
@@ -297,13 +308,10 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         planning_messages.append(Message("system", intent))
     if addressing is not None:
         planning_messages.append(Message(role="system", content=addressing.system_hint()))
-    from .memory import memory_manager
     # A fresh personal reading has its own source material. Preserve the live account state,
     # but don't seed either model with the bot's old remarks or an unrelated conversation.
     standalone = policy is not None and policy.scene == "jrrp"
-    own = await memory_manager.self_context(
-        session_id, live_only=standalone or not runner.memory_path, query=request.content if request else "",
-    ) if session_id else ""
+    own = await _own_context(runner, request) if session_id else ""
     self_context = [Message("user", own, is_reference=True, context_section="self")] if own else []
     planning_messages.extend(self_context)
     if timeline:

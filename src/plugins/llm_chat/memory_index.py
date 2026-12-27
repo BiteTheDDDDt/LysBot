@@ -25,7 +25,10 @@ from .logging_setup import memory_logger as log
 CHUNK_VERSION = "windows-v1-8-800-2-128"
 BLOCK_SIZE = 128
 EMBEDDING_BATCH_SIZE = 10
-SOURCE_TABLES = {"messages": "messages_detail", "summaries": "summaries", "important_info": "important_info"}
+SOURCE_TABLES = {
+    "messages": "messages_detail", "summaries": "summaries", "important_info": "important_info",
+    "impressions": "impressions",
+}
 MAX_ATTEMPTS = 8
 FTS_CURSOR = "memory_fts_before"
 FTS_SCHEMA = "CREATE VIRTUAL TABLE memory_fts USING fts5(text, names, session_id UNINDEXED)"
@@ -97,6 +100,9 @@ SCHEMA = [
 
 
 async def install_schema(db) -> None:
+    from .impressions import install_impressions
+
+    await install_impressions(db)
     for sql in SCHEMA:
         await db.execute(sql)
     for table in ("summaries", "important_info"):
@@ -215,10 +221,13 @@ async def embed(texts: list[str], settings: dict, *, query=False) -> list[bytes]
 
 @contextmanager
 def connect(path: Path, *, vectors=False, deadline=None, operation="memory_index"):
+    from .impressions import current_persona
+
     started = time.monotonic()
     db = sqlite3.connect(path, timeout=5)
     try:
         db.create_function("memory_digest", 1, digest, deterministic=True)
+        db.create_function("impression_persona", 0, current_persona)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA busy_timeout=5000")
         db.execute("PRAGMA synchronous=NORMAL")
@@ -489,6 +498,11 @@ class MemoryIndex:
                         metadata.setdefault("provenance", "legacy_unlinked")
                         if job["kind"] == "important_info":
                             metadata.update(subjects=[str(row["user_id"])], info_type=row["info_type"])
+                        elif job["kind"] == "impressions":
+                            if row["subject_id"] is not None:
+                                metadata["subjects"] = [str(row["subject_id"])]
+                            if row["supersedes"] is not None:
+                                metadata["supersedes"] = [row["supersedes"]]
                         for start in range(0, len(row["content"]), 800):
                             items.append(
                                 {
@@ -570,8 +584,8 @@ class MemoryIndex:
                         )
                     for source_id in item["metadata"].get("supersedes", []):
                         db.execute(
-                            "INSERT OR IGNORE INTO memory_links VALUES(?,'important_info',?,'supersedes')",
-                            (item_id, int(source_id)),
+                            "INSERT OR IGNORE INTO memory_links VALUES(?,?,?,'supersedes')",
+                            (item_id, job["kind"], int(source_id)),
                         )
                 for prior in old.values():
                     if fts:

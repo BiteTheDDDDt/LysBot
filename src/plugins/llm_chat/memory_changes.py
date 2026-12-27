@@ -15,7 +15,13 @@ def active_sql(kind, alias=None):
     if kind == "messages":
         return "1"
     table = alias or kind
-    return f"COALESCE(json_extract({table}.provenance_json,'$.memory_state'),'active')='active'"
+    active = f"COALESCE(json_extract({table}.provenance_json,'$.memory_state'),'active')='active'"
+    if kind == "impressions":
+        return f"""({active} AND {table}.persona=impression_persona()
+            AND {table}.session_id GLOB 'group_[0-9]*'
+            AND COALESCE(json_extract({table}.provenance_json,'$.generation'),0)=COALESCE(
+                (SELECT CAST(value AS INTEGER) FROM kv_meta WHERE key='memory_generation:'||{table}.session_id),0))"""
+    return active
 
 
 def supported_sql(kind):
@@ -93,6 +99,14 @@ def _invalidate(db, sid, *facts):
     # Neither requeue old jobs nor change the backoff of independent work.
     owners = {fact["user_id"] for fact in facts}
     affected = {mid for fact in facts for mid in json.loads(fact["provenance_json"]).get("source_ids", [])}
+    if affected:
+        # A correction can change attribution without touching the text of the original.
+        db.execute("""
+            UPDATE impressions SET provenance_json=json_set(provenance_json,'$.memory_state','stale')
+            WHERE session_id=? AND EXISTS (
+                SELECT 1 FROM json_each(provenance_json,'$.source_ids')
+                WHERE value IN (SELECT value FROM json_each(?)))
+        """, (sid, encode(sorted(affected))))
     jobs = db.execute(
         "SELECT id,user_id,messages_json FROM important_info_jobs WHERE session_id=? AND dead_letter_at IS NULL", (sid,)
     )
@@ -251,6 +265,15 @@ def inspect(path, sid, *, owner_id=None, run_id=None):
             if not row:
                 raise ValueError("answer_record_unavailable")
             state = json.loads(row[0])
+
+            def visible(ref):
+                if not ref.startswith(f"h:{gen}:impressions:"):
+                    return True
+                return db.execute(
+                    f"SELECT 1 FROM impressions WHERE session_id=? AND id=? AND {supported_sql('impressions')}",
+                    (sid, ref.rpartition(":")[2]),
+                ).fetchone() is not None
+
             # A turn can have no research sources and still have a delivery record.
             requests = db.execute(
                 """SELECT id,sender_id,timestamp,interaction_json FROM messages_detail
@@ -266,7 +289,8 @@ def inspect(path, sid, *, owner_id=None, run_id=None):
                      "timestamp": r["timestamp"], "interaction": json.loads(r["interaction_json"])}
                     for r in requests
                 ],
-                "injected_memories": state.get("injected_memories", []),
+                "injected_memories": [item for item in state.get("injected_memories", [])
+                                      if visible(item.get("id", ""))],
                 "retrieved_evidence": [
                     {
                         "id": key,
@@ -275,8 +299,10 @@ def inspect(path, sid, *, owner_id=None, run_id=None):
                         "read_state": value.get("read_state"),
                     }
                     for key, value in list(state.get("evidence", {}).items())[:10]
+                    if visible(key)
                 ],
-                "cited_evidence_ids": (state.get("final_answer") or {}).get("evidence_ids", []),
+                "cited_evidence_ids": [key for key in (state.get("final_answer") or {}).get("evidence_ids", [])
+                                       if visible(key)],
                 "note": "注入、检索与明确引用是不同记录；不能把进入上下文解释为确定的因果。检索依据最多展示10条短摘录，完整内容用 read_history。",
             }
         if owner_id is None:

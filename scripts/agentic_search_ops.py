@@ -59,6 +59,7 @@ def import_index(database, source):
         "messages": "session_id,role,name,sender_id,content,timestamp,is_thinking",
         "summaries": "session_id,content,created_at,provenance_json",
         "important_info": "session_id,user_id,info_type,content,created_at,provenance_json",
+        "impressions": "persona,session_id,scope,subject_id,subject,content,created_at,supersedes,provenance_json",
     }
     with connect(database, vectors=True) as db:
         db.execute("ATTACH DATABASE ? AS staged", (str(source.resolve()),))
@@ -73,13 +74,18 @@ def import_index(database, source):
             LEFT JOIN kv_meta k ON k.key='memory_generation:'||m.session_id
             WHERE m.generation<>COALESCE(CAST(k.value AS INTEGER),0)""")
         for kind, table in SOURCE_TABLES.items():
+            staged = f"staged.{table}"
+            if kind == "impressions" and not db.execute("PRAGMA staged.table_info(impressions)").fetchone():
+                # Older snapshots predate impressions. Rebuild these projections
+                # from the target without changing the attached snapshot.
+                staged = "(SELECT * FROM main.impressions WHERE 0)"
             columns = fields[kind].split(",")
             comparison = (
                 "(" + ",".join("p." + c for c in columns) + ") IS NOT (" + ",".join("s." + c for c in columns) + ")"
             )
             db.execute(
                 f"""INSERT OR IGNORE INTO rejected_items SELECT l.item_id FROM staged.memory_links l
-                LEFT JOIN {table} p ON p.id=l.source_id LEFT JOIN staged.{table} s ON s.id=l.source_id
+                LEFT JOIN {table} p ON p.id=l.source_id LEFT JOIN {staged} s ON s.id=l.source_id
                 WHERE l.source_kind=? AND l.relation='derived_from' AND (p.id IS NULL OR s.id IS NULL OR {comparison})""",
                 (kind,),
             )
@@ -87,7 +93,7 @@ def import_index(database, source):
             db.execute(
                 f"""INSERT INTO memory_index_jobs(session_id,kind,source_id,generation,priority)
                 SELECT DISTINCT p.session_id,?,{source_id},COALESCE(CAST(k.value AS INTEGER),0),0
-                FROM {table} p LEFT JOIN staged.{table} s ON s.id=p.id
+                FROM {table} p LEFT JOIN {staged} s ON s.id=p.id
                 LEFT JOIN kv_meta k ON k.key='memory_generation:'||p.session_id
                 WHERE s.id IS NULL OR {comparison}
                 ON CONFLICT(session_id,kind,source_id,generation) DO UPDATE SET revision=revision+1,priority=0""",

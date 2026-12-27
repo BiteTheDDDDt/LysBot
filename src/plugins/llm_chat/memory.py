@@ -557,16 +557,20 @@ class MemoryManager:
         from .reflections import read_notes
         return await read_notes(self._db, config.persona_file, before=before, query=query)
 
-    async def self_context(self, session_id, *, live_only=False, query="", include_dreams=True):
+    async def self_context(self, session_id, *, live_only=False, query="", include_dreams=True,
+                           people=(), runner=None):
         """A small first-person context shared by planning and chat rendering."""
         group_id = int(session_id[6:]) if session_id.startswith("group_") and session_id[6:].isdecimal() else None
         sections = []
         if group_id and (status := group_mute_context(group_id)):
             sections.append(status)
         if not live_only and group_id and config.enable_reflections and self._db is not None:
+            from .impressions import relevant
             from .self_choices import read_choices, describe_choices
             if own := describe_choices(await read_choices(self._db, config.persona_file)):
                 sections.append(own)
+            if views := await relevant(self._db, session_id, query, people, runner):
+                sections.append(views)
         if not live_only and include_dreams and (notes := await self.reflection_context(session_id, query=query)):
             sections.append("自己做过的梦（虚构，仅供联想，不作事实依据）：\n" + notes)
         if not live_only and include_dreams and self._db is not None and group_id:

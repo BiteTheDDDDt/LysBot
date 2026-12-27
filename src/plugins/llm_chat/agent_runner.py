@@ -145,6 +145,7 @@ class AgentRunner:
         self.working_context = ""
         self.context_questions: list[str] = []
         self.injected_memories = []
+        self.shared_impressions = {}  # Recheck at delivery. Never checkpoint another group's handles.
         self.request_source_ids = []
         self.memory_correction_epoch = ""
         self.api_errors = []
@@ -242,6 +243,13 @@ class AgentRunner:
                     return False
                 if generation(db, self.session_id) != self.memory_generation:
                     return False
+                for mid, expected in self.shared_impressions.items():
+                    row = db.execute(
+                        f"SELECT * FROM impressions WHERE id=? AND scope='public' AND {supported_sql('impressions')}",
+                        (mid,),
+                    ).fetchone()
+                    if not row or version(row) != expected:
+                        return False
                 for item in self.injected_memories:
                     if item.get("invalidated_by"):
                         continue
@@ -252,10 +260,12 @@ class AgentRunner:
                         if not valid_message(db, int(mid), item["content_hash"], item):
                             return False
                         continue
-                    if kind not in {"summaries", "important_info"}:
+                    if kind not in SOURCE_TABLES:
                         return False
-                    row = db.execute(f"SELECT * FROM {kind} WHERE id=? AND session_id=? AND {supported_sql(kind)}",
-                                     (int(mid), self.session_id)).fetchone()
+                    row = db.execute(
+                        f"SELECT * FROM {SOURCE_TABLES[kind]} WHERE id=? AND session_id=? AND {supported_sql(kind)}",
+                        (int(mid), self.session_id),
+                    ).fetchone()
                     if not row or version(row) != item["version"]:
                         return False
                 # Windows are keyed by projection ID, not by the originals they cover.

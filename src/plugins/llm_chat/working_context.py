@@ -164,6 +164,9 @@ async def _history_sources(run, ref, old, checked, updated, limit):
         item = {k: fresh[k] for k in ("id", "kind", "sender_id", "name", "role", "event_time",
                                       "supersedes", "superseded_by")
                 if fresh.get(k) is not None}
+        if fresh.get("kind") == "impressions":
+            item.update(assertion="subjective", subjects=fresh["subjects"],
+                        supporting_source_ids=fresh["supporting_source_ids"])
         end = start + len(excerpt)
         item.update(excerpt=excerpt, location={"start": start, "end": end},
                     truncated=fresh["truncated"] or len(fresh["excerpt"]) > len(excerpt),

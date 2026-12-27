@@ -64,7 +64,7 @@ class DecisionIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.own.return_value = "我想试着给大家的涂鸦配音"
         self.choose.return_value = ("plan", .95)
         await self.proactive_message()
-        self.own.assert_awaited_once_with("group_7", include_dreams=False)
+        self.own.assert_awaited_once_with("group_7", include_dreams=False, query="本轮触发原话", people=())
         self.assertEqual(self.choose.await_args.kwargs["context"].count(self.own.return_value), 1)
         self.assertEqual(self.chat.await_args.args[0][0].content.count(self.own.return_value), 1)
 
@@ -158,7 +158,8 @@ class DecisionIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 if case == "private":
                     self.own.assert_not_awaited()
                 else:
-                    self.own.assert_awaited_once_with("group_7", include_dreams=case == "idle")
+                    self.own.assert_awaited_once_with("group_7", include_dreams=case == "idle",
+                                                      query="" if case == "idle" else "试试", people=())
 
     async def test_missing_window_cannot_silently_consume_a_trigger(self):
         self.window.return_value = None

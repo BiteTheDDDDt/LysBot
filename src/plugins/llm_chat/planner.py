@@ -10,6 +10,7 @@ from nonebot import logger
 
 from .config import config
 from .diagnostics import failure_summary
+from .impressions import involved_people
 from .qq_addressing import ADDRESSING_GUIDE, MessageIndex, MessageTarget, QQAddressing, select_addressing
 from .memory import memory_manager
 from .memes import ALLOWED_TOPICS
@@ -705,7 +706,10 @@ async def plan_chat_action(
             "选 bot 并填 followup_anchor_id，也可 silent。仅仅同话题、时间近不足以判断对象。对象不清或群友已接过就旁听。连发算一轮。"
         )
     data = []
-    own = await memory_manager.self_context(session_id, include_dreams=idle) if group_id else ""
+    own = await memory_manager.self_context(
+        session_id, include_dreams=idle, query=current_message if not idle else "",
+        people=involved_people(current_targets),
+    ) if group_id else ""
     if own:
         data.append(own)
     if bot_self_id:

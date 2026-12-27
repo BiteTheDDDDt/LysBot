@@ -2,9 +2,10 @@
 
 import asyncio
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from . import impressions
 from .config import PERSONA, config
 from .logging_setup import memory_logger as log
 from .memory_index import connect, encode
@@ -17,7 +18,13 @@ PROMPT = """回看自己的经历。你想成为什么样的人？拿掉别人�
 有变化时选一件，返回 {"action":"choose|adjust|release|adopt|retire","source":经历序号,"direction":"自己的意愿","trial":"具体想试的做法","reason":"哪件事让你这样选"}。
 choose 是新方向，adjust 是调整之前的尝试，release 是结束尝试。
 之前的想法在这次经历中亲自试过了，确实想留下来，才用 adopt 把它变成自己的偏好。direction 写希望保留的偏好，会替换旧偏好。retire 表示放下已有偏好。
-只有 choose、adjust 需要 trial。放下时只需 action、source 和 reason。各写一句短话。方向与做法会带到其他群，只写自己的意愿。各项都省略身份、他人私事、群内约定和原话。"""
+只有 choose、adjust 需要 trial。放下时只需 action、source 和 reason。各写一句短话。方向与做法会带到其他群，只写自己的意愿。各项都省略身份、他人私事、群内约定和原话。
+
+这次互动有没有让你对谁或某件事有了自己的看法？有才在同一 JSON 里加一条 impression，action 为 keep 也可以。
+impression 填 source（经历序号）、content（我怎么看，简短一两句）和 scope。
+对人用 scope=person，另填 person 为该经历中本人发言的代号。对事用 scope=topic，另填 subject 为群友原话里的话题名。只有纯粹对公开事物的看法才用 scope=public，可跨群使用。
+依据是本轮群友的实际言行。自己的话、旧印象和梦不能单独作依据。正文省略人名和代号。
+同一看法有变化时加 replaces 指向已有印象 id，沿用原对象。放下它只填 {"source":经历序号,"replaces":原印象id,"retire":true}。"""
 
 # Select the last change *before* checking its sources. Invalidating a new
 # decision must not revive an old one that the persona already left behind.
@@ -65,6 +72,8 @@ class Review:
     current: dict
     material: Material
     hashes: list[dict[str, str]]
+    participants: dict[str, dict[int, list[int]]] = field(default_factory=dict)
+    candidates: list[dict] = field(default_factory=list)
 
 
 def _last(db, persona):
@@ -91,27 +100,39 @@ def _snapshot(path, persona, now):
         """, (persona, floor))
         for sid, reviewed in groups:
             since = max(floor, reviewed or (now - INTERVAL).isoformat(), choice_at)
-            rows = experiences(db, sid, persona, since, until, choice_at=choice_at)
+            participants = {}
+            rows = experiences(db, sid, persona, since, until, choice_at=choice_at, participants=participants)
             if not rows:
                 continue
             data = {"经历": [{"序号": i, **pair} for i, (pair, _) in enumerate(rows, 1)]}
             names = _names(db, sid, (datetime.fromisoformat(since) - INTERVAL).isoformat(), until)
+            names.update(participants)
+            candidates = impressions.review_candidates(db, persona, sid, participants)
+            if candidates:
+                data["已有印象"] = candidates
             return Review(persona, sid, last, current, Material(data, names, _versions(db, sid)),
-                          [hashes for _, hashes in rows])
+                          [hashes for _, hashes in rows], participants, candidates)
 
 
 KEEP = ("keep", "", "", "", {})
 
 
-def _response(raw, review):
+def _payload(raw):
     text = str(raw).strip()
     if text.startswith("```") and text.endswith("```"):
         text = text.partition("\n")[2][:-3]
     obj = json.loads(text)
-    action = obj.get("action") if isinstance(obj, dict) else None
+    if not isinstance(obj, dict) or not obj:
+        raise ValueError("invalid_review")
+    return obj
+
+
+def _response(raw, review):
+    obj = raw if isinstance(raw, dict) else _payload(raw)
+    action = obj.get("action")
     if action == "keep":
         return KEEP
-    source = obj.get("source") if isinstance(obj, dict) else None
+    source = obj.get("source")
     if type(source) is not int or not 1 <= source <= len(review.hashes):
         raise ValueError("invalid_experience")
     previous = review.current.get("preference" if action == "retire" else "choice")
@@ -141,7 +162,7 @@ def _response(raw, review):
     return action, direction.strip(), trial.strip(), reason.strip(), sources
 
 
-def _save(path, review, now, change):
+def _save(path, review, now, change, impression=None):
     with connect(path, operation="memory.choice") as db:
         db.execute("BEGIN IMMEDIATE")
         if _last(db, review.persona) != review.last or _versions(db, review.sid) != review.material.versions:
@@ -161,6 +182,9 @@ def _save(path, review, now, change):
             (persona,reviewed_at,session_id,action,direction,trial,reason,sources_json)
             VALUES(?,?,?,?,?,?,?,?)""",
             (review.persona, now.isoformat(), review.sid, action, direction, trial, reason, encode(sources)))
+        if impression is not None:
+            recorded = impressions.save_impression(db, review, now, impression)
+            log.info(f"[choice] impression={recorded}")
         return True
 
 
@@ -182,7 +206,15 @@ async def reconsider(path, *, now=None):
         [Message("system", f"你是{PERSONA.name}。{PROMPT}"), Message("user", encode(data))],
         role="planner", caller="memory:choice", session_id=review.sid,
     )
-    change = _response(raw, review)
+    obj = _payload(raw)
+    impression = obj.get("impression")
+    try:
+        change = _response(obj, review)
+    except ValueError:
+        if not isinstance(impression, dict):
+            raise
+        log.info("[choice] ignored invalid choice alongside impression")
+        change = KEEP
     if config.enable_reflections and config.persona_file == review.persona:
-        saved = await asyncio.to_thread(_save, path, review, now, change)
+        saved = await asyncio.to_thread(_save, path, review, now, change, impression)
         log.info(f"[choice] experiences={len(review.hashes)} action={change[0]} saved={saved}")

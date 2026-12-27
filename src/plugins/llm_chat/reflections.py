@@ -81,10 +81,18 @@ async def journal_snapshot(db, *, page=1):
     start = (page - 1 - (dream_pages if archived else 0)) * PAGE_SIZE
     visible = (archive if archived else dreams)[start:start + PAGE_SIZE]
     state = await read_choices(db, persona) if config.enable_reflections and page == 1 else {}
+    impressions = []
+    if config.enable_reflections and page == 1:
+        async with db.execute(f"""
+            SELECT created_at,content FROM impressions WHERE {supported_sql("impressions")}
+            ORDER BY id DESC LIMIT 3
+        """) as cur:
+            impressions = await cur.fetchall()
     choices = [row for row in state.values()
                if row["action"] not in ("release", "retire") or row["reviewed_at"] >= (now - HISTORY).isoformat()]
     return {
         "choices": sorted(choices, key=lambda row: row["reviewed_at"], reverse=True),
+        "impressions": impressions,
         "enabled": config.enable_reflections, "page": page, "pages": pages, "total": len(rows),
         "days": HISTORY.days, "notes": visible, "archive_page": dream_pages + 1 if archive else None,
     }
@@ -148,7 +156,7 @@ def _reply_rows(db, sid, persona, since, until, *, include_media=False):
     requests = {}
     if ids:
         requests = {r["id"]: r for r in db.execute("""
-            SELECT id,content,json_extract(interaction_json,'$.has_authored_text') AS has_text
+            SELECT id,sender_id,timestamp,content,json_extract(interaction_json,'$.has_authored_text') AS has_text
             FROM messages_detail WHERE session_id=? AND timestamp>=? AND timestamp<?
               AND role='user' AND is_thinking=0 AND id IN (SELECT value FROM json_each(?))
         """, (sid, since, until, encode(list(ids))))}
@@ -158,12 +166,16 @@ def _reply_rows(db, sid, persona, since, until, *, include_media=False):
             yield row, meta, [requests[i] for i in refs]
 
 
-def _pair(content, excerpts):
+def _pair(content, excerpts, *, speakers=()):
     pair = {"我的发言": content}
     if excerpts:
         # Reserve space for later instructions when several requests share a reply.
         limit = max(1, 240 // len(excerpts))
-        pair["对应的群友请求摘录"] = "\n".join(s[:limit] + ("…" if len(s) > limit else "") for s in excerpts)
+        clipped = [s[:limit] + ("…" if len(s) > limit else "") for s in excerpts]
+        pair["对应的群友请求摘录"] = (
+            [{"person": who, "text": text} for who, text in zip(speakers, clipped, strict=True)]
+            if speakers else "\n".join(clipped)
+        )
     return pair
 
 
@@ -185,7 +197,7 @@ def _quoted_responses(db, sid, since, until, replies):
     responses = {}
     if owners:
         for row in db.execute("""
-            SELECT id,content,timestamp,json_extract(interaction_json,'$.quoted_message_id') AS quoted
+            SELECT id,sender_id,content,timestamp,json_extract(interaction_json,'$.quoted_message_id') AS quoted
             FROM messages_detail WHERE session_id=? AND timestamp>=? AND timestamp<?
               AND role='user' AND is_thinking=0 AND json_extract(interaction_json,'$.quoted_bot')=1
               AND json_extract(interaction_json,'$.has_authored_text')=1
@@ -206,7 +218,7 @@ def _names(db, sid, since, until):
     """, (sid, since, until))}
 
 
-def experiences(db, sid, persona, since, until, *, choice_at="") -> list[tuple[dict, dict[str, str]]]:
+def experiences(db, sid, persona, since, until, *, choice_at="", participants=None) -> list[tuple[dict, dict[str, str]]]:
     """Separate anonymous model input from its exact, group-local source hashes."""
     if not sid.startswith("group_") or not sid[6:].isdecimal():
         return []
@@ -226,6 +238,18 @@ def experiences(db, sid, persona, since, until, *, choice_at="") -> list[tuple[d
         return text
 
     result = []
+    aliases = {}
+
+    def speaker(row):
+        # Only new authored text can be attributed. A late quote may bring an
+        # old request back as context without giving its author a new turn.
+        uid = row["sender_id"]
+        if type(uid) is not int or uid <= 0 or row["timestamp"] < since:
+            return None
+        alias = aliases.setdefault(uid, f"P{len(aliases) + 1}")
+        participants.setdefault(alias, {}).setdefault(len(result) + 1, []).append(row["id"])
+        return alias
+
     for reply, meta, requests in replies:
         if meta.get("document"):
             continue
@@ -235,7 +259,6 @@ def experiences(db, sid, persona, since, until, *, choice_at="") -> list[tuple[d
         response = feedback.get(reply["id"])
         if reply["timestamp"] < since and not response:
             continue
-        excerpts = [clean(text) for r in requests if r["has_text"] != 0 and (text := authored_text(r["content"]))]
         content, drawing = reply["content"], ""
         if meta["kind"] == "media":
             size = meta.get("caption_chars")
@@ -244,7 +267,9 @@ def experiences(db, sid, persona, since, until, *, choice_at="") -> list[tuple[d
             drawing = meta.get("drawing") if meta["media_type"] == "image" else ""
             if not meta.get("message_ids") or not (content or drawing):
                 continue
-        pair = _pair(clean(content), excerpts)
+        authored = [(r, clean(text)) for r in requests if r["has_text"] != 0 and (text := authored_text(r["content"]))]
+        speakers = [speaker(r) for r, _ in authored] if participants is not None else ()
+        pair = _pair(clean(content), [text for _, text in authored], speakers=speakers)
         if drawing:
             pair["我发出的画（实际画面描述）"] = clean(drawing)
             if not content:
@@ -256,7 +281,10 @@ def experiences(db, sid, persona, since, until, *, choice_at="") -> list[tuple[d
             pair["发言方式"] = "空档分享" if origin == "idle" else "主动接话"
         if response:
             row, text = response
-            pair["后来明确引用这次发言的回应"] = clean(text)[:240]
+            excerpt = clean(text)[:240]
+            pair["后来明确引用这次发言的回应"] = (
+                {"person": speaker(row), "text": excerpt} if participants is not None else excerpt
+            )
             sources.append(row)
         result.append((pair, {str(r["id"]): digest(r["content"]) for r in sources}))
     return result

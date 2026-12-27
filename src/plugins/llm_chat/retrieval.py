@@ -29,6 +29,8 @@ from .memory_index import (
 from .memory_queries import GENERATED_MEDIA_SQL
 
 _CURSOR_SECRET = secrets.token_bytes(32)
+# Subjective impressions are opt-in, even with an otherwise unrestricted query.
+_DEFAULT_SOURCES = ("messages", "summaries", "important_info")
 # Switch to the full scope for broad date ranges. This only selects a query plan.
 _TIME_SHORTLIST_ROWS = 32_768
 _QUERY_STOP_WORDS = frozenset(
@@ -225,7 +227,7 @@ class HistorySearch:
             (row["id"], sid),
         ).fetchone() is not None
 
-    def _snapshot(self, sid):
+    def _snapshot(self, sid, *, include_impressions=False):
         with self._connect() as db:
             db.execute("BEGIN")
             gen = generation(db, sid)
@@ -239,6 +241,8 @@ class HistorySearch:
             chunk = db.execute("SELECT value FROM kv_meta WHERE key='memory_active_chunk'").fetchone()
             by_source = {}
             for kind, table in SOURCE_TABLES.items():
+                if kind == "impressions" and not include_impressions:
+                    continue
                 pending = db.execute(
                     "SELECT count(*),min(source_id),sum(attempts>=8) FROM memory_index_jobs WHERE session_id=? AND generation=? AND kind=?",
                     (sid, gen, kind),
@@ -321,7 +325,7 @@ class HistorySearch:
                     since, until = cursor_state["times"]
             if since and until and since > until:
                 raise ValueError("invalid_time_range")
-            sources = sources or ["messages", "summaries", "important_info"]
+            sources = sources or list(_DEFAULT_SOURCES)
             if not set(sources) <= {*SOURCE_TABLES, "generated_media"}:
                 raise ValueError("invalid_sources")
             if roles and not set(roles) <= {"user", "assistant", "system"}:
@@ -330,7 +334,9 @@ class HistorySearch:
             subject_ids = [str(int(v)) for v in subject_ids or []]
             if any(len(v) > 50 for v in sender_names or []):
                 raise ValueError("invalid_name")
-            gen, version, settings, coverage = await asyncio.to_thread(self._snapshot, sid)
+            gen, version, settings, coverage = await asyncio.to_thread(
+                self._snapshot, sid, include_impressions="impressions" in sources
+            )
             filters = {
                 "sources": sources,
                 "author_ids": author_ids,
@@ -466,10 +472,11 @@ class HistorySearch:
                 clauses.append("sender_id IN (" + ",".join("?" for _ in filters["author_ids"]) + ")")
                 params.extend(filters["author_ids"])
         if filters["subject_ids"]:
-            if kind != "important_info":
+            if kind not in {"important_info", "impressions"}:
                 clauses.append("0")
             else:
-                clauses.append("user_id IN (" + ",".join("?" for _ in filters["subject_ids"]) + ")")
+                subject = "user_id" if kind == "important_info" else "impressions.subject_id"
+                clauses.append(subject + " IN (" + ",".join("?" for _ in filters["subject_ids"]) + ")")
                 params.extend(filters["subject_ids"])
         if filters["roles"]:
             if kind != "messages":
@@ -536,6 +543,10 @@ class HistorySearch:
         }
         if kind != "messages":
             item["supporting_source_ids"] = [f"h:{gen}:messages:{i}" for i in metadata.get("source_ids", [])]
+        if kind == "impressions":
+            item.update(evidence_kind="persona_impression", assertion="subjective",
+                        subject=data["subject"], scope=data["scope"],
+                        subjects=[str(data["subject_id"])] if data["subject_id"] is not None else [])
         return item
 
     def _projection_where(self, sid, gen, filters, query=""):
@@ -594,7 +605,7 @@ class HistorySearch:
             queries.append(f"""SELECT l.item_id FROM {source}
                 CROSS JOIN memory_links l ON l.source_kind='messages' AND l.source_id=s.id
                 WHERE {where} AND l.relation='derived_from'""")
-        derived = sorted(kinds & {"summaries", "important_info"})
+        derived = sorted((kinds & SOURCE_TABLES.keys()) - {"messages"})
         if derived and not (authors or filters["roles"] or filters["sender_names"]):
             # Derived items have their own event time and may lack message links.
             # The canonical checks still enforce summary end times and exclusions.
@@ -656,7 +667,7 @@ class HistorySearch:
         allowed = set(filters["sources"])
         if "generated_media" in allowed:
             allowed.add("messages")
-        for kind in ("messages", "summaries", "important_info"):
+        for kind in SOURCE_TABLES:
             if "original" not in self.lexical_sources or kind not in allowed:
                 continue
             where, args = self._canonical_where(sid, kind, query, filters)
@@ -695,7 +706,7 @@ class HistorySearch:
         # Unrestricted search already has a session partition. Do not enumerate
         # every item in a large group before doing kNN. Keep selective filters
         # BEFORE top-k so a rare author cannot disappear behind other speakers.
-        broad = set(filters["sources"]) == set(SOURCE_TABLES) and not any(
+        broad = set(filters["sources"]) == set(_DEFAULT_SOURCES) and not any(
             filters[k] for k in ("author_ids", "subject_ids", "sender_names", "roles", "since", "until")
         )
         prefix, candidates = self._message_candidates(db, sid, gen, filters)
@@ -706,11 +717,14 @@ class HistorySearch:
         # snapshot. Check scope exactly once, before kNN for selective queries
         # and only on the returned neighbours for whole-session searches.
         pre = "" if broad else f"AND v.item_id IN (SELECT m.id FROM {table} WHERE {prefix}{scoped})"
-        post = f"AND {scoped}" if broad else ""
+        # A healthy impression vector in the same partition is out of scope
+        # for the default search, not evidence that its index is stale.
+        post = f"({scoped}) AND " if broad else ""
+        exclude = "AND m.kind IS NOT 'impressions'" if broad else ""
         cursor = db.execute(
-            f"""SELECT v.item_id, m.content_hash=v.content_hash AS valid
-                FROM memory_vec_{version} v LEFT JOIN memory_items m ON m.id=v.item_id {post}
-                WHERE v.embedding MATCH ? AND v.k=301 AND v.session_id=? {pre} ORDER BY v.distance""",
+            f"""SELECT v.item_id, {post}m.content_hash=v.content_hash AS valid
+                FROM memory_vec_{version} v LEFT JOIN memory_items m ON m.id=v.item_id
+                WHERE v.embedding MATCH ? AND v.k=301 AND v.session_id=? {pre} {exclude} ORDER BY v.distance""",
             (*args, vector, sid) if broad else (vector, sid, *candidates, *args),
         )
         matches = []

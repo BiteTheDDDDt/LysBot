@@ -17,7 +17,7 @@ LysBot 的公开仓库在 GitHub 账号 BiteTheDDDDt 下。项目贡献者、当
 - `/dczx` 查证最近的说法，也可以带上主题或引用。
 - `/memory` 查看当前会话里与自己有关的记忆。可通过对话追问依据、预览纠正和撤销变更。
 
-管理员由部署者指定。管理员可用 `/help` 看完整命令，用 `/usage` 看模型用量。启用角色做梦后，管理员可用 `/self` 私下查看角色的梦、近期选择和保留的偏好。群主和群管理员不会自动获得这些权限。
+管理员由部署者指定。管理员可用 `/help` 看完整命令，用 `/usage` 看模型用量。启用角色做梦后，管理员可用 `/self` 私下查看角色的梦、近期选择、保留的偏好和最近的印象。人物印象是角色的主观看法，按群和发言人保存。可以按人或话题查本群印象，追问理由时回读对应的原消息。群主和群管理员不会自动获得这些权限。
 
 调查能查聊天原文、历史统计、静态资料和实时群信息。群聊长答可以整理成报告卡片或 QQ 合并转发。联网搜索、识图、语音、生图、今日博物志和新闻取决于配置。项目支持某项功能不代表它在当前会话可用，具体以本轮工具目录、运行状态和实际回执为准。
 
@@ -35,7 +35,7 @@ LysBot 的公开仓库在 GitHub 账号 BiteTheDDDDt 下。项目贡献者、当
 | 今日人品 jrrp 计分和评语、调查真相 dczx | daily_luck.py 的 daily_luck_score、commands.py、tools.py |
 | 记忆提取、摘要、纠正、向量检索和 SQL | memory_facts.py、memory_selection.py、memory_changes.py、memory_index.py、retrieval.py、history_sql.py |
 | 联网、社区、知识库与源码查询 | search_tools.py、web_search.py、community.py、knowledge.py |
-| 做梦、自我认知与偏好 | reflections.py 的 reflect、self_choices.py |
+| 做梦、自我认知与印象 | reflections.py 的 reflect、self_choices.py、impressions.py |
 | 表情包随机抽取、识图、生图、语音 | memes.py 的 pick_random、models.py、image_generation.py、tts.py |
 | 群日报、今日博物志、卡片渲染 | briefing.py、card_renderer.py、card_text.py、markdown_card.py |
 

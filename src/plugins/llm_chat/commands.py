@@ -78,7 +78,7 @@ self_cmd = _command("self", {"自我认知", "随笔", "自述"}, takes_args=Tru
 
 @self_cmd.handle()
 async def handle_self(event: MessageEvent, cmd_arg: Message = CommandArg()):
-    """Deliver the persona's choices and dreams privately to the owner."""
+    """Deliver the persona's choices, impressions and dreams privately to the owner."""
     from lysbot import get_service_bot
     from .card_renderer import card_png, render_document
     from .card_templates import journal_card
