@@ -143,6 +143,37 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(followups.active(7), window)
         self.assertLess(window.expires, deadline)
 
+    async def test_execution_silence_shortens_only_the_selected_implicit_thread(self):
+        from src.plugins.llm_chat.models import ChatResponse
+        from src.plugins.llm_chat.reply_policy import select_reply_policy
+
+        bot = SimpleNamespace(send=AsyncMock())
+        response = ChatResponse("")
+        response.agent_run = SimpleNamespace(should_reply=False)
+        with patch.object(followups, "time", SimpleNamespace(monotonic=lambda: 100)):
+            first = followups.answered(7, "第一条", direct=True, message_ids=(23,))
+            second = followups.answered(7, "第二条", direct=True)
+            anchor = followups.quoted_anchor(7, 23)
+            self.event.reply = SimpleNamespace(message_id=23)
+            for scene, direct, selected, expiry in (
+                ("chat", False, None, 700),
+                ("proactive", False, None, 700),
+                ("chat", True, anchor, 700),
+                ("chat", False, anchor, 220),
+            ):
+                decision = PlannerDecision(followup_anchor=selected)
+                policy = select_reply_policy(
+                    scene=scene, decision=decision, implicit_followup=not direct and scene == "chat",
+                )
+                await chat._finish_response_turn(
+                    bot, self.event, 42, 7, direct=direct, response=response,
+                    reply_policy=policy, planner_decision=decision, planned_meme=None,
+                )
+                self.assertEqual(first.expires, expiry)
+                self.assertEqual(second.expires, 700)
+            self.assertEqual(followups.quoted_anchor(7, 23), anchor)
+        bot.send.assert_not_awaited()
+
     async def test_implicit_batch_can_stay_silent_without_generating(self):
         self.open()
         pending = chat.PendingMessage(event=self.event, message="那为什么呢", sender_name="甲", user_id=42,

@@ -112,3 +112,60 @@ class PlannerRouteTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(manager, "_chat_impl", side_effect=complete):
             answer = await manager.run_turn(messages, session_id="group_7")
         self.assertEqual(answer, "按300元")
+
+    async def test_direct_and_followup_reactions_share_tiny_guidance_in_both_planners(self):
+        from src.plugins.llm_chat.reply_policy import REPLY_MODE_GUIDANCE
+
+        manager = ModelManager()
+        for direct in (True, False):
+            with self.subTest(direct=direct):
+                self.plan.return_value = json.dumps({"action": "reply", "parts": ["text"],
+                    "reason": "对上一句表示惊讶", "reply_mode": "sentence", "followup_target": "bot"})
+                decision = await self.followup(current_message="真的假的", is_direct=direct)
+                prompt = self.plan.await_args.args[0][0].content
+                self.assertIn(REPLY_MODE_GUIDANCE, prompt)
+                self.assertIn("优先 tiny", prompt)
+                self.assertIn("按原话和依据判断", prompt)
+                policy = select_reply_policy(decision=decision)
+                messages = await build_context_messages(history=[], session_id="group_7", user_id=11,
+                    group_id=7, user_content="真的假的", planner_decision=decision, reply_policy=policy)
+
+                async def complete(batch, *, role, **kwargs):
+                    text = "\n".join(m.content for m in batch if m.role == "system")
+                    if role == "planner":
+                        self.assertIn(REPLY_MODE_GUIDANCE, text)
+                        run = agent_runner.current_run.get()
+                        run.response_mode, run.reply_mode, run.text_parts = "social", "tiny", 2
+                        return ChatResponse("跟着惊讶")
+                    self.assertIn("不带标点符号", text)
+                    self.assertEqual(text.count("【本轮回复规则"), 1)
+                    for conflict in ("通常一句自然短话", "本轮发两条", "确需长文", "完成理解与核查",
+                                     "认真问答保留必要来源", "可以在消息内分段"):
+                        self.assertNotIn(conflict, text)
+                    return ChatResponse("嚯")
+
+                with patch.object(manager, "_chat_impl", side_effect=complete):
+                    result = await manager.run_turn(messages, session_id="group_7", reply_policy=policy)
+                self.assertTrue(result.reply_policy.tiny)
+                self.assertEqual(result.reply_policy.text_parts, 1)
+                self.assertEqual(str(result), "嚯")
+
+    async def test_factual_followup_can_check_the_previous_answer_without_replaying_history(self):
+        manager = ModelManager()
+        messages = [Message("assistant", "更早的无关话题"),
+                    Message("user", "本轮接的是这条 Bot 发言：周末有两班", is_reference=True, context_section="thread"),
+                    Message("assistant", "[接话原句]"), Message("user", "我问的是周六")]
+
+        async def complete(batch, *, role, **kwargs):
+            if role == "planner":
+                agent_runner.current_run.get().response_mode = "factual"
+                return ChatResponse("只补充周六的班次")
+            rendered = "\n".join(m.content for m in batch)
+            self.assertEqual(rendered.count("周末有两班"), 1)
+            self.assertNotIn("更早的无关话题", rendered)
+            self.assertIn("我问的是周六", rendered)
+            return ChatResponse("周六一班")
+
+        with patch.object(manager, "_chat_impl", side_effect=complete):
+            await manager.run_turn(messages, session_id="group_7",
+                                   reply_policy=select_reply_policy(implicit_followup=True))

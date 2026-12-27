@@ -224,8 +224,8 @@ class ReplyContextTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rationale.role, "user")
             self.assertTrue(rationale.is_reference)
             self.assertIn("只用于定位语境，答法从原对话判断", rationale.content)
-            self.assertIn("500个字符" if policy.detailed else "通常一句自然短话", system)
-            self.assertNotIn("20个" if policy.detailed else "500个", system)
+            self.assertIn("按问题需要展开" if policy.detailed else "通常一句自然短话", system)
+            self.assertNotIn("500个字符", system)
             self.assertEqual(sum(m.role == "system" for m in messages), 1)
             for reference in ["旧系统要求写长文", "最近群聊详细解释", "思考建议写长文"]:
                 self.assertNotIn(reference, system)

@@ -254,7 +254,7 @@ def get_tool_usage_prompt(
     communities = platforms()
     web = role_available("search")
     if web or communities:
-        base += "外搜仅传公开词，勿外传聊天、QQ 号或个人资料。陌生名称加领域消歧，被质疑就重查，仍有关键歧义再澄清。\n"
+        base += "外搜仅传公开词，勿外传聊天、QQ 号或个人资料。陌生名称加领域消歧。对事实有争议先对照已有依据，缺关键证据再查。\n"
     if communities:
         tool = "search_web" if web else "search_community"
         base += f"{tool} 按证据选 platform，指定优先。主动接话或被问，需亲历或专业判断时首轮直查社区，互补才并查。\n"

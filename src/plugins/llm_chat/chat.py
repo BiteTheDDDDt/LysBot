@@ -409,6 +409,8 @@ def _reply_anchor(group_id, direct, events, decision):
 async def _finish_response_turn(bot, event, user_id, group_id, *, direct, response,
                                 reply_policy, planner_decision, planned_meme, trace=None, source_events=()):
     """Deliver the planned reply and record whichever parts were sent."""
+    from . import followups
+
     trace = trace or DecisionTrace(session_key(user_id, group_id), (), mode="direct")
     run = getattr(response, "agent_run", None)
     trace.finish("not_sent", run_id=getattr(run, "id", None))
@@ -425,6 +427,8 @@ async def _finish_response_turn(bot, event, user_id, group_id, *, direct, respon
         return
 
     if reply_policy.optional_participation and not getattr(run, "should_reply", True):
+        if not direct and reply_policy.implicit_followup and anchor_id is not None:
+            followups.skip(group_id, (anchor_id,))
         trace.finish("silent")
         return
     sent_ids = []
@@ -441,7 +445,6 @@ async def _finish_response_turn(bot, event, user_id, group_id, *, direct, respon
             if meme_id is not None:
                 sent_ids.append(meme_id)
             anchor = sent_turn.text_for_memory or ("【我发了一张表情包】" + (sent_turn.sent_meme.get("description") or ""))
-            from . import followups
             window = followups.answered(
                 group_id, anchor, direct=direct, closed=closed, anchor_id=anchor_id, message_ids=sent_ids,
                 source_ids=trace.source_ids,

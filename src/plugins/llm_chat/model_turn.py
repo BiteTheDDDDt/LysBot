@@ -235,7 +235,6 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         GROUP_PLANNING_STYLE, GROUP_REPLY_FORMAT_GUIDANCE, PLANNING_STYLE, RENDERING_STYLE, build_rendering_handoff,
     )
     from .qq_addressing import ADDRESSING_GUIDE, MessageIndex
-    from .reply_policy import DETAILED_REPLY
 
     runner = current_run.get()
     runner.revise_output = True
@@ -381,12 +380,11 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         rendering_messages.append(Message(role="system", content=addressing.rendering_hint(allow_inline=allow_inline)))
     if runner.reply_policy:
         old_hint, final_hint = policy.system_hint(), runner.reply_policy.system_hint()
-        if auto_layout and (long_reply or runner.reply_format_choice != "text"):
+        if auto_layout and not runner.reply_policy.tiny and (long_reply or runner.reply_format_choice != "text"):
             final_hint += "按本轮原话决定需要交付什么，交接中无关的长篇材料略过。确需长文时，首行给简短结论，空一行再写完整正文。"
         if long_reply:
             final_hint += (
-                f"用户指定的长度和原文要求优先。未指定字数时，先按约 {DETAILED_REPLY.max_chars} 字安排一篇完整答复，"
-                "给结尾留足篇幅。创作由你独立展开，调查数据和可用代码按需保留。"
+                "用户指定的长度和原文要求优先。未指定字数时，讲清就收。创作由你独立展开，调查数据和可用代码按需保留。"
             )
         if any(old_hint in m.content for m in rendering_messages):
             rendering_messages = [replace(m, content=m.content.replace(old_hint, final_hint)) for m in rendering_messages]
@@ -394,6 +392,8 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
             rendering_messages.append(Message(role="system", content=final_hint))
     if runner.response_mode in {"social", "mixed"}:
         rendering_messages.extend(_social_history(background, handoff=True))
+    if runner.response_mode in {"social", "mixed"} or (policy and policy.implicit_followup):
+        # Keep the pointed-to turn for a factual clarification, not the whole timeline.
         rendering_messages.extend(m for m in background if m.context_section == "thread")
     rendering_messages.extend([
         Message(role="system", content=RENDERING_STYLE, context_section="long_reply" if long_reply else None),
