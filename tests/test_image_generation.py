@@ -1,5 +1,5 @@
-import base64
 import asyncio
+import base64
 import json
 import os
 import unittest
@@ -9,14 +9,13 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import nonebot
 
-
 nonebot.init()
 
-from src.plugins.llm_chat import chat, image_generation, models, tools
+from src.plugins.llm_chat import chat, followups, image_generation, models, tools
 from src.plugins.llm_chat.config import config, get_tool_usage_prompt
+from src.plugins.llm_chat.planner import PlannerDecision, ReplyPart
 from src.plugins.llm_chat.providers import supports_image_generation
 from src.plugins.llm_chat.roles import resolve_role
-
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"test-image"
 
@@ -25,7 +24,6 @@ class CLIProxyAPIImageGenerationTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         tools.clear_image_context()
         tools.clear_voice_context()
-        tools._image_last_sent_at.clear()
         image_generation._daily_usage.update({"date": "", "count": 0})
 
     async def test_remote_image_download_connects_to_checked_address(self):
@@ -104,6 +102,7 @@ class CLIProxyAPIImageGenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fallback, ["cliproxyapi:gpt-image-2"])
         self.assertEqual(calls, ["gpt-image-primary", "gpt-image-2"])
         self.assertEqual(result.model_spec, "cliproxyapi:gpt-image-2")
+        self.assertEqual(image_generation._daily_usage["count"], 1)
 
     async def test_images_ignore_general_and_global_text_candidates(self):
         calls=[]
@@ -228,11 +227,86 @@ class CLIProxyAPIImageGenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first_result.image_bytes, PNG_BYTES)
         self.assertEqual(second_result.image_bytes, PNG_BYTES)
 
+    async def test_cancelled_queue_wait_preserves_daily_quota_for_next_request(self):
+        semaphore = asyncio.Semaphore(1)
+        generated = image_generation.GeneratedImage(PNG_BYTES, "image/png", "test", "1024x1024")
+        with (
+            patch.object(config, "image_gen_daily_limit", 1),
+            patch.object(image_generation, "_generation_semaphore", semaphore),
+            patch.object(image_generation, "_generate_openai_compatible_image", return_value=generated) as provider,
+        ):
+            async with semaphore:
+                queued = asyncio.create_task(image_generation.generate_image("排队时取消"))
+                await asyncio.sleep(0)
+                self.assertFalse(queued.done())
+                queued.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await queued
+                provider.assert_not_awaited()
+                self.assertEqual(image_generation._daily_usage["count"], 0)
+
+            self.assertEqual(await image_generation.generate_image("下一张"), generated)
+            provider.assert_awaited_once()
+            self.assertEqual(image_generation._daily_usage["count"], 1)
+
     def test_image_generation_capability_is_separate_from_vision(self):
         self.assertTrue(supports_image_generation("cliproxyapi:gpt-image-2"))
         self.assertTrue(supports_image_generation("openai:gpt-image-2"))
         self.assertFalse(supports_image_generation("cliproxyapi:gpt-5.6-sol"))
         self.assertFalse(supports_image_generation("google:gemini-3.1-flash-image"))
+
+    async def test_group_member_queued_during_generation_gets_the_next_image(self):
+        bot = SimpleNamespace(send_group_msg=AsyncMock(side_effect=[{"message_id": 501}, {"message_id": 502}]))
+        started, release = asyncio.Event(), asyncio.Event()
+        prompts = {42: "画海鸥", 84: "画松鼠"}
+        self.addCleanup(tools.image_reference_store.clear)
+
+        async def enqueue(user_id):
+            event = SimpleNamespace(group_id=99, user_id=user_id, message_id=user_id, to_me=True,
+                                    sender=SimpleNamespace(card=str(user_id)))
+            await chat.add_to_aggregation_buffer(bot, event, prompts[user_id], [], [])
+
+        async def generate(prompt, **kwargs):
+            started.set()
+            await release.wait()
+            return image_generation.GeneratedImage(PNG_BYTES + prompt.encode(), "image/png", "test", "1024x1024")
+
+        async def model(*args, **kwargs):
+            user_id = tools._image_context.get()["user_id"]
+            await tools.generate_image(prompts[user_id], image_subject="other")
+            await tools.generate_image("同一轮重复调用", image_subject="other")
+            return ""
+
+        with (
+            patch.dict(os.environ, {"MODEL_IMAGE_GEN": "cliproxyapi:gpt-image-test", "MODEL_VISION": ""}),
+            patch.object(config, "aggregation_window", 0),
+            patch.object(chat, "aggregation_buffers", {}),
+            patch.object(followups, "windows", {}),
+            patch.object(chat, "_plan_chat_request", return_value=PlannerDecision(parts=[ReplyPart("image")])),
+            patch.object(chat.memory_manager, "get_history", return_value=[]),
+            patch.object(chat.memory_manager, "get_session_model", return_value="test"),
+            patch.object(chat.memory_manager, "add_message", AsyncMock()) as save,
+            patch.object(chat, "build_context_messages", return_value=[]),
+            patch.object(chat.model_manager, "run_turn", side_effect=model),
+            patch.object(chat.model_manager, "describe_image") as describe,
+            patch.object(image_generation, "generate_image", side_effect=generate) as provider,
+        ):
+            await enqueue(42)
+            worker = chat.aggregation_buffers[99].task
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                await enqueue(84)
+                provider.assert_awaited_once()
+            finally:
+                release.set()
+                await asyncio.wait_for(worker, 2)
+
+        self.assertEqual([call.args[0] for call in provider.await_args_list], list(prompts.values()))
+        self.assertEqual(bot.send_group_msg.await_count, 2)
+        describe.assert_not_awaited()
+        self.assertEqual(save.await_count, 2)
+        for call, prompt in zip(save.await_args_list, prompts.values()):
+            self.assertIn(prompt, call.args[2])
 
     async def test_generate_image_tool_sends_private_qq_image(self):
         bot = SimpleNamespace(
@@ -250,7 +324,6 @@ class CLIProxyAPIImageGenerationTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.dict("os.environ", {"MODEL_IMAGE_GEN": "cliproxyapi:gpt-image-test"}),
             patch.object(config, "image_gen_max_prompt_chars", 1000),
-            patch.object(config, "image_gen_cooldown", 0),
             patch.object(config, "image_gen_daily_limit", 20),
             patch.object(config, "image_gen_describe_output", True),
             patch.object(

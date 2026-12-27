@@ -107,7 +107,7 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
         )
     if "model_spec" not in message_detail_columns:
         await db.execute("ALTER TABLE messages_detail ADD COLUMN model_spec TEXT")
-    for field in ("self_persona", "self_quote", "interaction_json"):
+    for field in ("self_persona", "self_quote", "interaction_json", "enrichment_hash"):
         if field not in message_detail_columns:
             await db.execute(f"ALTER TABLE messages_detail ADD COLUMN {field} TEXT")
     # Legacy self_quote stays on existing databases for rollback. Never import it as a journal.

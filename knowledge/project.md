@@ -4,6 +4,10 @@ LysBot（磷叶石 Bot）是一个开源的 QQ 群聊机器人，默认人设为
 
 [源码与使用说明](https://github.com/BiteTheDDDDt/LysBot) · [正式发行版](https://github.com/BiteTheDDDDt/LysBot/releases/latest) · [问题与建议](https://github.com/BiteTheDDDDt/LysBot/issues)
 
+## 项目与管理者
+
+LysBot 的公开仓库在 GitHub 账号 BiteTheDDDDt 下。项目贡献者、当前 Bot 实例的管理者和 QQ 群主是不同的身份。群聊里可以用 get_group_facts 的 bot_admin 查询同群的实例管理者，按请求在本群 @ 对方并带上具体问题。查阅源码、转达问题和实际提交修复是不同的操作。
+
 ## 平时怎么用
 
 群里可以 @、引用 Bot 的消息或接着聊。只发一个 @ 也会进入参与判断。是否接话取决于对话，双号共用的群里可以叫任一账号。

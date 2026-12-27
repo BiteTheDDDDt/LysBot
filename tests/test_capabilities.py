@@ -166,6 +166,42 @@ class TaskOwnershipTests(unittest.IsolatedAsyncioTestCase):
             tools.clear_poke_context()
             current_session_id.reset(token)
 
+    async def test_operator_is_confirmed_in_the_current_group_before_addressing(self):
+        from src.plugins.llm_chat.agent_runner import AgentRunner, current_run
+        from src.plugins.llm_chat.model_types import current_session_id
+        from src.plugins.llm_chat.qq_addressing import QQAddressing
+        from src.plugins.llm_chat.reply_policy import ReplyPolicy
+
+        run = AgentRunner("group_7")
+        run.reply_policy = ReplyPolicy(addressing=QQAddressing(bot_self_id="999"))
+        self.addCleanup(current_run.reset, current_run.set(run))
+        self.addCleanup(current_session_id.reset, current_session_id.set("group_7"))
+        members = AsyncMock(return_value=[
+            {"group_id": 7, "user_id": 11, "nickname": "群主", "role": "owner"},
+            {"group_id": 8, "user_id": 45678, "nickname": "异群"},
+        ])
+        tools.set_poke_context(7, 42, SimpleNamespace(self_id=999, get_group_member_list=members))
+        self.addCleanup(tools.clear_poke_context)
+        with patch("src.plugins.llm_chat.qq_group.get_driver") as driver:
+            driver.return_value.config.superusers = {"45678"}
+            hidden = await tools.execute_tool("get_group_facts", {"scope": "bot_admin"})
+            self.assertEqual(json.loads(hidden)["status"], "empty")
+            self.assertNotIn("45678", hidden)
+            self.assertFalse(run.reply_policy.addressing.candidates)
+            members.assert_awaited_once_with(group_id=7, no_cache=True)
+            members.return_value.append({"group_id": 7, "user_id": 45678, "card": "同群", "role": "member"})
+            data = json.loads(await tools.execute_tool("get_group_facts", {"scope": "bot_admin"}))
+            item, = data["items"]
+            self.assertEqual(item["display_name"], "同群")
+            self.assertIn("管理者", item["excerpt"])
+            self.assertEqual(item["role"], "member")
+            target, = run.reply_policy.addressing.candidates
+            self.assertEqual((target.user_id, target.origin), (45678, "verified_member"))
+            bad = await tools.get_group_facts("bot_admin", user_id="11")
+            self.assertEqual(json.loads(bad)["status"], "invalid_arguments")
+            tools.clear_poke_context()
+            self.assertEqual(json.loads(await tools.get_group_facts("bot_admin"))["status"], "unavailable")
+
     async def test_member_and_bot_mutes_are_refreshed_and_expire(self):
         from datetime import UTC, datetime
 

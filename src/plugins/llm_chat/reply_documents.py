@@ -9,7 +9,7 @@ from nonebot.adapters.onebot.v11 import Message, MessageSegment
 
 from .markdown_card import MarkdownCardUnsupported, render_markdown_card
 from .qq_addressing import MENTION_SLOT, QQAddressing
-from .reply_policy import SHORT_REPLY, finalize_reply_text
+from .reply_policy import DETAILED_REPLY, SHORT_REPLY, finalize_reply_text
 from .response_safety import INVALID_REPLY, is_tool_call_text
 from .source_links import SOURCE_LINK, destination
 from .utils import clean_response, normalize_qq_text
@@ -24,6 +24,17 @@ class GroupForward:
 class PreparedText:
     text: str
     payload: Message | str | GroupForward
+
+
+def overflow_layout(text: str) -> str | None:
+    """Catch underestimated group replies, leaving requested formats to the caller."""
+    lines = text.splitlines()
+    # Approximate the scroll height of short lines and blank rows on a phone.
+    if sum(max(24, len(line)) for line in lines) <= DETAILED_REPLY.max_chars:
+        return None
+    if len(lines) < 3 or any(line.lstrip().startswith(("```", "~~~")) for line in lines):
+        return "forward"
+    return "markdown_card"
 
 
 def _card_sources(body: str) -> tuple[str, list[str]]:

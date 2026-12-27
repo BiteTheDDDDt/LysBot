@@ -103,6 +103,7 @@ class AgentRunner:
         self.tool_calls = 0
         self.rejected_tool_calls = 0
         self.no_new_evidence_calls = 0
+        self._result_fingerprints: set[int] = set()
         self.cache: dict[str, str] = {}
         self._pending_reads: dict[str, asyncio.Task] = {}
         self.evidence: dict[str, dict] = {}
@@ -209,11 +210,33 @@ class AgentRunner:
         if not self.memory_path or self.memory_generation is None:
             return
         from .conversation import TurnSuperseded
+        from .memory_changes import correction_epoch, enrichment_hash, supported_sql, version
         from .memory_index import SOURCE_TABLES, connect, digest, generation
+
+        def valid_message(db, mid, expected, injected=None):
+            row = db.execute(
+                "SELECT role, sender_id, timestamp, content, enrichment_hash, is_thinking FROM messages_detail "
+                "WHERE id=? AND session_id=? AND COALESCE(is_thinking,0)=0", (mid, self.session_id),
+            ).fetchone()
+            if not row:
+                return False
+            if injected is not None and (
+                row["role"] != "user" or row["sender_id"] != injected["sender_id"] or row["is_thinking"] != 0
+            ):
+                return False
+            if not expected:
+                return injected is None
+            current = digest(row["content"])
+            if current == expected:
+                return True
+            # Accept only the exact expansion of the original this turn saw.
+            # Keep the observed hash intact for later reads and attribution.
+            return row["role"] == "user" and row["enrichment_hash"] == enrichment_hash(
+                expected, current, row["sender_id"], row["timestamp"]
+            )
 
         def valid():
             with connect(self.memory_path) as db:
-                from .memory_changes import correction_epoch, supported_sql, version
                 db.execute("BEGIN")
                 if correction_epoch(db, self.session_id) != self.memory_correction_epoch:
                     return False
@@ -226,12 +249,7 @@ class AgentRunner:
                     if int(gen) != self.memory_generation:
                         return False
                     if kind == "messages":
-                        row = db.execute(
-                            "SELECT content, sender_id FROM messages_detail WHERE id=? AND session_id=? "
-                            "AND role='user' AND is_thinking=0", (int(mid), self.session_id),
-                        ).fetchone()
-                        if (not row or row["sender_id"] != item["sender_id"]
-                                or digest(row["content"]) != item["content_hash"]):
+                        if not valid_message(db, int(mid), item["content_hash"], item):
                             return False
                         continue
                     if kind not in {"summaries", "important_info"}:
@@ -253,9 +271,12 @@ class AgentRunner:
                             or parts[2] not in SOURCE_TABLES or not parts[3].isdigit()):
                         return False
                     kind = parts[2]
-                    live = "COALESCE(is_thinking,0)=0" if kind == "messages" else supported_sql(kind)
+                    if kind == "messages":
+                        if not valid_message(db, int(parts[3]), expected):
+                            return False
+                        continue
                     row = db.execute(
-                        f"SELECT content FROM {SOURCE_TABLES[kind]} WHERE id=? AND session_id=? AND {live}",
+                        f"SELECT content FROM {SOURCE_TABLES[kind]} WHERE id=? AND session_id=? AND {supported_sql(kind)}",
                         (int(parts[3]), self.session_id),
                     ).fetchone()
                     if not row or (expected and digest(row[0]) != expected):
@@ -497,14 +518,6 @@ class AgentRunner:
         if search_active and not closing_research:
             from .research_context import research_hint
             messages.append({"role": "user", "content": research_hint(self, kwargs.get("tools") or [])})
-        if search_active and self.no_new_evidence_calls >= 3:
-            messages.append(
-                {
-                    "role": "user",
-                    "content": f"检索预算提示：连续 {self.no_new_evidence_calls} 次读取没有新增证据，已调用 {self.tool_calls}/{config.agent_max_tool_calls} 次。"
-                    "有具体新线索就继续；否则用已找到的材料完成本轮。",
-                }
-            )
         if self.transcript:
             from .research_context import bound_research
             bound_research(messages, self.evidence, measure=lambda batch: sum(_context_chars(batch, {}, None).values()),
@@ -707,7 +720,6 @@ class AgentRunner:
                 ref = self.community_refs.get(args["source_id"])
                 if ref:
                     timings["platform"] = ref[0]
-            self.tool_metrics.append({"call": call_number, "tool": name, "status": data.get("status"), **timings})
             added = bool(name == "inspect_memory" and (
                 data.get("request_interactions") or (data.get("research") or {}).get("sources")
             ))
@@ -751,7 +763,16 @@ class AgentRunner:
                 result = json.dumps(data, ensure_ascii=False)
             if data.get("status") not in {"unavailable", "invalid_arguments"}:
                 self.cache[key] = str(result)
-            self.no_new_evidence_calls = 0 if added or data.get("aggregation") or data.get("rows") else self.no_new_evidence_calls + 1
+            # SQL projections of previously read originals are not new sources.
+            # Statistics without verified items contribute once per distinct result.
+            if not data.get("items") and (data.get("rows") or data.get("aggregation")):
+                projection = data.get("rows") or data["aggregation"]
+                fingerprint = hash(json.dumps(projection, sort_keys=True, ensure_ascii=False))
+                added |= fingerprint not in self._result_fingerprints
+                self._result_fingerprints.add(fingerprint)
+            timings["new_evidence"] = added
+            self.tool_metrics.append({"call": call_number, "tool": name, "status": data.get("status"), **timings})
+            self.no_new_evidence_calls = 0 if added else self.no_new_evidence_calls + 1
         else:
             if isinstance(result, MediaValidationFailure):
                 self.actions.pop(key, None)

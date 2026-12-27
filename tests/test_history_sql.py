@@ -262,6 +262,33 @@ class HistorySQLTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runner.actions, {})
         self.assertEqual(runner.no_new_evidence_calls, 0)
 
+    async def test_repeat_projections_are_not_new_evidence_or_a_stop_condition(self):
+        from src.plugins.llm_chat.research_context import research_hint
+        runner = AgentRunner("group_7", 180)
+        runner.memory_path = None
+        read = AsyncMock()
+        def response(n, column):
+            ref = f"h:1:messages:{n}"
+            return json.dumps({"status": "ok", "columns": ["source_id", column], "rows": [[ref, column]],
+                               "items": [{"id": ref, "read_state": "original", "excerpt": "原话"}]})
+        read.side_effect = [
+            response(1, "name"), response(1, "sender_id"), response(1, "role"), response(2, "name"),
+            json.dumps({"items": [], "rows": [[7]]}), json.dumps({"items": [], "rows": [[7]]}),
+        ]
+        for i in range(3):
+            await runner.execute("query_history", json.dumps({"sql": f"SELECT {i}"}), read)
+        self.assertEqual(runner.no_new_evidence_calls, 2)
+        self.assertEqual([m["new_evidence"] for m in runner.tool_metrics], [True, False, False])
+        catalog = [{"function": {"name": "query_history"}}]
+        hint = research_hint(runner, catalog)
+        self.assertIn("2 次读取", hint)
+        self.assertIn(f"3/{config.agent_max_tool_calls}", hint)
+        self.assertNotIn("并行", research_hint(runner, []))
+        for i, expected in enumerate((0, 0, 1), 3):
+            await runner.execute("query_history", json.dumps({"sql": f"SELECT {i}"}), read)
+            self.assertEqual(runner.no_new_evidence_calls, expected)
+        self.assertEqual(len(runner.evidence), 2)
+
     async def test_sql_source_evidence_is_reread_not_trusted_from_computed_rows(self):
         from src.plugins.llm_chat.memory import memory_manager
         from src.plugins.llm_chat.models import current_session_id

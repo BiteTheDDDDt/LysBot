@@ -43,6 +43,11 @@ def version(row):
     return digest(encode(dict(row)))
 
 
+def enrichment_hash(before_hash, after_hash, sender_id, timestamp):
+    """Bind one incoming-message expansion to both bodies and their original author and time."""
+    return digest(encode([before_hash, after_hash, sender_id, timestamp]))
+
+
 def _independent_job(db, sid, job, owners, affected):
     """Keep only batches of other members' unchanged, attributable originals."""
     if not owners or 0 in owners or job["user_id"] in owners:

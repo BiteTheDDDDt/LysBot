@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from datetime import date
 from dataclasses import dataclass
+from datetime import date
 from typing import Any, Optional
 
 import httpx
@@ -18,8 +18,10 @@ from src.redaction import redact
 
 from .config import config
 from .diagnostics import failure_summary
+from .execution import ExecutionPolicy, Resources, execution_scope, operation
 from .image_references import image_mime
 from .llm_logger import NativeCall, native_usage
+from .network_retry import retry_budget
 from .providers import (
     PROVIDERS,
     get_provider_proxy,
@@ -28,15 +30,12 @@ from .providers import (
 )
 from .roles import model_allowed_for_role, resolve_role, role_available
 
-
 IMAGE_ORIENTATION_SIZES = {
     "square": "1024x1024",
     "landscape": "1536x1024",
     "portrait": "1024x1536",
 }
 ALLOWED_IMAGE_SIZES = set(IMAGE_ORIENTATION_SIZES.values())
-from .execution import ExecutionPolicy, Resources, execution_scope, operation
-from .network_retry import retry_budget
 
 IMAGE_REQUEST = ExecutionPolicy("image.request", permission="send",
     timeout=lambda: retry_budget(max(1.0, float(config.image_gen_request_timeout))))
@@ -45,15 +44,13 @@ _generation_semaphore = asyncio.Semaphore(max(1, int(config.image_gen_max_concur
 _daily_usage = {"date": "", "count": 0}
 
 
-def _reserve_generation():
+def _check_daily_limit() -> None:
     today = date.today().isoformat()
     if _daily_usage["date"] != today:
         _daily_usage.update(date=today, count=0)
     limit = int(config.image_gen_daily_limit)
     if limit > 0 and _daily_usage["count"] >= limit:
         raise ImageGenerationError(f"今日进程内生图额度已用完，上限 {limit} 张")
-    # No await between checking and reserving; failed requests may still be billed.
-    _daily_usage["count"] += 1
 
 
 class ImageGenerationError(RuntimeError):
@@ -219,7 +216,7 @@ async def _generate_openai_compatible_image(
         call = resources.enter_context(NativeCall(role="image_gen", model=f"{provider}:{model_id}",
                                                   caller="image:generate", fallback_attempt=fallback_attempt))
         try:
-            async with execution_scope(IMAGE_REQUEST, slots=_generation_semaphore):
+            async with execution_scope(IMAGE_REQUEST):
                 response = await _post_with_retries(
                     client,
                     endpoint,
@@ -304,7 +301,22 @@ class ImageGenerationManager:
                 "请检查 provider API key 和图片生成能力白名单"
             )
 
-        _reserve_generation()
+        # Reject exhausted budgets immediately. Waiting for a slot is part of
+        # the media turn, not a provider request or a billable attempt.
+        if _generation_semaphore.locked():
+            _check_daily_limit()
+        return await self._generate_with_fallback(primary, candidates, clean_prompt, size, originals, client)
+
+    @operation(ExecutionPolicy("image.generate", permission="send", slots=lambda: _generation_semaphore,
+                               timeout=lambda: float(config.chat_media_turn_timeout)))
+    async def _generate_with_fallback(
+        self, primary: str, candidates: list[str], clean_prompt: str, size: str,
+        originals: tuple[bytes, ...], client: httpx.AsyncClient | None,
+    ) -> GeneratedImage:
+        # Check again after queueing and reserve once for the entire chain.
+        # Failed attempts may still be billed.
+        _check_daily_limit()
+        _daily_usage["count"] += 1
         last_error: Optional[Exception] = None
         for attempt, spec in enumerate(candidates):
             provider, model_id = parse_spec(spec)
@@ -347,7 +359,6 @@ class ImageGenerationManager:
 image_generation_manager = ImageGenerationManager()
 
 
-@operation(ExecutionPolicy("image.generate", permission="send", timeout=lambda: float(config.chat_media_turn_timeout)))
 async def generate_image(
     prompt: str,
     orientation: str = "auto",

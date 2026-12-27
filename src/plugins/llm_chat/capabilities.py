@@ -339,10 +339,10 @@ GROUP_FACTS_TOOL = {
     "type": "function",
     "function": {
         "name": "get_group_facts",
-        "description": "leadership 查群主和管理，members 搜名片、昵称、QQ 或角色，next_offset 翻页。"
+        "description": "bot_admin 查本群中的 Bot 管理者，leadership 查群主和群管理，members 搜名片、昵称、QQ 或角色，next_offset 翻页。"
         "member/avatar 填 user_id。含禁言状态，include_avatar 取头像，describe 识别。",
         "parameters": {"type": "object", "properties": {
-            "scope": {"type": "string", "enum": ["group", "members", "notices", "bot", "leadership", "member", "avatar"]},
+            "scope": {"type": "string", "enum": ["group", "members", "notices", "bot", "bot_admin", "leadership", "member", "avatar"]},
             "query": {"type": "string", "maxLength": 120},
             "role": {"type": "string", "enum": ["owner", "admin", "member"]},
             "offset": {"type": "integer", "minimum": 0},

@@ -15,11 +15,22 @@ from datetime import datetime, timedelta, timezone
 
 from .logging_setup import memory_logger as log
 from .memory_index import (
-    CHUNK_VERSION, FTS_CURSOR, SOURCE_TABLES, connect, digest, embed, encode, generation, tokens, vector_backlog,
+    CHUNK_VERSION,
+    FTS_CURSOR,
+    SOURCE_TABLES,
+    connect,
+    digest,
+    embed,
+    encode,
+    generation,
+    tokens,
+    vector_backlog,
 )
 from .memory_queries import GENERATED_MEDIA_SQL
 
 _CURSOR_SECRET = secrets.token_bytes(32)
+# Switch to the full scope for broad date ranges. This only selects a query plan.
+_TIME_SHORTLIST_ROWS = 32_768
 _QUERY_STOP_WORDS = frozenset(
     [
         "的",
@@ -553,34 +564,52 @@ class HistorySearch:
         ), params
 
     @staticmethod
-    def _message_candidates(sid, filters, *, fts=False):
-        """Shortlist message windows without dropping eligible summaries or facts."""
+    def _message_candidates(db, sid, gen, filters, *, fts=False):
+        """Shortlist by indexed timestamps, then verify the full scope before top K."""
         authors = filters["author_ids"]
-        messages_only = (
-            filters["roles"] or filters["sender_names"] or set(filters["sources"]) <= {"messages", "generated_media"}
-        )
-        # An upper bound alone typically includes almost the entire group.
-        if not authors and not (messages_only and filters["since"]):
+        if not authors and not filters["since"]:
             return "", []
-        index = "idx_md_session_sender" if authors else "idx_md_session_ts"
-        clauses, args = ["s.session_id=?"], [sid]
-        if authors:
-            clauses.append("s.sender_id IN (" + ",".join("?" for _ in authors) + ")")
-            args.extend(authors)
-        for bound, operator in (("since", ">="), ("until", "<=")):
-            if filters[bound]:
-                clauses.append(f"s.timestamp{operator}?")
-                args.append(filters[bound])
+        kinds = set(filters["sources"])
+        queries, args = [], []
+        if not filters["subject_ids"] and kinds & {"messages", "generated_media"}:
+            index = "idx_md_session_sender" if authors else "idx_md_session_ts"
+            clauses = ["s.session_id=?"]
+            args.append(sid)
+            if authors:
+                clauses.append("s.sender_id IN (" + ",".join("?" for _ in authors) + ")")
+                args.extend(authors)
+            for bound, operator in (("since", ">="), ("until", "<=")):
+                if filters[bound]:
+                    clauses.append(f"s.timestamp{operator}?")
+                    args.append(filters[bound])
+            source = f"messages_detail s INDEXED BY {index}"
+            where = " AND ".join(clauses)
+            # A covering-index probe avoids joining every message to its windows
+            # for broad ranges. Fall back to the full scoped query, never truncate.
+            if not authors and db.execute(
+                f"SELECT 1 FROM {source} WHERE {where} LIMIT 1 OFFSET ?", [*args, _TIME_SHORTLIST_ROWS]
+            ).fetchone():
+                return "", []
+            # A window can straddle either bound. Qualify its individual messages.
+            queries.append(f"""SELECT l.item_id FROM {source}
+                CROSS JOIN memory_links l ON l.source_kind='messages' AND l.source_id=s.id
+                WHERE {where} AND l.relation='derived_from'""")
+        derived = sorted(kinds & {"summaries", "important_info"})
+        if derived and not (authors or filters["roles"] or filters["sender_names"]):
+            # Derived items have their own event time and may lack message links.
+            # The canonical checks still enforce summary end times and exclusions.
+            marks = ",".join("?" for _ in derived)
+            queries.append(f"""SELECT id FROM memory_items WHERE session_id=? AND generation=?
+                AND kind IN ({marks}) AND event_start>=?""")
+            args.extend([sid, gen, *derived, filters["since"]])
+            if filters["until"]:
+                queries[-1] += " AND event_start<=?"
+                args.append(filters["until"])
+        if not queries:
+            return "", []
         # Unary + keeps FTS5 on its MATCH cursor instead of opening one per rowid.
         key = "(+f.rowid)" if fts else "m.id"
-        return (
-            f"""{key} IN (
-                SELECT l.item_id FROM messages_detail s INDEXED BY {index}
-                CROSS JOIN memory_links l ON l.source_kind='messages' AND l.source_id=s.id
-                WHERE {" AND ".join(clauses)} AND l.relation='derived_from'
-            ) AND """,
-            args,
-        )
+        return f"{key} IN ({' UNION ALL '.join(queries)}) AND ", args
 
     def _lexical(self, db, sid, gen, query, mode, filters, metrics, warnings, limit, deadline):
         """Search indexed terms first. Preserve substring lookup for exact/keyword,
@@ -598,13 +627,13 @@ class HistorySearch:
             match = op.join('"' + t.replace('"', '""') + '"' for t in words)
             if match:
                 scoped, args = self._projection_where(sid, gen, filters, " ".join(words))
-                prefix, candidates = self._message_candidates(sid, filters, fts=True)
-                # FTS5 can stream BM25-ranked hits until enough pass scope
-                # checks. For a message shortlist, score only the survivors.
-                ranking = ("ORDER BY bm25(memory_fts,1.0,0.4),m.id" if prefix else
-                           "AND f.rank MATCH 'bm25(1.0,0.4)' ORDER BY f.rank")
                 try:
                     with _stage(metrics, "fts", warnings):
+                        prefix, candidates = self._message_candidates(db, sid, gen, filters, fts=True)
+                        # FTS5 can stream BM25-ranked hits until enough pass scope
+                        # checks. For a shortlist, score only the survivors.
+                        ranking = ("ORDER BY bm25(memory_fts,1.0,0.4),m.id" if prefix else
+                                   "AND f.rank MATCH 'bm25(1.0,0.4)' ORDER BY f.rank")
                         for (item_id,) in db.execute(
                             f"""SELECT m.id FROM memory_fts f CROSS JOIN memory_items m ON m.id=f.rowid
                             WHERE memory_fts MATCH ? AND {prefix}{scoped}
@@ -669,7 +698,7 @@ class HistorySearch:
         broad = set(filters["sources"]) == set(SOURCE_TABLES) and not any(
             filters[k] for k in ("author_ids", "subject_ids", "sender_names", "roles", "since", "until")
         )
-        prefix, candidates = self._message_candidates(sid, filters)
+        prefix, candidates = self._message_candidates(db, sid, gen, filters)
         # For a selective ID set, seek by rowid rather than scanning every item
         # in the session index. Ordinary full-group searches keep their plan.
         table = "memory_items m NOT INDEXED" if prefix else "memory_items m"

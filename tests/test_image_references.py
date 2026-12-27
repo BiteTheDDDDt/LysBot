@@ -29,16 +29,10 @@ class ImageReferenceTests(unittest.IsolatedAsyncioTestCase):
         image_reference_store.clear()
         tools.clear_image_context()
         tools.clear_voice_context()
-        tools._image_last_sent_at.clear()
         image_generation._daily_usage.update(date="", count=0)
-        for name, value in {"image_gen_cooldown": 0,
-                            "image_gen_describe_output": False}.items():
-            patcher = patch.object(config, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        self.enterContext(patch.object(config, "image_gen_describe_output", False))
         self.addCleanup(image_reference_store.clear)
         self.addCleanup(tools.clear_image_context)
-        self.addCleanup(tools._image_last_sent_at.clear)
         self.bot = SimpleNamespace(send_private_msg=AsyncMock(return_value={"message_id": 123}),
                                    send_group_msg=AsyncMock(return_value={"message_id": 123}))
 

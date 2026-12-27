@@ -299,8 +299,8 @@ class LexicalIndexTests(unittest.IsolatedAsyncioTestCase):
             db.executemany("""INSERT INTO messages_detail(session_id,role,sender_id,content,timestamp)
                 VALUES ('group_7','user',42,?,?)""",
                 [("earlier discussion", first)] * 49 + [(correction, "2026-10-01T11:00:00")])
-            meta = dict(source_ids=list(range(1, 51)), event_start=first, event_end="2026-10-01T11:00:00",
-                        source_hashes={"50": index.digest(correction)}, provenance="derived")
+            meta = {"source_ids": list(range(1, 51)), "event_start": first, "event_end": "2026-10-01T11:00:00",
+                    "source_hashes": {"50": index.digest(correction)}, "provenance": "derived"}
             db.execute("INSERT INTO summaries(session_id,content,created_at,provenance_json) VALUES(?,?,?,?)",
                        (sid, summary, first, index.encode(meta)))
             db.execute("""INSERT INTO important_info(session_id,user_id,info_type,content,created_at,provenance_json)
@@ -309,7 +309,7 @@ class LexicalIndexTests(unittest.IsolatedAsyncioTestCase):
         while self.worker._project_one():
             pass
         search = HistorySearch(self.path)
-        opts = dict(query="quartz", mode="keyword", since=first)
+        opts = {"query": "quartz", "mode": "keyword", "since": first}
         for channels in ({"fts"}, {"original"}, {"fts", "original"}):
             search.lexical_sources = channels
             found = await search.search(sid, **opts, exclude_message_ids=[999])
@@ -350,8 +350,8 @@ class LexicalIndexTests(unittest.IsolatedAsyncioTestCase):
         search.lexical_sources = {"fts"}
         with patch("src.plugins.llm_chat.retrieval.embed", AsyncMock(return_value=[VECTOR])):
             for authors, expected in [([42, "43"], [2, 4]), ([42], [2]), ([999], [])]:
-                opts = dict(query="quartz", author_ids=authors, since="2026-10-01T09:00:00",
-                            sender_names=["Finch"], exclude_message_ids=[5])
+                opts = {"query": "quartz", "author_ids": authors, "since": "2026-10-01T09:00:00",
+                        "sender_names": ["Finch"], "exclude_message_ids": [5]}
                 found = await search.search("group_7", **opts)
                 with patch.object(search, "_message_candidates", return_value=("", [])):
                     reference = await search.search("group_7", **opts)
@@ -379,10 +379,59 @@ class LexicalIndexTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(found["items"][0]["source_ids"], ["h:0:messages:2"])
                 for key in ("fts", "vector"):
                     self.assertEqual(found["metrics"]["candidate_counts"][key], 1)
-                prefix, params = search._message_candidates("group_7", found["effective_filters"])
                 with index.connect(self.path) as db:
+                    prefix, params = search._message_candidates(db, "group_7", 0, found["effective_filters"])
                     candidates = list(db.execute(f"SELECT source_id FROM memory_items m WHERE {prefix} 1", params))
                 self.assertEqual(len(candidates), 1)
+
+    async def test_mixed_time_shortlist_keeps_straddling_windows_and_unlinked_derived_items(self):
+        before, at, after = (f"2026-10-01T10:0{minute}:00" for minute in range(3))
+        with index.connect(self.path) as db:
+            db.executemany("""INSERT INTO messages_detail(session_id,role,content,timestamp)
+                VALUES (?,'user','quartz',?)""",
+                [("group_7", before), ("group_7", at), ("group_7", after), ("group_8", at)])
+            db.executemany("""INSERT INTO summaries(session_id,content,created_at,provenance_json)
+                VALUES ('group_7','quartz summary',?,?)""",
+                [(end, index.encode({"event_start": at, "event_end": end})) for end in (at, after)])
+            db.execute("""INSERT INTO important_info(session_id,user_id,info_type,content,created_at,provenance_json)
+                VALUES ('group_7',42,'user_preference','quartz fact',?,?)""",
+                (at, index.encode({"event_start": at})))
+        self.worker._prepare_vectors()
+        while self.worker._project_one():
+            pass
+        rows = self.worker._pending_vectors()
+        self.worker._commit_vectors(rows, [VECTOR] * len(rows))
+        search = HistorySearch(self.path)
+        search.lexical_sources = {"fts"}
+        with patch("src.plugins.llm_chat.retrieval.embed", AsyncMock(return_value=[VECTOR])):
+            recent = await search.search("group_7", query="quartz", since=at, limit=5)
+            self.assertEqual(recent["metrics"]["candidate_counts"], {"fts": 4, "vector": 4})
+            opts = {"query": "quartz", "since": at, "until": at}
+            found = await search.search("group_7", **opts)
+            with patch.object(search, "_message_candidates", return_value=("", [])):
+                reference = await search.search("group_7", **opts)
+            self.assertEqual(found["items"], reference["items"])
+            self.assertEqual(found["metrics"]["candidate_counts"], {"fts": 3, "vector": 3})
+            self.assertCountEqual([item["source_ids"][0] for item in found["items"]],
+                                  ["h:0:messages:2", "h:0:summaries:1", "h:0:important_info:1"])
+            filtered = await search.search("group_7", **opts, exclude_message_ids=[2], subject_ids=[42])
+            self.assertEqual([item["source_ids"] for item in filtered["items"]], [["h:0:important_info:1"]])
+        with index.connect(self.path) as db:
+            prefix, args = search._message_candidates(db, "group_7", 0, found["effective_filters"])
+            query = f"SELECT m.id FROM memory_items m NOT INDEXED WHERE {prefix} 1"
+            plan = " ".join(row[3] for row in db.execute("EXPLAIN QUERY PLAN " + query, args))
+            self.assertIn("idx_md_session_ts", plan)
+            self.assertIn("idx_memory_items_scope", plan)
+
+    async def test_wide_time_range_switches_plans_without_capping_candidates(self):
+        self.seed()
+        search = HistorySearch(self.path)
+        search.lexical_sources = {"fts"}
+        with patch("src.plugins.llm_chat.retrieval._TIME_SHORTLIST_ROWS", 1):
+            found = await search.search("group_7", query="second third", mode="keyword", since="2026-10-01")
+            self.assertEqual(found["metrics"]["candidate_counts"]["fts"], 2)
+            with index.connect(self.path) as db:
+                self.assertEqual(search._message_candidates(db, "group_7", 0, found["effective_filters"]), ("", []))
 
     async def test_fts_deadline_leaves_time_for_original_scan(self):
         self.seed()

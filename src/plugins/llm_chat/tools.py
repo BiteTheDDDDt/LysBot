@@ -290,7 +290,6 @@ def format_sent_voice_for_memory(sent: Optional[Dict[str, Any]]) -> str:
 
 
 _image_context: ContextVar[Optional[Dict[str, Any]]] = ContextVar("image_context", default=None)
-_image_last_sent_at: Dict[str, float] = {}
 
 
 def set_image_context(
@@ -767,11 +766,6 @@ async def generate_image(
             return MediaValidationFailure("所选原图已过期或不属于当前会话，请用户引用或重发图片；不能仅凭文字描述重画。")
 
     scope_key = f"group:{group_id}" if group_id else f"private:{user_id}"
-    cooldown = max(0.0, float(config.image_gen_cooldown))
-    remaining = cooldown - (time.monotonic() - _image_last_sent_at.get(scope_key, 0.0))
-    if remaining > 0:
-        return MediaExecutionFailure(f"生图还在冷却，约 {remaining:.0f} 秒后可用")
-
     try:
         reference_args = {"reference_images": originals} if originals else {}
         generated = await generate_image_bytes(clean_prompt, orientation=orientation, **reference_args)
@@ -788,13 +782,6 @@ async def generate_image(
     except Exception as exc:
         logger.error(f"[generate_image] QQ投递明确失败 scope={scope_key}: {failure_summary(exc)}")
         return MediaExecutionFailure("图片已生成，但 QQ 投递失败")
-
-    _image_last_sent_at[scope_key] = time.monotonic()
-    if len(_image_last_sent_at) > 1000:
-        expiry = time.monotonic() - max(3600.0, cooldown)
-        for key, sent_at in list(_image_last_sent_at.items()):
-            if sent_at < expiry:
-                _image_last_sent_at.pop(key, None)
 
     ctx["sent_in_round"] = True
     output_reference = image_reference_store.remember(
@@ -816,16 +803,13 @@ async def generate_image(
     }
     _image_context.set(ctx)
 
-    if config.image_gen_describe_output:
+    if config.image_gen_describe_output and role_available("vision"):
         try:
-            import base64 as _b64
-
             from .models import current_session_id, model_manager
 
-            image_b64 = _b64.b64encode(generated.image_bytes).decode("ascii")
             description = (
                 await model_manager.describe_image(
-                    image_b64,
+                    output_reference.base64,
                     session_id=current_session_id.get(),
                 )
             ).strip()
@@ -1091,7 +1075,7 @@ async def get_group_facts(scope: str, user_id: str = "", describe: bool = False,
             or (scope != "members" and (query or role))
             or (scope not in {"members", "notices"} and (offset or limit != 15))):
         return json.dumps(failure("invalid_group_facts_query", invalid=True))
-    if scope in {"group", "members", "leadership", "notices"} and not user_id:
+    if scope in {"group", "members", "leadership", "bot_admin", "notices"} and not user_id:
         if scope == "group":
             result = await group_details(bot, group_id)
             if result["items"] and (include_avatar or describe):
@@ -1103,7 +1087,7 @@ async def get_group_facts(scope: str, user_id: str = "", describe: bool = False,
         else:
             result = await member_directory(bot, group_id, scope, query, role, offset, limit)
         ensure_current_session()
-        if scope in {"members", "leadership"}:
+        if scope in {"members", "leadership", "bot_admin"}:
             _register_group_members(group_id, result["items"])
         return json.dumps(result, ensure_ascii=False)
 

@@ -8,7 +8,16 @@ _REPLAYABLE = {"query_history", "recall_history", "read_history", "search_web", 
 def research_hint(run, tools):
     """Guide the next step from observed channels, not from keywords in chat."""
     catalog = {t["function"]["name"]: t["function"].get("parameters", {}) for t in tools}
-    guide = [f"检索进度：已调用 {run.tool_calls} 次，剩约 {int(run.remaining())} 秒。够回答就交接。"]
+    from .config import config
+
+    remaining = config.agent_max_tool_calls - run.tool_calls
+    guide = [f"检索进度：已用 {run.tool_round}/{config.llm_max_tool_rounds} 轮，"
+             f"{run.tool_calls}/{config.agent_max_tool_calls} 次调用，剩约 {int(run.remaining())} 秒。"]
+    if not catalog or remaining <= 0:
+        return guide[0] + "现在用已有结果完成交接。"
+    if run.no_new_evidence_calls:
+        guide.append(f"最近完成的 {run.no_new_evidence_calls} 次读取未见新来源或统计结果。")
+    guide.append("对照用户要的结果，能交付就结束。只有具体缺口会改变答案或下一步行动时才沿新线索继续，跳过无关背景和重复查询。")
     used = {m["platform"] for m in run.tool_metrics if m.get("platform")}
     if used:
         from .community import SOURCE_FOCUS
@@ -20,9 +29,9 @@ def research_hint(run, tools):
                 guide.append("若还缺这类依据可换源：" + "，".join(missing) + "。")
     if "read_community" in catalog and run.community_refs:
         guide.append("优先展开最相关的代表性来源，按需再读。")
-    if catalog:
-        guide.append("独立查询同轮并行。")
-    if "report_progress" in catalog:
+    if remaining > 1:
+        guide.append(f"独立查询可并行，本轮最多再调用 {remaining} 次。")
+    if remaining > 1 and "report_progress" in catalog:
         guide.append("还要继续查且有新发现或阻碍时，先用 report_progress 说一句具体进展，与后续查询同轮发起。")
     return "".join(guide)
 

@@ -60,7 +60,7 @@ class ReplyFormatPlanningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(messages[0][-2], messages[1][-2])
         self.assertIn("render_ms", result.agent_run.turn_timing)
 
-    async def test_legacy_and_missing_layout_use_final_length_and_respect_explicit_text(self):
+    async def test_long_code_uses_forward_unless_user_requests_text(self):
         from src.plugins.llm_chat.reply_documents import GroupForward, prepare_document
 
         manager = models.ModelManager()
@@ -74,7 +74,7 @@ class ReplyFormatPlanningTests(unittest.IsolatedAsyncioTestCase):
             (body, None, "一句足够", "text"),
             (body, "text", answer, "text"),
             (json.dumps(plan), None, answer, "forward"),
-            (json.dumps({**plan, "reply_format": "text"}), None, answer, "text"),
+            (json.dumps({**plan, "reply_format": "text"}), None, answer, "forward"),
             (json.dumps({**plan, "reply_format": "forward"}), "text", answer, "text"),
             (json.dumps({**plan, "reply_format": "text"}), "markdown_card", answer, "markdown_card"),
         ):
@@ -97,6 +97,45 @@ class ReplyFormatPlanningTests(unittest.IsolatedAsyncioTestCase):
                     lead, attachment = await prepare_document(result, expected, QQAddressing())
                     self.assertEqual(lead.text, "这个版本可以直接运行")
                     self.assertEqual(attachment.payload, GroupForward(body))
+
+    async def test_long_group_report_underestimated_by_planner_keeps_sources_outside(self):
+        from src.plugins.llm_chat.reply_documents import overflow_layout, prepare_document
+
+        manager = models.ModelManager()
+        adapter = models.OpenAICompatibleAdapter("openai:test", "dummy", "https://example.test/v1", "test")
+        self.addAsyncCleanup(adapter.client.close)
+        plan = json.dumps({"response_mode": "factual", "verify_group_identity": False,
+                           "content": "比较几条路线", "reply_format": "text", "reply_mode": "detailed"})
+        links = ["https://example.test/a", "https://example.test/b"]
+        answer = "坐地铁最快\n\n" + "\n".join([f"- 线路 {i}，约 {10+i} 分钟" for i in range(20)] + links)
+        self.assertLess(len(answer), 500)
+        self.assertIsNone(overflow_layout("直达车快十分钟\n\n" + links[0]))
+        for requested in (None, "text"):
+            with (
+                self.subTest(requested=requested),
+                patch.object(manager, "_resolve_candidates", return_value=("openai:test", ["openai:test"])),
+                patch.object(manager, "get_or_build_adapter", return_value=adapter),
+                patch.object(adapter, "_create_completion", AsyncMock(side_effect=[
+                    make_response(FakeToolMessage([], content=plan)),
+                    make_response(FakeToolMessage([], content=answer)),
+                ])) as complete,
+            ):
+                result = await manager.run_turn([models.Message("user", "比较一下")], session_id="group_7",
+                                                reply_policy=ReplyPolicy(requested_format=requested))
+                self.assertEqual(complete.await_count, 2)
+                self.assertEqual(result.agent_run.reply_format_choice, "text")
+                self.assertEqual(result.reply_policy.reply_format, requested or "markdown_card")
+                self.assertEqual(str(result), answer)
+                if not requested:
+                    with patch("src.plugins.llm_chat.reply_documents.render_markdown_card", return_value=b"png") as draw:
+                        doc, = await prepare_document(result, "markdown_card", QQAddressing(mention=55))
+                    self.assertEqual([seg.data["qq"] for seg in doc.payload if seg.type == "at"], ["55"])
+                    self.assertEqual([seg.type for seg in doc.payload[-2:]], ["image", "text"])
+                    self.assertEqual(doc.payload[:-2].extract_plain_text().strip(), "坐地铁最快")
+                    self.assertIn("线路 19", draw.call_args.args[0])
+                    for link in links:
+                        self.assertNotIn(link, draw.call_args.args[0])
+                        self.assertIn(link, doc.payload[-1].data["text"])
 
     async def test_explicit_empty_silence_skips_fallback_and_chat_only_for_optional_turns(self):
         manager = models.ModelManager()

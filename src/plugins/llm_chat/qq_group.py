@@ -1,6 +1,8 @@
 """Live OneBot group and member data scoped to the current conversation."""
 from datetime import UTC, datetime
 
+from nonebot import get_driver
+
 from src.group_speech import all_muted, mute_until
 from src.onebot_accounts import group_bot_ids
 
@@ -50,10 +52,15 @@ def member_item(row, scope, self_id, observed):
 
 async def member_directory(bot, group_id, scope, query, role, offset, limit):
     rows = await bot.get_group_member_list(group_id=group_id, no_cache=True)
+    # Match the configured operator against the current roster only. Never send
+    # private account IDs to the gateway as lookup arguments or to other groups.
+    operators = {str(uid) for uid in get_driver().config.superusers} if scope == "bot_admin" else None
     needle = query.strip().casefold()
     matches = []
     for row in rows:
         if not row.get("user_id") or str(row.get("group_id", group_id)) != str(group_id):
+            continue
+        if operators is not None and str(row["user_id"]) not in operators:
             continue
         if scope == "leadership" and row.get("role") not in {"owner", "admin"}:
             continue
@@ -66,8 +73,15 @@ async def member_directory(bot, group_id, scope, query, role, offset, limit):
     if scope == "members":
         return _page(matches, offset, limit, lambda row, at: member_item(row, scope, bot.self_id, at))
     observed = _observed()
-    return {"status": "ok", "items": [member_item(row, scope, bot.self_id, observed) for row in matches],
-            "observed_at": observed, "total": len(matches)}
+    items = [member_item(row, scope, bot.self_id, observed) for row in matches]
+    if scope == "bot_admin":
+        items = [item for item in items if not item["is_bot"]]
+        for item in items:
+            item["excerpt"] += " · 当前 Bot 的管理者"
+        if not items:
+            return {"status": "empty", "items": [], "observed_at": observed, "total": 0,
+                    "note": "本群成员列表里未确认到 Bot 管理者。"}
+    return {"status": "ok", "items": items, "observed_at": observed, "total": len(items)}
 
 
 def _page(rows, offset, limit, render):

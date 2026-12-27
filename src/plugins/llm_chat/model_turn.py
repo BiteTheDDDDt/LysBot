@@ -274,7 +274,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         planning_messages.append(Message("system", (
             "JSON 的 addressing 可修正暂定送达，空数组或 null 清除对应选择。"
             + ADDRESSING_GUIDE
-            + "引用限 QQ 候选，收话人和 @ 还可选本轮 get_group_facts(scope=member) 确认的群成员。"
+            + "引用限 QQ 候选，收话人和 @ 还可选本轮 get_group_facts 确认的群成员。"
             "媒体送达沿用原计划。只在请人补图时在顶层填 requested_image_from 为该人的候选 QQ 号。"
         )))
     if runner.reply_policy and runner.reply_policy.scene == "fact_check":
@@ -364,8 +364,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         runner.reply_policy = replace(policy, detailed=runner.reply_mode == "detailed" and policy.scene in {"chat", "multiuser"}, tiny=runner.reply_mode == "tiny")
     can_attach = allow_format and runner.text_parts != 0 and not runner.media_delivered and not media_failure
     chosen = (policy.requested_format or runner.reply_format) if can_attach else "text"
-    missing_layout = (can_attach and chosen == "text" and not policy.requested_format
-                      and runner.reply_format_choice != "text")
+    auto_layout = can_attach and chosen == "text" and not policy.requested_format
     long_reply = chosen != "text" or (runner.reply_policy and runner.reply_policy.detailed)
     if chosen != "text":
         runner.reply_policy = replace(runner.reply_policy, reply_format=chosen, text_parts=1)
@@ -382,7 +381,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         rendering_messages.append(Message(role="system", content=addressing.rendering_hint(allow_inline=allow_inline)))
     if runner.reply_policy:
         old_hint, final_hint = policy.system_hint(), runner.reply_policy.system_hint()
-        if missing_layout:
+        if auto_layout and (long_reply or runner.reply_format_choice != "text"):
             final_hint += "按本轮原话决定需要交付什么，交接中无关的长篇材料略过。确需长文时，首行给简短结论，空一行再写完整正文。"
         if long_reply:
             final_hint += (
@@ -426,10 +425,10 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         raise
     render_usage = getattr(result, "usage", None)
     rendered = str(result).strip()
-    # Only resolve an absent format after Chat has produced the actual body.
-    # An explicit text choice is valid even for long replies.
-    if missing_layout and len(rendered) > DETAILED_REPLY.max_chars:
-        runner.reply_policy = replace(runner.reply_policy, reply_format="forward", text_parts=1)
+    if auto_layout:
+        from .reply_documents import overflow_layout
+        if layout := overflow_layout(rendered):
+            runner.reply_policy = replace(runner.reply_policy, reply_format=layout, text_parts=1)
     invalid_explanation = media_failure and (not rendered or rendered == INVALID_REPLY
                                              or rendered.startswith(("{", "[", "```")))
     if invalid_explanation:

@@ -105,6 +105,14 @@ class MemorySnapshotTests(unittest.IsolatedAsyncioTestCase):
             run.memory_path, run.memory_generation = self.path, 0
             await run.validate_scope()
         await self.memory.enrich_message(2, msg, "已识图", 7)
+        # The observed window still covers the same incoming messages. A
+        # derived assertion must retain exact support even after enrichment.
+        await runs[0].validate_scope()
+        for run in runs[1:]:
+            with self.assertRaises(TurnSuperseded):
+                await run.validate_scope()
+        with connect(self.path) as db:
+            db.execute("UPDATE messages_detail SET content='改口了' WHERE id=?", (msg.source_id,))
         for run in runs:
             send = AsyncMock()
             with self.assertRaises(TurnSuperseded):

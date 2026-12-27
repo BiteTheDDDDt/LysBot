@@ -112,7 +112,6 @@ class RuntimeConfig(Config):
     google_tts_max_concurrency: int = 2
     image_gen_default_size: str = "1024x1024"
     image_gen_max_prompt_chars: int = 1000
-    image_gen_cooldown: float = 60.0
     image_gen_max_concurrency: int = 1
     image_gen_max_bytes: int = 15 * 1024 * 1024
     image_gen_describe_output: bool = True  # 发送后用 vision 描述实际成品并写入记忆

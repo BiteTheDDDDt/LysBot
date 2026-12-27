@@ -967,6 +967,9 @@ class MemoryManager:
         Source UPDATE triggers rebuild its search projection. A reset/deletion
         must never turn late image analysis into a new message or a new session.
         """
+        from .memory_changes import enrichment_hash
+        from .memory_index import digest
+
         session_id = self._get_session_id(user_id, group_id)
         async with self._session_lock(session_id):
             if session_id not in self._cache:
@@ -975,6 +978,9 @@ class MemoryManager:
                 await self._save_session(session_id)
             if not message.source_id:
                 return False
+            # Do not overwrite a concurrent edit or certify it as a normal expansion.
+            before = message.content
+            transition = enrichment_hash(digest(before), digest(content), message.sender_id, message.timestamp)
             updated = [replace(m, content=content) if m.source_id == message.source_id else m
                        for m in self._cache.get(session_id, [])]
             # QQ may resolve a quoted sender after the initial insert or even after a decision.
@@ -985,10 +991,12 @@ class MemoryManager:
                 async with measured_write_lock(self._write_lock, "memory.enrich_message"):
                     try:
                         cursor = await db.execute(
-                            "UPDATE messages_detail SET content=?, interaction_json=CASE WHEN ? IS NULL "
+                            "UPDATE messages_detail SET content=?, enrichment_hash=?, interaction_json=CASE WHEN ? IS NULL "
                             "THEN interaction_json ELSE json_patch(COALESCE(interaction_json,'{}'),?) END "
-                            "WHERE id=? AND session_id=? AND role='user'",
-                            (content, metadata, metadata, message.source_id, session_id),
+                            "WHERE id=? AND session_id=? AND role='user' AND is_thinking=0 "
+                            "AND content=? AND sender_id IS ? AND timestamp=?",
+                            (content, transition, metadata, metadata, message.source_id, session_id,
+                             before, message.sender_id, message.timestamp),
                         )
                         changed = cursor.rowcount
                         await cursor.close()
