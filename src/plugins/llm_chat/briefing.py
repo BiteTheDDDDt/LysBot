@@ -40,7 +40,7 @@ from .card_renderer import save_card_image
 from .card_templates import BRIEFING_TITLE, render_card, format_usage_lines, briefing_member_section, MEMBER_LIMIT
 
 TOPIC_LIMIT = 5
-BRIEFING_ART_SIZE = (1600, 900)
+BRIEFING_COVER_SIZE = (1600, 900)
 BRIEFING_MAX_ATTEMPTS = 3
 BRIEFING_RETRY_MINUTES = 30
 # Skip recovery only after confirmed publication or a final quiet-window check.
@@ -431,13 +431,16 @@ def _briefing_references(style: str, group_id: int, target_date: date) -> list[s
     return references
 
 
-def _decode_briefing_art(raw: bytes) -> Image.Image:
+def _decode_briefing_art(raw: bytes, *, cover: bool = False) -> Image.Image:
     with Image.open(BytesIO(raw)) as source:
         ratio = source.width / source.height
-        if not 1.5 <= ratio <= 2.0:
+        if ratio <= 1 or (cover and not 1.5 <= ratio <= 2.0):
             raise ValueError(f"简报插画比例不适合横幅: {source.width}x{source.height}")
+        if not cover:
+            # Comics include lettering. Let the card fit the whole page to its column once.
+            return source.convert("RGB")
         with source.convert("RGB") as image:
-            return ImageOps.fit(image, BRIEFING_ART_SIZE, Image.Resampling.LANCZOS)
+            return ImageOps.fit(image, BRIEFING_COVER_SIZE, Image.Resampling.LANCZOS)
 
 
 async def generate_briefing_portrait(
@@ -456,7 +459,7 @@ async def generate_briefing_portrait(
             generate_image(prompt, orientation="landscape", reference_images=refs or None),
             timeout=max(1.0, float(config.briefing_portrait_timeout)),
         )
-        portrait = await asyncio.to_thread(_decode_briefing_art, result.image_bytes)
+        portrait = await asyncio.to_thread(_decode_briefing_art, result.image_bytes, cover=True)
         card_data["portrait_status"] = "generated"
         card_data["portrait_model"] = result.model_spec
         logger.info(f"[每日简报] 群像已生成 group={group_id} model={result.model_spec}")
@@ -473,7 +476,7 @@ def build_member_portrait_prompt(card_data: dict) -> str:
         raise ValueError("no_member_portrait_material")
     scenes = [{"昵称": m.get("name", ""), "人格标签": m.get("personality_tag", m.get("model_archetype", "")),
                "特质短评": m["comment"]} for m in members]
-    prompt = (f"创作一张16:9横幅黑白漫画，画面从左边铺到右边，没有外部补白。共有{len(scenes)}人，"
+    prompt = (f"创作一张3:2横向黑白漫画，画面从左边铺到右边，没有外部补白。共有{len(scenes)}人，"
               f"按人物特质自由安排{len(scenes)}个分镜。一人一格，格子可以斜切、横贯或大小错落，铺满整页。"
               "以附图的原作黑白分镜为视觉基准：清晰稀疏的墨线、大块纯黑与留白、少量网点、几何切面的发块，"
               "用简洁的五官与纤细的姿态表达情绪。背景只保留能说明动作的道具和场景轮廓，避免密集排线、花边与装饰性纹样。"
@@ -502,6 +505,7 @@ async def generate_member_portraits(
         )
         image = await asyncio.to_thread(_decode_briefing_art, result.image_bytes)
         card_data["member_portrait_status"] = "generated"
+        logger.info(f"[每日简报] 个人漫画已生成 group={group_id} 原图={image.width}x{image.height}")
         return image
     except Exception as error:
         card_data["member_portrait_status"] = "failed"

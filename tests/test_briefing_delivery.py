@@ -132,7 +132,7 @@ class BriefingRenderTests(unittest.TestCase):
         self.assertEqual(block.entries, [])
         prompt = briefing.build_member_portrait_prompt({"active_members": members})
         self.assertIn("特质", prompt)
-        self.assertIn("16:9", prompt)
+        self.assertIn("3:2", prompt)
         self.assertIn("4个分镜", prompt)
         three = briefing.build_member_portrait_prompt({"active_members": members[:3]})
         self.assertIn("3个分镜", three)
@@ -369,6 +369,37 @@ class BriefingDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(card["portrait_prompt"], generate.await_args.args[0])
         self.assertEqual(card["portrait_status"], "generated")
         self.assertFalse(any(isinstance(value, (bytes, Image.Image)) for value in card.values()))
+
+    async def test_member_comic_keeps_all_four_edges_at_full_card_width(self):
+        card = {"active_members": [{"name": "甲", "personality_tag": "手艺人", "comment": "拆掌机"}]}
+        for w, h in ((1536, 1024), (1600, 900), (1600, 800), (1200, 900)):
+            with self.subTest(size=(w, h)), Image.new("RGB", (w, h), "white") as source:
+                # Mark the outer edges where the model may draw names and captions.
+                draw = ImageDraw.Draw(source)
+                draw.rectangle((0, 0, w - 1, 19), fill="red")
+                draw.rectangle((0, h - 20, w - 1, h - 1), fill="blue")
+                draw.rectangle((0, 0, 19, h - 1), fill="lime")
+                draw.rectangle((w - 20, 0, w - 1, h - 1), fill="yellow")
+                raw = BytesIO()
+                source.save(raw, format="PNG")
+                result = SimpleNamespace(image_bytes=raw.getvalue())
+                with (
+                    patch.object(briefing, "_briefing_references", return_value=[]),
+                    patch.object(briefing, "generate_image", AsyncMock(return_value=result)),
+                ):
+                    comic = await briefing.generate_member_portraits(card, 123)
+                self.assertIsNotNone(comic)
+                with comic, briefing.render_briefing_image(card, "测试", 123, "今天", "", member_portraits=comic) as image:
+                    width = card_renderer.CARD_BODY_WIDTH
+                    x = image.width // 2
+                    middle = [image.getpixel((x, y)) for y in range(image.height)]
+                    self.assertTrue((255, 0, 0) in middle, "comic top edge missing")
+                    top = middle.index((255, 0, 0))
+                    height = round(width * h / w)
+                    self.assertEqual(middle[top + height - 2], (0, 0, 255))
+                    y = top + height // 2
+                    self.assertEqual(image.getpixel((x - width // 2 + 1, y)), (0, 255, 0))
+                    self.assertEqual(image.getpixel((x + width // 2 - 2, y)), (255, 255, 0))
 
     async def test_member_portrait_uses_official_refs_and_rejects_vertical_output(self):
         card = {"active_members": [{"name": "甲", "personality_tag": "手艺人", "comment": "拆掌机"}]}
