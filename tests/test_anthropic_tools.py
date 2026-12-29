@@ -14,6 +14,7 @@ from src.plugins.llm_chat.agent_runner import AgentRunner, current_run
 from src.plugins.llm_chat.openai_compat import chat_wire_message
 from src.plugins.llm_chat.providers import model_supports_forced_tools
 from src.plugins.llm_chat.model_types import OUTPUT_SCHEMA_EXTRA_KEY, _step_tokens
+from src.plugins.llm_chat.network_retry import ResponseError
 from src.plugins.llm_chat.qq_addressing import MessageTarget, QQAddressing
 from src.plugins.llm_chat.reply_policy import ReplyPolicy
 
@@ -218,7 +219,7 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
                     requests.append(request)
                     return httpx.Response(400, json={"error": error})
 
-                with self.anthropic_transport(endpoint), self.assertRaises(httpx.HTTPStatusError):
+                with self.anthropic_transport(endpoint), self.assertRaises(ResponseError):
                     _, kwargs, *_ = adapter.prepare_request([models.Message("user", "plan")], extra)
                     await adapter._create_completion(None, kwargs)
                 self.assertEqual(len(requests), 1)
@@ -231,7 +232,7 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
             requests.append(json.loads(request.content))
             return httpx.Response(400, json={"error": "output_config is not supported"})
 
-        with self.anthropic_transport(reject_both), self.assertRaises(httpx.HTTPStatusError):
+        with self.anthropic_transport(reject_both), self.assertRaises(ResponseError):
             _, kwargs, *_ = adapter.prepare_request([models.Message("user", "plan")], schema_extra)
             await adapter._create_completion(None, kwargs)
         self.assertEqual(len(requests), 2)
@@ -631,6 +632,7 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
 
         class FakeResponse:
             status_code = 200
+            is_success = True
             def __init__(self, content): self.content = content
             def raise_for_status(self): pass
             def json(self): return {"content": self.content, "stop_reason": "end_turn"}
@@ -665,6 +667,7 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
         requests = []
 
         class FakeResponse:
+            is_success = True
             def raise_for_status(self): pass
             def json(self): return {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn"}
 
@@ -708,6 +711,7 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
 
         class FakeResponse:
             status_code = 200
+            is_success = True
             def __init__(self, content): self.content = content
             def raise_for_status(self): pass
             def json(self): return {"content": self.content, "stop_reason": "tool_use" if any(
@@ -762,6 +766,7 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
 
         class FakeResponse:
             status_code = 200
+            is_success = True
             def __init__(self, data): self.data = data
             def raise_for_status(self): pass
             def json(self): return self.data
@@ -798,6 +803,7 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
         }
         class FakeResponse:
             status_code = 200
+            is_success = True
             def raise_for_status(self): pass
             def json(self): return response
         class FakeHTTP:
@@ -825,6 +831,7 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
                 ]
                 class FakeResponse:
                     status_code = 200
+                    is_success = True
                     def __init__(self, data): self.data = data
                     def raise_for_status(self): pass
                     def json(self): return self.data
@@ -904,6 +911,7 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
 
         class FakeAnthropicResponse:
             status_code = 200
+            is_success = True
             def raise_for_status(self): pass
             def json(self): return {"content": [{"type": "text", "text": "Claude finished"}], "stop_reason": "end_turn"}
 
@@ -1015,6 +1023,7 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
         async def reject_response(data, *, choice=None):
             class FakeResponse:
                 status_code = 200
+                is_success = True
                 def raise_for_status(self): pass
                 def json(self): return data
             class FakeHTTP:

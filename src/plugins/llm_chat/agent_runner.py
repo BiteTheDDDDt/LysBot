@@ -16,6 +16,7 @@ from .config import config
 from .delivery import has_message_receipt, is_definite_send_failure
 from .logging_setup import general_logger
 from .model_types import _step_tokens, current_model_call
+from .network_retry import ResponseError
 from .response_safety import INVALID_REPLY, is_tool_call_text
 from .source_links import citation_tokens
 
@@ -1145,6 +1146,9 @@ class AgentRunner:
                 return MediaFailureResponse(media_failure_reply, usage=accumulated_usage)
             # 降为 warning：fallback 链会接管，最终全部失败时由 ModelManager 打 error
             log.warning(f"[adapter] {backend.model_name} API 调用异常: {error_summary(e)}")
+            if isinstance(e, ResponseError):
+                e.usage = accumulated_usage
+                raise
             error = RuntimeError(f"API 请求出现错误: {error_summary(e)}")
             error.usage = accumulated_usage
             raise error from e

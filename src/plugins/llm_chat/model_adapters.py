@@ -12,6 +12,7 @@ from openai import AsyncOpenAI
 from .config import config, get_tool_usage_prompt
 from .image_references import image_data_url
 from .llm_logger import native_usage
+from .network_retry import ResponseError
 from .openai_compat import chat_wire_message, normalize_chat_kwargs, requires_responses, tool_completion
 from .providers import parse_spec, model_supports_tools, model_supports_forced_tools
 from .streaming import collect_completion
@@ -649,7 +650,8 @@ class ClaudeAdapter(ModelAdapter):
                 retry_payload = {key: value for key, value in payload.items() if key != "output_config"}
                 response = await http.post(self.messages_url, headers=headers,
                                            json=retry_payload, timeout=kwargs.get("timeout"))
-        response.raise_for_status()
+        if not response.is_success:
+            raise ResponseError.from_http(response, prefix="Anthropic ")
         data = response.json()
         blocks = data.get("content") or []
         text = "\n".join(block["text"] for block in blocks
