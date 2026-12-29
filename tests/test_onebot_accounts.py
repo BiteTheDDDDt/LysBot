@@ -134,6 +134,20 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(get_service_bot(), self.main if ready else None)
             await self.assert_business_access(self.main, ready)
 
+    async def test_official_speech_refresh_skips_virtual_member_lookup_by_default(self):
+        await self.accounts.observe(self.bots, 0)
+        with patch.dict("os.environ", QQ_OFFICIAL_CHANNEL="true", QQ_OFFICIAL_ALLOW_VIRTUAL_IDS="false"):
+            await self.accounts.refresh_speech(self.main, 2)
+        self.main.get_group_member_info.assert_not_awaited()
+        self.main.get_group_info.assert_awaited()
+
+    async def test_official_speech_refresh_can_try_configured_virtual_numeric_id(self):
+        await self.accounts.observe(self.bots, 0)
+        with patch.dict("os.environ", QQ_OFFICIAL_CHANNEL="true", QQ_OFFICIAL_ALLOW_VIRTUAL_IDS="true"):
+            await self.accounts.refresh_speech(self.main, 2)
+        self.main.get_group_member_info.assert_awaited_once()
+        self.main.get_group_info.assert_awaited()
+
     async def test_exclusive_group_uses_its_member_and_shared_group_has_one_owner(self):
         from src.onebot_accounts import owned_group_lists
         await self.accounts.observe(self.bots, 0)

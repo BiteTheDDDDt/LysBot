@@ -111,6 +111,12 @@ services:
 
 双账号需两条独立的 OneBot 会话，同时设置两个不同的数字 QQ 号 `ONEBOT_PRIMARY_QQ` 和 `ONEBOT_STANDBY_QQ`。账号归属、接管条件和暂停恢复见 [QQ 账号状态与主备](configuration.md#qq-账号状态与主备)。
 
+### QQ 官方机器人经 Gensokyo-NewQQ 接入
+
+网关启用数组消息段和 OneBot 扩展字段，LysBot 设置 `QQ_OFFICIAL_CHANNEL=true`。带 `msg_idx` 的引用按会话匹配本地近期消息，缓存未命中时使用随事件发送的引用正文，作者记为未知。群工具使用网关的 `get_group_announces`，并标注已见成员缓存与官方 API 权限错误。成员头像使用已见事件的 QQ 头像地址，戳一戳在此模式下关闭。
+
+机器人虚拟 ID 默认不用于单成员禁言查询。网关确认支持该查询时可设置 `QQ_OFFICIAL_ALLOW_VIRTUAL_IDS=true`。引用和头像缓存使用数据目录下的 `qq-official-messages.sqlite3`，读取时限为七天，写入时保留最多 4096 条索引。
+
 ## 已有 NapCat 部署
 
 仅当已有可运行的 NapCat，且 WebUI 和挂载与[旧服务配置](../compose.yaml)兼容时使用下面的脚本。先查状态，尚未登录才取二维码，账号所有者确认登录后再写配置。
