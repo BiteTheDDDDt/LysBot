@@ -40,6 +40,17 @@ def tool_completion(tool_id="toolu_cross"):
 
 
 class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
+    def test_group_speakers_are_preserved_in_native_messages(self):
+        adapter = self.adapter()
+        _, _, formatted, _, _ = adapter.prepare_request([
+            models.Message("user", "hello", name="Alice"),
+            models.Message("user", "【发言人：小明】\n你好", name="小明"),
+        ])
+        self.assertEqual(adapter._anthropic_messages(formatted, "", []), [
+            {"role": "user", "content": [{"type": "text", "text": "【发言人：Alice】\nhello"}]},
+            {"role": "user", "content": [{"type": "text", "text": "【发言人：小明】\n你好"}]},
+        ])
+
     def adapter(self, model_id="claude-sonnet-4-6"):
         return model_adapters.ClaudeAdapter(
             f"anthropic:{model_id}", "test-key", "https://example.test", model_id,

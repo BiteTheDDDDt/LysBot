@@ -138,7 +138,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
         async with await client.chat.completions.create(**stream_kwargs) as raw_stream:
             return await collect_completion(raw_stream)
 
-    def _format_messages(self, messages: List[Message]) -> List[Dict[str, Any]]:
+    def _format_messages(self, messages: List[Message], *, supports_names=True) -> List[Dict[str, Any]]:
         formatted = []
         for msg in messages:
             msg_dict = {"role": msg.role}
@@ -146,7 +146,10 @@ class OpenAICompatibleAdapter(ModelAdapter):
                 msg_dict["reasoning_details"] = msg.reasoning_details
             text = msg.content
             if msg.name:
-                if re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", msg.name):
+                if not supports_names:
+                    if msg.role == "user" and not (text or "").startswith("【发言人："):
+                        text = f"【发言人：{msg.name}】\n{text or ''}"
+                elif re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", msg.name):
                     msg_dict["name"] = msg.name
                 else:
                     name_hash = hashlib.md5(msg.name.encode("utf-8")).hexdigest()[:8]
@@ -353,7 +356,7 @@ class ClaudeAdapter(ModelAdapter):
         if required_tool and not model_supports_forced_tools(self.model_name, merged_extra):
             raise RuntimeError(f"模型 {self.model_name} 不支持强制 Anthropic tool_choice")
         selected_tools = get_chat_tools(required_tool) if supports_tools else []
-        formatted = OpenAICompatibleAdapter._format_messages(self, messages)
+        formatted = OpenAICompatibleAdapter._format_messages(self, messages, supports_names=False)
         for message in formatted:
             if message.get("role") == "system" and isinstance(message.get("content"), str) and supports_tools:
                 message["content"] += get_tool_usage_prompt(required_tool or "", media_followup=media_followup)
