@@ -7,6 +7,7 @@ import nonebot
 
 nonebot.init()
 
+from src.plugins.llm_chat import turn_delivery
 from src.plugins.llm_chat import chat, followups, reply_documents
 from src.plugins.llm_chat.agent_runner import DeliveryUncertain, confirmed_reply
 from src.plugins.llm_chat.interaction import DecisionTrace
@@ -35,7 +36,7 @@ class DocumentReplyTests(unittest.IsolatedAsyncioTestCase):
     async def finish(self, answer, fmt="forward"):
         reply = ChatResponse(answer, model_spec="openai:test")
         reply.reply_policy = ReplyPolicy(reply_format=fmt, text_parts=1)
-        await chat._finish_response_turn(self.bot, self.event, 22, 7, direct=True, response=reply,
+        await turn_delivery.finish_response_turn(self.bot, self.event, 22, 7, response=reply,
                                          reply_policy=ReplyPolicy(), planner_decision=self.decision,
                                          planned_meme=None, trace=self.trace)
 

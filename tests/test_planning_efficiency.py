@@ -33,23 +33,23 @@ class ParticipationPromptTests(unittest.IsolatedAsyncioTestCase):
             ])),
             patch.object(planner.model_manager, "chat", AsyncMock(return_value='{"action":"silent"}')) as call,
         ):
-            followups.answered(group, "第一轮", direct=True, anchor_id=1, source_ids=(6, 5))
-            followups.answered(group, "第二轮", direct=True, anchor_id=2, source_ids=(8,))
-            followups.answered(group, "第一轮补充", direct=False, anchor_id=1, source_ids=(9,))
-            self.assertEqual(followups.request_start(group, (2, 1)), 5)
-            self.assertIsNone(followups.request_start(group, (1, 3)))
+            first = followups.answered(group, "第一轮", source_ids=(6, 5))
+            followups.answered(group, "第二轮", source_ids=(8,))
+            followups.answered(group, "第一轮补充", previous=first, source_ids=(9,))
+            options = followups.Options.collect([(1, followups.snapshot(group))])
+            self.assertEqual(options.request_start, 5)
             await planner.plan_chat_action(
                 session_id="group_42", group_id=group, current_message="当前原话",
                 current_source_ids=(10,), is_direct=False,
-                followup_anchors=(2, 1), followup_context=followups.context(group),
+                followup=options,
             )
             prompt = call.await_args.args[0][0].content
             for value in (name, "最初的请求", "朋友补充的条件", "蓝色的天", "另一个问题", "尚未写入", "第一轮补充", "第二轮"):
                 self.assertIn(value, prompt)
             self.assertNotIn("过早无关对话", prompt)
             self.assertEqual(prompt.count("当前原话"), 1)
-            followups.answered(group, "无来源的提示", direct=True, anchor_id=3)
-            self.assertIsNone(followups.request_start(group, (2, 3)))
+            followups.answered(group, "无来源的提示")
+            self.assertIsNone(followups.Options.collect([(1, followups.snapshot(group))]).request_start)
             await planner.plan_chat_action(session_id="group_42", group_id=group, current_message="直接问")
             self.assertIn("过早无关对话", call.await_args.args[0][0].content)
 
@@ -76,7 +76,7 @@ class ParticipationPromptTests(unittest.IsolatedAsyncioTestCase):
     async def test_modes_share_rules_before_turn_specific_data(self):
         call = AsyncMock(return_value='{"action":"silent"}')
         prompts = []
-        records = [{"followup_anchor_id": 77, "text": "上轮已发文字", "candidate_message_ids": [3]}]
+        options = followups.Options.collect([(1, (followups.Window(1, "上轮已发文字"),))])
         with (
             patch.object(planner, "_resolve_planner_context", AsyncMock(return_value="原始对话")),
             patch.object(planner.memory_manager, "self_context", AsyncMock(return_value="本群自我状态")),
@@ -84,7 +84,7 @@ class ParticipationPromptTests(unittest.IsolatedAsyncioTestCase):
         ):
             for i, kwargs in enumerate((
                 {},
-                {"is_direct": False, "followup_context": followups.context(1, records), "followup_anchors": (77,)},
+                {"is_direct": False, "followup": options},
                 {"trigger_kind": "poke"},
                 {"mode": "proactive", "is_direct": False},
             )):
@@ -107,7 +107,7 @@ class ParticipationPromptTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(field, prefix)
         self.assertNotIn("原始对话", prefix)
         self.assertIn("上轮已发文字", prompts[1])
-        self.assertIn("followup_anchor_id", prompts[1])
+        self.assertIn("responding_to", prompts[1])
         self.assertNotIn("repeat", prompts[3])
 
     async def test_repeat_only_uses_supplied_context_and_cannot_plan_side_effects(self):

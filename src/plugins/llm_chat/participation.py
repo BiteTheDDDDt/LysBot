@@ -65,6 +65,9 @@ class LLMBackend:
         if not isinstance(payload, dict) or payload.get("action") not in request.actions:
             raise ValueError("Planner 返回无效动作，终止本轮")
         # A model cannot nominate itself or another provider for the status card.
+        payload.pop("_call_id", None)
+        if call_id := getattr(result, "call_id", None):
+            payload["_call_id"] = call_id
         payload.pop("_stage", None)
         if payload.get("route") == "chat":
             payload["_stage"] = response_stage(result)

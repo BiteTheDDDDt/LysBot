@@ -32,6 +32,22 @@ READ_STATES = {"original", "native_search", "community_summary"}
 _runtime_path = None
 
 
+def _completion_text(message, backend):
+    """Resolve the provider's text field before validating a plan or inspecting its sources."""
+    content = getattr(message, "content", None)
+    if content or backend._uses_buffered_stream():
+        return content or ""
+    output = getattr(message, "output_text", None)
+    if isinstance(output, str) and output.strip():
+        return output
+    try:
+        data = message if isinstance(message, dict) else message.model_dump()
+        return data.get("content") or data.get("output_text") or ""
+    except (TypeError, ValueError, AttributeError) as error:
+        general_logger.debug(f"[adapter] final payload unavailable: {type(error).__name__}")
+        return ""
+
+
 def _context_chars(messages, sections, tools):
     """Count text on the final request. Never serialize image payloads for metrics."""
     sizes = {}
@@ -859,6 +875,8 @@ class AgentRunner:
         required_tool_attempted = False
         required_tool_forced = False
         media_attempted_during_call = False
+        from .conversation_style import plan_marker, unpack_plan
+        optional = getattr(self.reply_policy, "optional_participation", False)
         identity_evidence = None
         identity_observation = ""
         media_failure_reply = (
@@ -888,7 +906,14 @@ class AgentRunner:
                     f"content_len={len(getattr(message, 'content', None) or '')}"
                 )
 
+                content = (getattr(message, "content", None) or "") if tool_calls else _completion_text(message, backend)
+                plan = None
                 if not has_real_tool_calls:
+                    if tools_enabled and content:
+                        plan = unpack_plan(content, allow_silence=optional)
+                    if optional and plan and not plan["should_reply"]:
+                        # A decision to listen ends the turn before forced media or identity review.
+                        break
                     if required_tool and not required_tool_attempted:
                         if required_tool_forced or tool_round >= max_tool_rounds:
                             raise RuntimeError(f"模型未按要求调用 required_tool={required_tool}")
@@ -909,22 +934,18 @@ class AgentRunner:
                         )
                         continue
                     if tools_enabled and self.session_id.startswith("group_") and not media_attempted_during_call:
-                        from .conversation_style import unpack_plan
                         from .identity_guard import review_sources, verify_identity
 
-                        proposed = unpack_plan(message.content or "")
-                        silent = (proposed and not proposed["should_reply"]
-                                  and getattr(self.reply_policy, "optional_participation", False))
-                        if proposed and not silent and (self.identity_question or (proposed["verify_group_identity"] and proposed["response_mode"] != "social")):
+                        if plan and (self.identity_question or (plan["verify_group_identity"] and plan["response_mode"] != "social")):
                             self.identity_question = True
-                            refs = review_sources(self.evidence, proposed["content"])
+                            refs = review_sources(self.evidence, plan["content"])
                             if identity_evidence != frozenset(refs):
-                                identity_observation, usage = await verify_identity(self, proposed["content"], backend, client, kwargs, refs=refs)
+                                identity_observation, usage = await verify_identity(self, plan["content"], backend, client, kwargs, refs=refs)
                                 accumulated_usage = _add_usage(accumulated_usage, usage)
                                 identity_evidence = frozenset(refs)
                                 if ((self.identity_verdict or {}).get("status") == "insufficient"
                                         and kwargs.get("tools") and tool_round < max_tool_rounds):
-                                    formatted.append({"role": "assistant", "content": message.content})
+                                    formatted.append({"role": "assistant", "content": content})
                                     formatted.append({"role": "user", "content": identity_observation +
                                                       "。沿已有候选查找能说明对应关系的原话；没有新线索时交接现有依据与疑点。"})
                                     response = await self.step(backend, client, kwargs)
@@ -1123,22 +1144,6 @@ class AgentRunner:
             error.usage = accumulated_usage
             raise error from e
 
-        content = message.content or ""
-        if not content and not backend._uses_buffered_stream():
-            for attr in ("output_text",):
-                val = getattr(message, attr, None)
-                if isinstance(val, str) and val.strip():
-                    content = val
-                    break
-        if not content and not backend._uses_buffered_stream():
-            try:
-                if isinstance(message, dict):
-                    content = message.get("content") or message.get("output_text") or ""
-                elif hasattr(message, "model_dump"):
-                    md = message.model_dump()
-                    content = md.get("content") or md.get("output_text") or ""
-            except (TypeError, ValueError, AttributeError) as error:
-                log.debug(f"[adapter] final payload unavailable: {type(error).__name__}")
         if not content:
             log.warning(f"[adapter] {backend.model_name} 所有内容字段都为空")
             if not media_sent_during_call:
@@ -1149,18 +1154,14 @@ class AgentRunner:
                 raise error
 
         if tools_enabled:
-            from .conversation_style import unpack_plan, looks_like_plan
-            proactive = getattr(self.reply_policy, "scene", None) == "proactive"
-            plan = unpack_plan(content, require_reply_decision=proactive,
-                               allow_silence=getattr(self.reply_policy, "optional_participation", False))
-            if plan is None and looks_like_plan(content):
+            if plan is None and (marker := plan_marker(content)):
                 from .memory_index import digest
                 log.warning(f"[planner_format] run={self.id} model={backend.model_name} "
-                            f"length={len(content)} hash={digest(content)[:16]} raw={content[:1200]!r}")
+                            f"field={marker} length={len(content)} hash={digest(content)[:16]}")
                 error = ValueError("planner 返回了无效的规划格式")
                 error.usage = accumulated_usage
                 raise error
-            if proactive and plan is None:
+            if optional and plan is None:
                 self.should_reply = False
             if plan:
                 addressing = getattr(self.reply_policy, "addressing", None)
@@ -1173,7 +1174,7 @@ class AgentRunner:
                         and not addressing.is_bot_user(row.user_id)
                     ), None)
                 self.response_mode = plan["response_mode"]
-                self.should_reply = plan["should_reply"]
+                self.should_reply = not optional or plan["should_reply"]
                 self.reply_requirements = plan["reply_requirements"]
                 self.reply_mode = plan["reply_mode"]
                 self.reply_format = plan["reply_format"]

@@ -236,8 +236,8 @@ async def _render_social(manager, runner, instructions, background, request, *, 
     runner.planning_result = plan.reason
     runner.reply_mode = "tiny" if policy.tiny else "sentence"
     runner.text_parts = 1
-    runner.reply_policy = replace(policy, text_parts=1)
-    prompts = list(instructions)
+    runner.reply_policy = policy.resolve(mode=runner.reply_mode, text_parts=1)
+    prompts = [*instructions, Message("system", runner.reply_policy.system_hint(), context_section="reply_policy")]
     if policy.addressing and policy.addressing.audience:
         prompts.append(Message("system", policy.addressing.rendering_hint()))
     own = await _own_context(runner, request)
@@ -308,15 +308,11 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
             "直接说查到什么，顺手带上依据。"
         )))
     for instruction in instructions:
-        body = instruction.planning_content
-        if body is None:
-            # Direct callers may supply a single legacy policy-prefixed system message.
-            body = instruction.content.removeprefix(policy.system_hint()) if policy else instruction.content
+        body = instruction.planning_content if instruction.planning_content is not None else instruction.content
         if body:
             planning_messages.append(replace(instruction, content=body, planning_content=None))
     if policy:
-        mode = "tiny" if policy.tiny else "detailed" if policy.detailed else "sentence"
-        intent = f"场景 {policy.scene}，参与规划暂定 reply_mode={mode}。"
+        intent = f"场景 {policy.scene}，参与规划暂定 reply_mode={policy.mode}。"
         if policy.requested_format and allow_format:
             intent += f"群友指定投递方式 {policy.requested_format}。"
         planning_messages.append(Message("system", intent))
@@ -342,7 +338,8 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
             from .utils import clean_response
             from .reply_policy import finalize_reply_text
             intro = await manager._chat_impl(
-                [*instructions, *self_context, *(m for m in messages if m.role != "system"),
+                [*instructions, Message("system", policy.system_hint(), context_section="reply_policy"),
+                 *self_context, *(m for m in messages if m.role != "system"),
                  Message(role="system", content="媒体已准备好。写用户所需的媒体前短句，下一条消息由系统投递媒体。")],
                 model=model, role="chat", caller=caller + ":intro", session_id=session_id,
                 allow_fallback=allow_fallback, required_tool=None, media_followup=False,
@@ -379,22 +376,13 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     if optional_participation and not runner.should_reply:
         general_logger.info("[群聊参与] 执行规划选择旁听，跳过本轮文字生成")
         return ChatResponse("", usage=getattr(plan, "usage", None))
-    # The execution planner has the latest context and can shorten or expand
-    # ordinary replies. An earlier participation decision is only provisional.
-    if policy and policy.scene in {"chat", "multiuser", "close", "proactive", "poke"} and not required_tool and runner.reply_mode:
-        runner.reply_policy = replace(policy, detailed=runner.reply_mode == "detailed" and policy.scene in {"chat", "multiuser"}, tiny=runner.reply_mode == "tiny")
     can_attach = allow_format and runner.text_parts != 0 and not runner.media_delivered and not media_failure
     chosen = (policy.requested_format or runner.reply_format) if can_attach else "text"
     auto_layout = can_attach and chosen == "text" and not policy.requested_format
+    if policy:
+        runner.reply_policy = policy.resolve(mode=runner.reply_mode, text_parts=runner.text_parts,
+                                             reply_format=chosen, required_tool=required_tool)
     long_reply = chosen != "text" or (runner.reply_policy and runner.reply_policy.detailed)
-    if chosen != "text":
-        runner.reply_policy = replace(runner.reply_policy, reply_format=chosen, text_parts=1)
-    elif runner.reply_policy and runner.text_parts:
-        policy_for_delivery = runner.reply_policy
-        count = min(runner.text_parts, policy_for_delivery.max_text_parts)
-        if required_tool or policy_for_delivery.scene in {"close", "jrrp"}:
-            count = 1
-        runner.reply_policy = replace(policy_for_delivery, text_parts=count)
     draft = "" if runner.identity_verdict else runner.answer_draft
     rendering_messages = instructions.copy()
     if addressing is not None:
@@ -402,17 +390,14 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         rendering_messages.append(Message(role="system", content=addressing.rendering_hint(allow_inline=allow_inline),
                                           context_section="addressing"))
     if runner.reply_policy:
-        old_hint, final_hint = policy.system_hint(), runner.reply_policy.system_hint()
+        final_hint = runner.reply_policy.system_hint()
         if auto_layout and not runner.reply_policy.tiny and (long_reply or runner.reply_format_choice != "text"):
             final_hint += "按本轮原话决定需要交付什么，交接中无关的长篇材料略过。确需长文时，首行给简短结论，空一行再写完整正文。"
         if long_reply:
             final_hint += (
                 "用户指定的长度和原文要求优先。未指定字数时，讲清就收。创作由你独立展开，调查数据和可用代码按需保留。"
             )
-        if any(old_hint in m.content for m in rendering_messages):
-            rendering_messages = [replace(m, content=m.content.replace(old_hint, final_hint)) for m in rendering_messages]
-        else:
-            rendering_messages.append(Message(role="system", content=final_hint))
+        rendering_messages.append(Message("system", final_hint, context_section="reply_policy"))
     if runner.response_mode in {"social", "mixed"}:
         rendering_messages.extend(_social_history(background, handoff=True))
     if runner.response_mode in {"social", "mixed"} or (policy and policy.implicit_followup):

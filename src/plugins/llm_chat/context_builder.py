@@ -8,7 +8,7 @@ from .conversation_style import GROUP_CHAT_STYLE
 from .memory import memory_manager
 from .model_types import Message as LLMMessage
 from .planner import PlannerDecision
-from .reply_policy import ReplyPolicy, SHORT_REPLY, constrain_plan
+from .reply_policy import ReplyPolicy, SHORT_REPLY
 from .tools import (
     format_planned_meme_for_prompt, format_sent_meme_for_prompt, format_meme_selection_failure,
     format_sent_meme_for_memory,
@@ -81,7 +81,6 @@ def turn_system(policy: ReplyPolicy, *, group=False, extra_system="", decision=N
     plan = [PLANNER_PERSONA]
     if group:
         chat.append(GROUP_CHAT_STYLE)
-    chat.append(policy.system_hint())
     if policy.scene == "proactive":
         from .image_observations import UNSOLICITED_IMAGE_POLICY
         from .proactive_style import PROACTIVE_VALUE_POLICY
@@ -91,8 +90,8 @@ def turn_system(policy: ReplyPolicy, *, group=False, extra_system="", decision=N
         chat.append(extra_system.strip())
         plan.append(extra_system.strip())
     if decision:
-        # The ordinary single text is already described by the reply policy.
-        if decision.action != "reply" or decision.parts_label != "text" or decision.media_unavailable:
+        # Text length and part count are not final until the execution plan returns.
+        if decision.action != "reply" or decision.meme_part or decision.required_tool or decision.media_unavailable:
             chat.append(decision.system_hint(include_reasoning=False))
         plan.append(f"暂定动作 {decision.action}，顺序 {decision.parts_label}。")
         if decision.media_unavailable:
@@ -131,7 +130,6 @@ async def build_context_messages(
     reply_policy: ReplyPolicy = SHORT_REPLY,
 ) -> List[LLMMessage]:
     """Build the full message list used by chat generation."""
-    planner_decision = constrain_plan(planner_decision, reply_policy)
     messages = [turn_system(reply_policy, group=bool(group_id), extra_system=extra_system,
                             decision=planner_decision, planned_meme=planned_meme, sent_meme=sent_meme)]
 

@@ -13,6 +13,7 @@ from nonebot.adapters.onebot.v11.bot import _check_at_me
 
 nonebot.init()
 
+from src.plugins.llm_chat import turn_delivery
 from src.plugins.llm_chat import chat, conversation, followups, incoming, interaction
 from src.plugins.llm_chat.memory import MemoryManager
 
@@ -37,6 +38,7 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.manager._closing = True
         self.patches = ExitStack()
         self.patches.enter_context(patch.object(chat, 'memory_manager', self.manager))
+        self.patches.enter_context(patch.object(turn_delivery, 'memory_manager', self.manager))
         self.patches.enter_context(patch.object(interaction, 'memory_manager', self.manager))
         self.patches.enter_context(patch.object(chat, 'GroupMessageEvent', FakeGroupEvent))
         self.patches.enter_context(patch.object(conversation, '_closing', False))
@@ -399,8 +401,8 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         trace = interaction.DecisionTrace(self.session_id, (request._llm_memory_source_id,), mode="direct")
         image = {"message_id": 712, "description": "橙色的天空", "delivery_status": "sent"}
         with patch.object(tools, "get_last_sent_image", return_value=image):
-            await chat._finish_response_turn(
-                self.bot, request, 123, self.group_id, direct=True, response="", trace=trace,
+            await turn_delivery.finish_response_turn(
+                self.bot, request, 123, self.group_id, response="", trace=trace,
                 reply_policy=MEDIA_REPLY, planner_decision=chat.PlannerDecision(), planned_meme=None,
             )
         edit = self.event("换成蓝色", message_id=2, direct=False)
@@ -414,8 +416,8 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
             await chat.aggregation_buffers[self.group_id].task
         plan.assert_awaited_once()
         self.assertFalse(plan.await_args.kwargs["is_direct"])
-        self.assertIn("橙色的天空", plan.await_args.kwargs["followup_context"])
-        self.assertEqual(plan.await_args.kwargs["followup_anchors"], (followups.quoted_anchor(self.group_id, 712),))
+        self.assertIn("橙色的天空", plan.await_args.kwargs["followup"].prompt())
+        self.assertEqual(tuple(plan.await_args.kwargs["followup"].choices.values()), (followups.quoted_anchor(self.group_id, 712),))
         self.bot.send.assert_not_awaited()
 
     async def test_participation_sees_current_short_observation_once_under_its_original_index(self):
@@ -456,10 +458,10 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(followups.active(self.group_id).requested_image_from, direct.user_id)
 
     async def test_requested_image_and_own_quoted_image_reach_the_same_followup(self):
-        followups.answered(self.group_id, "刚才那张图能再发一次吗", direct=True,
+        followups.answered(self.group_id, "刚才那张图能再发一次吗",
                            requested_image_from=123, message_ids=(55,))
         anchor = followups.quoted_anchor(self.group_id, 55)
-        followups.answered(self.group_id, "另一件事", direct=True)
+        followups.answered(self.group_id, "另一件事")
         image = self.event(MessageSegment.image(self.image_url), message_id=2, direct=False)
         quote = self.event(MessageSegment.reply(2) + Message("这张"), message_id=3, direct=False)
         quote.reply = SimpleNamespace(message_id=2, sender=image.sender, message=image.message)
@@ -475,7 +477,7 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
                 await chat.handle_chat(self.bot, event)
             await chat.aggregation_buffers[self.group_id].task
         plan.assert_awaited_once()
-        self.assertEqual(plan.await_args.kwargs["followup_anchors"], (anchor,))
+        self.assertEqual(tuple(plan.await_args.kwargs["followup"].choices.values()), (anchor,))
         self.assertFalse(plan.await_args.kwargs["is_direct"])
         self.assertIn("补充图片", plan.await_args.kwargs["current_message"])
         self.assertIn("图1 一只猫", plan.await_args.kwargs["current_message"])
@@ -487,7 +489,7 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await chat.should_respond(image))  # The request was answered.
 
     async def test_unrelated_pictures_are_not_offered_as_requested_input(self):
-        followups.answered(self.group_id, "发张图看看", direct=True, requested_image_from=123)
+        followups.answered(self.group_id, "发张图看看", requested_image_from=123)
         other_author = self.event(MessageSegment.image(self.image_url), direct=False)
         other_author.user_id = 321
         to_another_member = self.event(MessageSegment.image(self.image_url) + MessageSegment.at(456),
@@ -498,7 +500,7 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         await self.finish_background()
 
     async def test_slow_requested_picture_and_later_text_are_planned_together(self):
-        followups.answered(self.group_id, "请补图", direct=True, requested_image_from=123)
+        followups.answered(self.group_id, "请补图", requested_image_from=123)
         image = self.event(MessageSegment.image(self.image_url), message_id=2, direct=False)
         request = self.event("看上面的图", message_id=3)
         started, release = asyncio.Event(), asyncio.Event()
@@ -531,7 +533,7 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(self.group_id, chat.aggregation_buffers)
 
     async def test_requested_upload_and_same_sender_direct_text_share_images_and_sources(self):
-        followups.answered(self.group_id, "请补图", direct=True, requested_image_from=123, message_ids=(55,))
+        followups.answered(self.group_id, "请补图", requested_image_from=123, message_ids=(55,))
         image = self.event(MessageSegment.image(self.image_url), message_id=2, direct=False)
         request = self.event(Message("看我刚发的图"), message_id=3)
         decision = chat.PlannerDecision(addressing=chat.QQAddressing(reply_to=3))
@@ -559,7 +561,7 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
             image._llm_memory_source_id, request._llm_memory_source_id]})
 
     async def test_requested_upload_is_independent_from_another_members_direct_question(self):
-        followups.answered(self.group_id, "请补图", direct=True, requested_image_from=123, message_ids=(55,))
+        followups.answered(self.group_id, "请补图", requested_image_from=123, message_ids=(55,))
         anchor = followups.quoted_anchor(self.group_id, 55)
         image = self.event(MessageSegment.image(self.image_url), message_id=2, direct=False)
         request = self.event(Message("几点出发"), message_id=3)
@@ -582,8 +584,8 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.interaction_for(request))["decision"]["delivery"], "sent")
 
     async def test_merged_reply_renews_the_quoted_thread_of_the_selected_request(self):
-        followups.answered(self.group_id, "请补图", direct=True, requested_image_from=123, message_ids=(55,))
-        followups.answered(self.group_id, "几点出发", direct=True, message_ids=(56,))
+        followups.answered(self.group_id, "请补图", requested_image_from=123, message_ids=(55,))
+        followups.answered(self.group_id, "几点出发", message_ids=(56,))
         anchor = followups.quoted_anchor(self.group_id, 56)
         first = self.event(Message("稍等"), message_id=2)
         second = self.event(Message("六点"), message_id=3)
@@ -600,8 +602,9 @@ class IncomingPipelineTests(unittest.IsolatedAsyncioTestCase):
                 await chat.record_group_message(self.bot, event)
                 await chat.handle_chat(self.bot, event)
             await chat.aggregation_buffers[self.group_id].task
-        self.assertEqual(followups.quoted_anchor(self.group_id, 700), anchor)
-        self.assertEqual(followups.snapshot(self.group_id)[anchor], "行，那就六点")
+        renewed = followups.quoted_anchor(self.group_id, 700)
+        self.assertEqual(renewed.thread, anchor.thread)
+        self.assertEqual(renewed.answer, "行，那就六点")
         self.assertTrue(followups.snapshot(self.group_id, requested_image_from=123))
 
     async def test_direct_prompt_keeps_a_plain_budget_condition_without_a_followup_window(self):

@@ -65,19 +65,18 @@ class FollowupSourceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_same_anchor_renewal_cannot_change_the_arrival_source(self):
         reply = "周六下午开门，几点出发？"
-        window = followups.answered(7, reply, direct=True, anchor_id=1, source_ids=(30,))
+        window = followups.answered(7, reply, source_ids=(30,))
         window.answer_source_id = 31
         self.event._llm_followup_snapshot = followups.snapshot(7)
-        self.event._llm_followup_sources = followups.answer_sources(7)
-        renewed = followups.answered(7, reply, direct=False, anchor_id=1, source_ids=(45,))
+        renewed = followups.answered(7, reply, previous=window, source_ids=(45,))
         self.assertIsNone(renewed.answer_source_id)
         renewed.answer_source_id = 46
-        anchors, context, shown = chat._followup_inputs(7, [self.event])
-        self.assertEqual(anchors, (1,))
-        self.assertIn(reply, context)
-        self.assertEqual(list(shown), [31])
-        self.assertEqual(followups.request_start(7, anchors), 30)
-        selected, linked = chat._selected_followup([self.event], planner.PlannerDecision(action="reply", followup_anchor=1))
+        options = chat._followup_inputs([self.event])
+        self.assertEqual(options.choices, {"bot": window})
+        self.assertIn(reply, options.prompt())
+        self.assertEqual(list(options.represented), [31])
+        self.assertEqual(options.request_start, 30)
+        selected, linked = followups.reference(options.choices["bot"])
         messages = await chat.build_context_messages(
             history=[Message("assistant", reply, source_id=31, model_spec="test:first"),
                      Message("assistant", reply, source_id=46, model_spec="test:second")],
@@ -116,7 +115,7 @@ class FollowupSourceTests(unittest.IsolatedAsyncioTestCase):
             await events.handle_poke(bot, SimpleNamespace(user_id=42, group_id=7, self_id=11, target_id=11))
         for mid, source in ((81, 31), (82, 33), (83, 35)):
             anchor = followups.quoted_anchor(7, mid)
-            self.assertEqual(followups.request_start(7, (anchor,)), source)
-            self.assertEqual(followups.answer_sources(7)[anchor], source + 1)
+            self.assertEqual(anchor.request_start, source)
+            self.assertEqual(anchor.answer_source_id, source + 1)
         self.assertIsNone(followups.record_delivery(7, "未确认", {}))
         self.assertEqual(len(followups.snapshot(7)), 3)

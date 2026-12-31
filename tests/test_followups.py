@@ -9,6 +9,7 @@ from nonebot.adapters.onebot.v11 import Message
 
 nonebot.init()
 
+from src.plugins.llm_chat import turn_delivery
 from src.plugins.llm_chat import chat, followups, planner
 from src.plugins.llm_chat.models import Message as LLMMessage
 from src.plugins.llm_chat.planner import PlannerDecision
@@ -22,7 +23,7 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
                                      message=Message("那为什么呢"), get_plaintext=lambda: "那为什么呢")
 
     def open(self):
-        followups.answered(7, "因为输入格式不同。", direct=True)
+        followups.answered(7, "因为输入格式不同。")
 
     def test_implicit_replies_refresh_the_same_window_without_a_turn_limit(self):
         with patch.object(followups.time, "monotonic", return_value=100):
@@ -33,8 +34,12 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
             now = 100 + 150 * i
             with patch.object(followups.time, "monotonic", return_value=now):
                 self.assertTrue(chat._eligible_event_followup(self.event))
-                followups.answered(7, f"补充说明 {i}", direct=False)
+                prior = window
+                window = followups.answered(7, f"补充说明 {i}", previous=prior)
+                self.event._llm_followup_snapshot = followups.snapshot(7)
                 self.assertIs(followups.active(7), window)
+                self.assertEqual(window.thread, prior.thread)
+                self.assertIsNot(window, prior)
                 self.assertEqual(window.expires, now + 600)
         self.assertEqual(window.answer, "补充说明 5")
 
@@ -76,7 +81,7 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
     def test_explicit_other_target_and_close_stop_continuation(self):
         self.open()
         self.assertFalse(chat._eligible_event_followup(self.event, directed_elsewhere=True))
-        followups.answered(7, "那先这样", direct=False, closed=True)
+        followups.answered(7, "那先这样", closed=True, previous=followups.active(7))
         self.assertIsNone(followups.active(7))
 
     async def test_unmentioned_followup_enters_passive_path(self):
@@ -92,7 +97,7 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(message=message):
                 followups.windows.clear()
                 with patch.object(followups.time, 'monotonic', return_value=100):
-                    followups.answered(7, '哦vllm sglang这个我有点感兴趣，怎么参与？', direct=True)
+                    followups.answered(7, '哦vllm sglang这个我有点感兴趣，怎么参与？')
                 with patch.object(followups.time, "monotonic", return_value=323):
                     window = followups.active(7)
                 event = SimpleNamespace(group_id=7, user_id=55, self_id=999, to_me=False, message=Message(message), get_plaintext=lambda: message, sender=SimpleNamespace(card='甲', nickname='甲'))
@@ -103,12 +108,12 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
                     return LLMMessage(role=role, content=content, source_id=1)
                 proactive = AsyncMock()
                 generate = AsyncMock(return_value='把代码发来，我看看')
-                plan_call = AsyncMock(return_value=json.dumps({'action': 'reply', 'parts': [{'type': 'text'}], 'followup_target': target, 'followup_evidence': evidence}))
+                plan_call = AsyncMock(return_value=json.dumps({'action': 'reply', 'parts': [{'type': 'text'}], 'responding_to': target, 'followup_evidence': evidence}))
                 with ExitStack() as stack:
-                    for patcher in (patch.object(followups.time, 'monotonic', return_value=323), patch.object(chat, 'GroupMessageEvent', SimpleNamespace), patch.object(chat, 'resolve_incoming_message', AsyncMock(return_value=resolved)), patch.object(chat, 'download_images_as_base64', AsyncMock(return_value=[])), patch.object(chat, '_capture_incoming_images', return_value=[]), patch.object(chat.config, 'enable_group_repeat', False), patch.object(chat.memory_manager, 'add_message', AsyncMock(side_effect=stored_message)), patch.object(chat.memory_manager, 'enrich_message', AsyncMock(return_value=True)), patch.object(chat.memory_manager, 'get_history', AsyncMock(return_value=[])), patch.object(chat.memory_manager, 'get_session_model', return_value='test-model'), patch.object(chat.proactive_manager, 'add_recent_message'), patch.object(chat.proactive_manager, 'is_explicitly_muted', return_value=False, create=True), patch.object(chat.proactive_manager, 'try_proactive', proactive), patch.object(planner, '_resolve_planner_context', AsyncMock(return_value='')), patch.object(planner.model_manager, 'chat', plan_call), patch.object(chat, 'execute_planned_side_effect', AsyncMock()), patch.object(chat, 'prepare_planned_meme', AsyncMock(return_value=None)), patch.object(chat, 'build_context_messages', AsyncMock(return_value=[])), patch.object(chat.model_manager, 'run_turn', generate), patch.object(chat, '_finalize_immediate_tool_turn', AsyncMock(return_value=False)), patch('src.plugins.llm_chat.model_identity.update_group_card_for_response', AsyncMock())):
+                    for patcher in (patch.object(followups.time, 'monotonic', return_value=323), patch.object(chat, 'GroupMessageEvent', SimpleNamespace), patch.object(chat, 'resolve_incoming_message', AsyncMock(return_value=resolved)), patch.object(chat, 'download_images_as_base64', AsyncMock(return_value=[])), patch.object(chat, '_capture_incoming_images', return_value=[]), patch.object(chat.config, 'enable_group_repeat', False), patch.object(chat.memory_manager, 'add_message', AsyncMock(side_effect=stored_message)), patch.object(chat.memory_manager, 'enrich_message', AsyncMock(return_value=True)), patch.object(chat.memory_manager, 'get_history', AsyncMock(return_value=[])), patch.object(chat.memory_manager, 'get_session_model', return_value='test-model'), patch.object(chat.proactive_manager, 'add_recent_message'), patch.object(chat.proactive_manager, 'is_explicitly_muted', return_value=False, create=True), patch.object(chat.proactive_manager, 'try_proactive', proactive), patch.object(planner, '_resolve_planner_context', AsyncMock(return_value='')), patch.object(planner.model_manager, 'chat', plan_call), patch.object(chat, 'prepare_planned_meme', AsyncMock(return_value=None)), patch.object(chat, 'build_context_messages', AsyncMock(return_value=[])), patch.object(chat.model_manager, 'run_turn', generate), patch.object(turn_delivery, 'finalize_media', AsyncMock(return_value=False)), patch('src.plugins.llm_chat.model_identity.update_group_card_for_response', AsyncMock())):
                         stack.enter_context(patcher)
                     await chat.record_group_message(bot, event)
-                    self.assertEqual(list(event._llm_followup_snapshot.values()), [window.answer])
+                    self.assertEqual(event._llm_followup_snapshot, (window,))
                     self.assertTrue(await chat.should_respond(event))
                     await chat.handle_merged_chat(bot, 7, [chat.PendingMessage(55, "甲", message, event)])
                     proactive.assert_not_awaited()
@@ -120,6 +125,7 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
                     if should_send:
                         bot.send.assert_awaited_once_with(event, '把代码发来，我看看')
                         generate.assert_awaited_once()
+                        window = followups.active(7)
                         self.assertEqual(window.expires, 923)
                         self.assertEqual(window.answer, '把代码发来，我看看')
                     else:
@@ -151,8 +157,8 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
         response = ChatResponse("")
         response.agent_run = SimpleNamespace(should_reply=False)
         with patch.object(followups, "time", SimpleNamespace(monotonic=lambda: 100)):
-            first = followups.answered(7, "第一条", direct=True, message_ids=(23,))
-            second = followups.answered(7, "第二条", direct=True)
+            first = followups.answered(7, "第一条", message_ids=(23,))
+            second = followups.answered(7, "第二条")
             anchor = followups.quoted_anchor(7, 23)
             self.event.reply = SimpleNamespace(message_id=23)
             for scene, direct, selected, expiry in (
@@ -165,8 +171,8 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
                 policy = select_reply_policy(
                     scene=scene, decision=decision, implicit_followup=not direct and scene == "chat",
                 )
-                await chat._finish_response_turn(
-                    bot, self.event, 42, 7, direct=direct, response=response,
+                await turn_delivery.finish_response_turn(
+                    bot, self.event, 42, 7, previous=None if direct else selected, response=response,
                     reply_policy=policy, planner_decision=decision, planned_meme=None,
                 )
                 self.assertEqual(first.expires, expiry)
@@ -191,12 +197,12 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
         self.open()
         for fields, expected in [
             ({}, "silent"),
-            ({"followup_target": "unknown"}, "silent"),
-            ({"followup_target": "bot", "followup_anchor_id": -1}, "silent"),
-            ({"followup_target": "other", "followup_evidence": "延续同一话题"}, "silent"),
-            ({"followup_target": "unclear", "followup_evidence": "时间相邻"}, "silent"),
-            ({"followup_target": "bot", "followup_evidence": ""}, "reply"),
-            ({"followup_target": "bot", "followup_evidence": "追问你所说的输入格式差异为什么存在"}, "reply"),
+            ({"responding_to": "unknown"}, "silent"),
+            ({"responding_to": -1}, "silent"),
+            ({"responding_to": "other", "followup_evidence": "延续同一话题"}, "silent"),
+            ({"responding_to": "unclear", "followup_evidence": "时间相邻"}, "silent"),
+            ({"responding_to": "bot", "followup_evidence": ""}, "reply"),
+            ({"responding_to": "bot", "followup_evidence": "追问你所说的输入格式差异为什么存在"}, "reply"),
         ]:
             with (
                 self.subTest(fields=fields),
@@ -206,7 +212,7 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
             ):
                 result = await planner.plan_chat_action(session_id="group_7", group_id=7,
                     current_message="那为什么呢", is_direct=False, default_action="silent",
-                    followup_context=followups.context(7), followup_anchors=tuple(followups.snapshot(7)))
+                    followup=chat._followup_inputs([self.event]))
                 self.assertEqual(result.action, expected)
 
     async def test_closed_window_drops_queued_implicit_messages(self):
@@ -224,7 +230,7 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
         resolved = chat.ResolvedIncomingMessage(plain_text='xp是自由的')
 
         async def proactive_reply(*args, **kwargs):
-            followups.answered(7, 'XP自由，钱包可不自由。', direct=True)
+            followups.answered(7, 'XP自由，钱包可不自由。')
             return True
 
         def stored_message(_user_id, role, content, *args, **kwargs):
@@ -248,17 +254,17 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
         self.open()
         self.event._llm_followup_snapshot = followups.snapshot(7)
         self.assertTrue(chat._eligible_event_followup(self.event))
-        followups.answered(7, "另一次对话的回答", direct=True)
+        followups.answered(7, "另一次对话的回答")
         self.assertTrue(chat._eligible_event_followup(self.event))
-        self.assertEqual(list(chat._event_followups(self.event).values()), ["因为输入格式不同。"])
+        self.assertEqual([w.answer for w in chat._event_followups(self.event)], ["因为输入格式不同。"])
 
     def test_closing_one_topic_keeps_the_other(self):
-        followups.answered(7, "甲的讨论", direct=True, message_ids=[123])
-        followups.answered(7, "乙的讨论", direct=True, message_ids=[124])
+        followups.answered(7, "甲的讨论", message_ids=[123])
+        followups.answered(7, "乙的讨论", message_ids=[124])
         first = followups.quoted_anchor(7, 123)
         self.assertIsNotNone(first)
-        followups.answered(7, "那先这样", direct=False, closed=True, anchor_id=first)
-        self.assertEqual(list(followups.snapshot(7).values()), ["乙的讨论"])
+        followups.answered(7, "那先这样", closed=True, previous=first)
+        self.assertEqual([w.answer for w in followups.snapshot(7)], ["乙的讨论"])
         self.assertIsNotNone(followups.quoted_anchor(7, 124))
 
     async def test_aggregated_plain_supplement_is_separate_from_direct_request(self):

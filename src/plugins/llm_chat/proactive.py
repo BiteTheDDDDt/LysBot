@@ -14,10 +14,11 @@ from .config import config
 from .delivery import deliver_once
 from .repeat import WINDOW_SECONDS as REPEAT_WINDOW_SECONDS, repeat_manager
 from .context_builder import build_context_messages
-from .reply_policy import PROACTIVE_REPLY, constrain_plan, select_reply_policy
-from .planner import PlannerDecision, execute_planned_side_effect, plan_chat_action, plan_repeat
+from .reply_policy import select_reply_policy
+from .planner import PlannerDecision, plan_chat_action, plan_repeat
 from .qq_addressing import MessageTarget
-from .turns import is_meme_only, make_turn_sender, prepare_planned_meme, send_response_turn
+from . import turn_delivery
+from .turns import is_meme_only, prepare_planned_meme
 from .conversation import ensure_send_allowed, serialized_turn
 
 # Internal participation tuning; not operator-facing settings.
@@ -224,9 +225,9 @@ class ProactiveManager:
         trigger_message: str = "",
         planner_decision: Optional[PlannerDecision] = None,
         planned_meme: Optional[dict] = None,
+        reply_policy=None,
     ) -> str:
         """生成主动发言内容"""
-        planner_decision = constrain_plan(planner_decision, PROACTIVE_REPLY)
         session_id = f"group_{group_id}"
 
         # 获取历史记录作为上下文（主动发言时检查压缩）
@@ -247,7 +248,7 @@ class ProactiveManager:
         if trigger_message and trigger_ids:
             covered = trigger_ids | {m.source_id for m in context_history if m.source_id is not None}
             recent_context = self.get_recent_messages_text(group_id, exclude_ids=covered)
-        reply_policy = select_reply_policy(scene="proactive", decision=planner_decision)
+        reply_policy = reply_policy or select_reply_policy(scene="proactive", decision=planner_decision)
         messages = await build_context_messages(
             history=context_history,
             session_id=session_id,
@@ -261,21 +262,12 @@ class ProactiveManager:
             planned_meme=planned_meme,
         )
 
-        try:
-            response = await model_manager.run_turn(
-                messages,
-                model=memory_manager.get_session_model(0, group_id) or None,
-                role="chat",
-                caller="proactive:speak",
-                reply_policy=reply_policy,
-                session_id=f"group_{group_id}",
-                required_tool=(planner_decision.required_tool if planner_decision else None),
-                media_followup=(planner_decision.media_followup if planner_decision else True),
-            )
-            return response
-        except Exception as e:
-            logger.error(f"[主动发言] 生成失败: {e}")
-            return ""
+        return await model_manager.run_turn(
+            messages, model=memory_manager.get_session_model(0, group_id) or None,
+            role="chat", caller="proactive:speak", reply_policy=reply_policy, session_id=session_id,
+            required_tool=(planner_decision.required_tool if planner_decision else None),
+            media_followup=(planner_decision.media_followup if planner_decision else True),
+        )
 
     async def try_proactive(self, bot: Bot, group_id: int, message: str, user_id: int = 0, *,
                             request_text: Optional[str] = None,
@@ -385,7 +377,6 @@ class ProactiveManager:
 
         self.set_planner_cooldown(group_id)
         trigger_reason = "Planner wait 延迟重规划" if _deferred else "近期群聊"
-        run_id = None
         planner_decision = None
         try:
             logger.info(f"[主动发言] 触发判断: {trigger_reason}, 群: {group_id}")
@@ -405,7 +396,6 @@ class ProactiveManager:
                 current_targets=current_targets,
                 current_source_ids=current_source_ids,
             )
-            planner_decision = constrain_plan(planner_decision, PROACTIVE_REPLY)
             trace.plan(planner_decision)
             if planner_decision.action == "wait":
                 scheduled = self._schedule_wait_replan(
@@ -423,119 +413,52 @@ class ProactiveManager:
                 trace.finish("waiting" if scheduled else "not_sent")
                 return False
 
-            is_worth = planner_decision.should_continue
+            if not planner_decision.should_continue:
+                return False
+            from .tools import turn_tools
 
-            if is_worth:
-                # 有意义，触发发言
-                logger.info(f"[主动发言] planner action={planner_decision.action}，准备生成回复")
-
-                from . import followups
-                from .chat import _finalize_immediate_tool_turn, _get_event_message_id
-                from .tools import format_sent_meme_for_memory, turn_tools
-
-                with turn_tools(bot, group_id, user_id, addressing=planner_decision.addressing,
-                                current_user_text=request_text, history_request_ids=current_source_ids):
-                    poke_sent = False
-                    if planner_decision.action == "poke":
-                        # Unsolicited interaction is scoped to the current speaker.
-                        if not user_id:
-                            return False
-                        planner_decision.poke_target_id = "sender"
-                        poke_result = await execute_planned_side_effect(planner_decision)
-                        poke_status = getattr(poke_result, "delivery_status", None)
-                        poke_sent = poke_status == "sent"
-                        if not poke_sent:
-                            trace.finish("unconfirmed" if poke_status == "unconfirmed" else "failed")
-                            logger.warning(f"[主动戳一戳] 未发送 group={group_id}: {poke_result}")
-                            return False
-                        # The action already happened, even if a later text call fails.
-                        trace.finish("sent", sent_parts=["poke"])
-                        self.set_cooldown(group_id)
-                        await memory_manager.add_message(
-                            0, "assistant", f"[已戳一戳 QQ:{user_id}]", group_id,
-                        )
-                        if not planner_decision.parts:
-                            return True
-                    else:
-                        await execute_planned_side_effect(planner_decision)
-                    planned_meme = await prepare_planned_meme(planner_decision)
-                    response = None
-                    if is_meme_only(planner_decision):
-                        # No useful unsolicited text fallback when the pick is empty.
-                        if not planned_meme:
-                            return poke_sent
-                        response = ""
-                    else:
-                        response = await self.generate_proactive_response(
-                            group_id,
-                            recent_context,
-                            trigger_message=message,
-                            planner_decision=planner_decision,
-                            planned_meme=planned_meme,
-                        )
-
-                    run = getattr(response, "agent_run", None)
-                    run_id = getattr(run, "id", None)
-                    requested_image_from = getattr(run, "requested_image_from", None)
-
-                    async def send(payload):
-                        return await bot.send_group_msg(group_id=group_id, message=payload)
-
-                    if await _finalize_immediate_tool_turn(
-                        user_id, group_id, bot=bot, followup_text=response, send_followup=send,
-                        trace=trace, closed=planner_decision.action == "close",
-                    ):
-                        self.set_cooldown(group_id)
+            with turn_tools(bot, group_id, user_id, addressing=planner_decision.addressing,
+                            current_user_text=request_text, history_request_ids=current_source_ids):
+                poke_sent = False
+                if planner_decision.action == "poke":
+                    # Unsolicited interaction is scoped to the current speaker.
+                    if not user_id:
+                        return False
+                    planner_decision.poke_target_id = "sender"
+                    done = await turn_delivery.perform_interaction(planner_decision, trace, group_id, user_id)
+                    if not trace.delivered:
+                        return False
+                    poke_sent = True
+                    self.set_cooldown(group_id)
+                    if done:
                         return True
 
-                    if not getattr(run, "should_reply", True):
-                        trace.finish("silent", run_id=run_id)
+                planned_meme = await prepare_planned_meme(planner_decision)
+                policy = select_reply_policy(scene="proactive", decision=planner_decision)
+                response = ""
+                if is_meme_only(planner_decision):
+                    if not planned_meme:
                         return poke_sent
-                    if response or planned_meme:
-                        sent_ids = []
-                        send_text_reply = make_turn_sender(bot, group_id, response, send, sent_ids)
-                        sent_turn = await send_response_turn(
-                            text=response,
-                            decision=planner_decision,
-                            planned_meme=planned_meme,
-                            send_text=send_text_reply, group_chat=True,
-                            reply_policy=getattr(response, "reply_policy", None) or PROACTIVE_REPLY,
+                else:
+                    try:
+                        response = await self.generate_proactive_response(
+                            group_id, recent_context, trigger_message=message, planner_decision=planner_decision,
+                            planned_meme=planned_meme, reply_policy=policy,
                         )
-                        trace.record_turn(response, sent_turn, sent_ids, planned_meme)
-                        if not sent_turn.sent_anything:
-                            return poke_sent
+                    except Exception:
+                        if not await turn_delivery.finalize_media(user_id, group_id, trace=trace):
+                            raise
+                        if trace.delivered:
+                            self.set_cooldown(group_id)
+                        return trace.delivered
 
-                        # Pace unsolicited actions after confirmed delivery.
-                        anchor_text = sent_turn.text_for_memory
-                        if sent_turn.sent_meme:
-                            message_id = _get_event_message_id(sent_turn.sent_meme)
-                            if message_id is not None:
-                                sent_ids.append(message_id)
-                            anchor_text = anchor_text or ("【我发了一张表情包】" + (sent_turn.sent_meme.get("description") or ""))
-                        anchor_window = followups.answered(
-                            group_id, anchor_text, direct=True, source_ids=trace.source_ids,
-                            requested_image_from=requested_image_from if sent_turn.sent_texts and sent_turn.all_text_sent else None,
-                            closed=planner_decision.action == "close", message_ids=sent_ids,
-                        )
-                        self.set_cooldown(group_id)
-
-                        # 记录到历史
-                        meme_memory = format_sent_meme_for_memory(sent_turn.sent_meme)
-                        history_text = "\n".join(
-                            part for part in [meme_memory, sent_turn.text_for_memory] if part
-                        )
-                        stored = await memory_manager.add_message(
-                            0, "assistant", history_text, group_id,
-                            model_spec=getattr(response, "model_spec", None) if sent_turn.text_for_memory else None,
-                            interaction=trace.reply_interaction(media=bool(sent_turn.sent_meme)),
-                        )
-                        if anchor_window:
-                            anchor_window.answer_source_id = getattr(stored, "source_id", None)
-                        return True
-                    trace.finish("failed", run_id=run_id)
-                    return poke_sent
-            else:
-                logger.info("[主动发言] 判断无意义，暂不发言")
+                sent = await turn_delivery.finish_response_turn(
+                    bot, None, user_id, group_id, response=response, trace=trace, reply_policy=policy,
+                    planner_decision=planner_decision, planned_meme=planned_meme,
+                )
+                if sent:
+                    self.set_cooldown(group_id)
+                return sent or poke_sent
 
         except Exception as e:
             from .agent_runner import DeliveryUncertain
@@ -543,13 +466,10 @@ class ProactiveManager:
             if planner_decision is None:
                 trace.plan(None)
             else:
-                trace.finish("unconfirmed" if isinstance(e, DeliveryUncertain) else "failed", run_id=run_id)
+                trace.finish("unconfirmed" if isinstance(e, DeliveryUncertain) else "failed")
             logger.exception(f"[主动发言] 群 {group_id} 处理异常")
 
-        return False
-
-
-
+        return trace.delivered
 
 
 # 全局管理器实例

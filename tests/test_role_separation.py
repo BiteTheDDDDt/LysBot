@@ -220,7 +220,8 @@ class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
         from src.plugins.llm_chat.conversation_style import unpack_plan
         from src.plugins.llm_chat.planner import PlannerDecision
         from src.plugins.llm_chat.reply_policy import PROACTIVE_REPLY, SHORT_REPLY, select_reply_policy
-        followup = select_reply_policy(scene="multiuser", decision=PlannerDecision(followup_anchor=42))
+        from src.plugins.llm_chat.followups import Window
+        followup = select_reply_policy(scene="multiuser", decision=PlannerDecision(followup_anchor=Window(1, "回答")))
         parsed = unpack_plan(json.dumps({"response_mode": "factual", "verify_group_identity": False,
                                          "content": "这个条件刚解释过了", "should_reply": False}))
         self.assertFalse(parsed["should_reply"])
@@ -237,8 +238,8 @@ class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(str(result), "" if optional else "对，还是那个条件")
             self.assertEqual(calls.call_count, 1 if optional else 2)
 
-    async def test_proactive_text_requires_execution_planner_to_explicitly_choose_reply(self):
-        from src.plugins.llm_chat.reply_policy import PROACTIVE_REPLY
+    async def test_optional_turns_require_execution_planner_to_explicitly_choose_reply(self):
+        from src.plugins.llm_chat.reply_policy import PROACTIVE_REPLY, ReplyPolicy
 
         for payload, approved in (
             ("不知道具体指哪个服务，问一句确认", False),
@@ -251,22 +252,49 @@ class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
             (json.dumps({"response_mode": "mixed", "verify_group_identity": False,
                          "content": "刚才群友贴了维护公告", "should_reply": True}), True),
         ):
-            with self.subTest(payload=payload):
-                manager = models.ModelManager()
-                adapter = models.OpenAICompatibleAdapter("openai:test", "dummy", "https://example.test/v1", "test")
-                self.addAsyncCleanup(adapter.client.close)
-                with (
-                    patch.object(manager, "_resolve_candidates", return_value=("openai:test", ["openai:test"])),
-                    patch.object(manager, "get_or_build_adapter", return_value=adapter) as get_adapter,
-                    patch.object(adapter, "_create_completion", AsyncMock(side_effect=[
-                        make_response(FakeToolMessage([], content=payload)),
-                        make_response(FakeToolMessage([], content="在维护呢")),
-                    ])),
-                ):
-                    result = await manager.run_turn([models.Message("user", "怎么又卡了")], reply_policy=PROACTIVE_REPLY)
-                self.assertEqual(str(result), "在维护呢" if approved else "")
-                self.assertEqual(result.agent_run.should_reply, approved)
-                self.assertEqual(get_adapter.call_count, 2 if approved else 1)
+            for policy in (PROACTIVE_REPLY, ReplyPolicy(implicit_followup=True)):
+                with self.subTest(payload=payload, scene=policy.scene):
+                    manager = models.ModelManager()
+                    adapter = models.OpenAICompatibleAdapter("openai:test", "dummy", "https://example.test/v1", "test")
+                    self.addAsyncCleanup(adapter.client.close)
+                    with (
+                        patch.object(manager, "_resolve_candidates", return_value=("openai:test", ["openai:test"])),
+                        patch.object(manager, "get_or_build_adapter", return_value=adapter) as get_adapter,
+                        patch.object(adapter, "_create_completion", AsyncMock(side_effect=[
+                            make_response(FakeToolMessage([], content=payload)),
+                            make_response(FakeToolMessage([], content="在维护呢")),
+                        ])),
+                    ):
+                        result = await manager.run_turn([models.Message("user", "怎么又卡了")], session_id="group_7", reply_policy=policy)
+                    self.assertEqual(str(result), "在维护呢" if approved else "")
+                    self.assertEqual(result.agent_run.should_reply, approved)
+                    self.assertEqual(get_adapter.call_count, 2 if approved else 1)
+
+    async def test_silence_is_parsed_once_before_identity_review_or_forced_media(self):
+        from src.plugins.llm_chat import conversation_style, identity_guard
+        from src.plugins.llm_chat.reply_policy import ReplyPolicy
+        manager = models.ModelManager()
+        adapter = models.OpenAICompatibleAdapter("openai:test", "dummy", "https://example.test/v1", "test")
+        self.addAsyncCleanup(adapter.client.close)
+        payload = json.dumps({"response_mode": "factual", "verify_group_identity": True,
+                              "content": "群友在说上次那段录音", "should_reply": False})
+        for tool in (None, "send_voice"):
+            with (
+                self.subTest(tool=tool),
+                patch.object(manager, "_resolve_candidates", return_value=("openai:test", ["openai:test"])),
+                patch.object(manager, "get_or_build_adapter", return_value=adapter),
+                patch.object(adapter, "_create_completion", AsyncMock(return_value=make_response(
+                    FakeToolMessage([], content=payload)))) as complete,
+                patch.object(conversation_style, "unpack_plan", wraps=conversation_style.unpack_plan) as parse,
+                patch.object(identity_guard, "verify_identity", AsyncMock()) as verify,
+            ):
+                result = await manager.run_turn([models.Message("user", "这是谁发的")], session_id="group_7",
+                                                reply_policy=ReplyPolicy(implicit_followup=True), required_tool=tool)
+            self.assertEqual(result, "")
+            self.assertFalse(result.agent_run.should_reply)
+            parse.assert_called_once()
+            complete.assert_awaited_once()
+            verify.assert_not_awaited()
 
     async def test_proactive_rendering_keeps_the_planned_question_and_labels_the_group_message(self):
         from src.plugins.llm_chat.agent_runner import current_run
@@ -415,7 +443,7 @@ class RoleSeparationTests(unittest.IsolatedAsyncioTestCase):
             return models.ChatResponse("好了")
         with patch.object(manager, "_chat_impl", side_effect=call):
             result = await manager.run_turn([
-                models.Message("system", DETAILED_REPLY.system_hint() + "保留人设"), models.Message("user", "好了？")
+                models.Message("system", "保留人设"), models.Message("user", "好了？")
             ], reply_policy=DETAILED_REPLY)
         self.assertFalse(result.reply_policy.detailed)
     async def test_renderer_failure_or_deadline_never_publishes_planner_draft(self):

@@ -283,7 +283,7 @@ class ImageReferenceTests(unittest.IsolatedAsyncioTestCase):
             patch.object(chat.memory_manager, "get_session_model", return_value="test"),
             patch.object(chat.memory_manager, "add_message", AsyncMock(return_value=None)),
             patch.object(chat.model_manager, "describe_image", AsyncMock(return_value="海滩")),
-            patch.object(chat, "_execute_planned_action", side_effect=inspect_context) as inspect,
+            patch.object(chat.turn_delivery, "perform_interaction", side_effect=inspect_context) as inspect,
         ):
             request = chat.PendingMessage(42, "甲", "参考这个图修改", event, images_base64=[ENCODED])
             await chat._reply_to_messages(self.bot, None, [request], PlannerDecision(action="reply"))
@@ -392,7 +392,7 @@ class ImageReferenceTests(unittest.IsolatedAsyncioTestCase):
             patch.object(chat, "plan_chat_action", AsyncMock(return_value=PlannerDecision(action="reply"))),
             patch.object(chat.memory_manager, "get_history", AsyncMock(return_value=[])),
             patch.object(chat.memory_manager, "get_session_model", return_value="test"),
-            patch.object(chat, "_execute_planned_action", side_effect=inspect_context) as inspect,
+            patch.object(chat.turn_delivery, "perform_interaction", side_effect=inspect_context) as inspect,
         ):
             await chat.handle_merged_chat(self.bot, 99, pending)
         inspect.assert_awaited_once()

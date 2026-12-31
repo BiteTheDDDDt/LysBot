@@ -46,7 +46,7 @@ class ProactiveMediaTests(unittest.IsolatedAsyncioTestCase):
             meme = {'id': 1, 'topic': 'funny', 'description': '笑哭', 'message_id': 456}
             decision = PlannerDecision(parts=[ReplyPart('meme', 'funny')])
             bot = SimpleNamespace(self_id='999', send_group_msg=AsyncMock())
-            with patch.object(proactive.config, 'enable_proactive', True), patch.object(manager, 'is_on_planner_cooldown', return_value=False), patch.object(proactive, 'plan_chat_action', AsyncMock(return_value=decision)), patch.object(proactive, 'execute_planned_side_effect', AsyncMock()), patch.object(proactive, 'prepare_planned_meme', AsyncMock(return_value=meme if picked else None)), patch.object(manager, 'generate_proactive_response', AsyncMock()) as generate, patch.object(tools, 'send_picked_meme', AsyncMock(return_value=tools.ToolDeliveryResult('表情包', 'sent' if sent else 'failed'))) as send, patch.object(tools, 'get_last_sent_meme', return_value=meme), patch.object(proactive.memory_manager, 'add_message', AsyncMock()) as save:
+            with patch.object(proactive.config, 'enable_proactive', True), patch.object(manager, 'is_on_planner_cooldown', return_value=False), patch.object(proactive, 'plan_chat_action', AsyncMock(return_value=decision)), patch.object(proactive, 'prepare_planned_meme', AsyncMock(return_value=meme if picked else None)), patch.object(manager, 'generate_proactive_response', AsyncMock()) as generate, patch.object(tools, 'send_picked_meme', AsyncMock(return_value=tools.ToolDeliveryResult('表情包', 'sent' if sent else 'failed'))) as send, patch.object(tools, 'get_last_sent_meme', return_value=meme), patch.object(proactive.memory_manager, 'add_message', AsyncMock()) as save:
                 result = await manager.try_proactive(bot, 99, '夫目前犯的背德感', user_id=42)
             self.assertEqual(result, sent)
             generate.assert_not_awaited()
@@ -61,7 +61,7 @@ class ProactiveMediaTests(unittest.IsolatedAsyncioTestCase):
         manager = proactive.ProactiveManager()
         response = ChatResponse('')
         response.agent_run = SimpleNamespace(should_reply=False)
-        with patch.object(proactive.config, 'enable_proactive', True), patch.object(manager, 'is_on_planner_cooldown', return_value=False), patch.object(proactive, 'plan_chat_action', AsyncMock(return_value=PlannerDecision())), patch.object(proactive, 'execute_planned_side_effect', AsyncMock()), patch.object(proactive, 'prepare_planned_meme', AsyncMock(return_value=None)), patch.object(manager, 'generate_proactive_response', AsyncMock(return_value=response)) as generate:
+        with patch.object(proactive.config, 'enable_proactive', True), patch.object(manager, 'is_on_planner_cooldown', return_value=False), patch.object(proactive, 'plan_chat_action', AsyncMock(return_value=PlannerDecision())), patch.object(proactive, 'prepare_planned_meme', AsyncMock(return_value=None)), patch.object(manager, 'generate_proactive_response', AsyncMock(return_value=response)) as generate:
             self.assertFalse(await manager.try_proactive(SimpleNamespace(self_id='999'), 99, '下半张没转发', user_id=42))
         generate.assert_awaited_once()
         self.assertFalse(manager.is_on_cooldown(99))
@@ -148,6 +148,38 @@ class ProactiveMediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(save.await_args.kwargs["interaction"],
                          {"kind": "media", "request_source_ids": [33], "message_ids": [311]})
 
+    async def test_generation_failure_preserves_confirmed_media_only(self):
+        for status in ("sent", "unconfirmed"):
+            manager = proactive.ProactiveManager()
+            bot = SimpleNamespace(self_id="999", send_group_msg=AsyncMock())
+
+            async def generate(*args, **kwargs):
+                context = tools._voice_context.get()
+                context["sent_in_round"] = True
+                context["last_sent"] = {"message_id": 311, "delivery_status": status, "text": "刚唱了一句"}
+                raise TimeoutError("caption timed out")
+
+            with (
+                self.subTest(status=status), patch.object(followups, "windows", {}),
+                patch.object(proactive.config, "enable_proactive", True),
+                patch.object(proactive, "plan_chat_action", AsyncMock(return_value=PlannerDecision())),
+                patch.object(manager, "generate_proactive_response", AsyncMock(side_effect=generate)) as run,
+                patch.object(proactive.memory_manager, "add_message", AsyncMock(
+                    return_value=SimpleNamespace(source_id=34))) as save,
+                patch.object(proactive.memory_manager, "record_decision", AsyncMock()) as record,
+            ):
+                result = await manager.try_proactive(bot, 99, "来一句", user_id=42, source_id=33)
+                self.assertEqual(result, status == "sent")
+                run.assert_awaited_once()
+                bot.send_group_msg.assert_not_awaited()
+                save.assert_awaited_once()
+                self.assertEqual(record.await_args.args[2]["delivery"], status)
+                window = followups.quoted_anchor(99, 311)
+                if status == "sent":
+                    self.assertEqual((window.answer_source_id, window.request_start), (34, 33))
+                else:
+                    self.assertIsNone(window)
+
     async def test_proactive_image_gets_send_context_and_finishes_without_retry(self):
         manager = proactive.ProactiveManager()
         bot = SimpleNamespace(self_id='999', send_group_msg=AsyncMock(return_value={"message_id": 789}))
@@ -164,7 +196,7 @@ class ProactiveMediaTests(unittest.IsolatedAsyncioTestCase):
             return '喏，群友合影给你们整出来了。接下来再详细解释这张图的构思。'
         add_message = AsyncMock()
         generate_mock = AsyncMock(side_effect=generate_media)
-        with patch.object(proactive.config, 'enable_proactive', True), patch.object(manager, 'is_on_cooldown', return_value=False), patch.object(manager, 'is_on_planner_cooldown', return_value=False), patch.object(proactive, 'plan_chat_action', AsyncMock(return_value=PlannerDecision(action='reply'))), patch.object(proactive, 'execute_planned_side_effect', AsyncMock()), patch.object(proactive, 'prepare_planned_meme', AsyncMock(return_value=None)), patch.object(manager, 'generate_proactive_response', generate_mock), patch.object(proactive.memory_manager, 'add_message', add_message):
+        with patch.object(proactive.config, 'enable_proactive', True), patch.object(manager, 'is_on_cooldown', return_value=False), patch.object(manager, 'is_on_planner_cooldown', return_value=False), patch.object(proactive, 'plan_chat_action', AsyncMock(return_value=PlannerDecision(action='reply'))), patch.object(proactive, 'prepare_planned_meme', AsyncMock(return_value=None)), patch.object(manager, 'generate_proactive_response', generate_mock), patch.object(proactive.memory_manager, 'add_message', add_message):
             result = await manager.try_proactive(bot, group_id=99, message='生成一下你想象中的群友图片', user_id=42)
         self.assertTrue(result)
         self.assertEqual(generate_mock.await_count, 1)

@@ -56,7 +56,8 @@ def build_rendering_handoff(content, *, response_mode, requirements, answer_draf
     )
 
 
-def unpack_plan(text, *, require_reply_decision=False, allow_silence=False):
+def unpack_plan(text, *, allow_silence=False):
+    """Optional turns require a positive decision. A direct request can use a legacy content plan."""
     candidate = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
     try:
         value = json.loads(candidate)
@@ -77,12 +78,12 @@ def unpack_plan(text, *, require_reply_decision=False, allow_silence=False):
     if not isinstance(value.get("verify_group_identity"), bool):
         return None
     should_reply = value.get("should_reply")
-    silent = (allow_silence or require_reply_decision) and should_reply is False
+    silent = allow_silence and should_reply is False
     if not isinstance(value.get("content"), str) or (not silent and not value["content"].strip()):
         return None
     # Older/plain plans still work; malformed optional metadata must not discard
     # the factual content or the identity-verification decision.
-    value["should_reply"] = (should_reply is True if require_reply_decision else should_reply is not False)
+    value["should_reply"] = should_reply is True if allow_silence else should_reply is not False
     requirements = value.get("reply_requirements", [])
     value["reply_requirements"] = [item.strip() for item in requirements
                                    if isinstance(item, str) and item.strip()] if isinstance(requirements, list) else []
@@ -97,8 +98,12 @@ def unpack_plan(text, *, require_reply_decision=False, allow_silence=False):
     return value
 
 
-def looks_like_plan(text):
-    """Distinguish broken internal envelopes from legacy plain-text plans."""
-    return bool(re.search(r'[{\[]', text) and re.search(
-        r'"(?:response_mode|verify_group_identity|reply_requirements|reply_format|answer_draft)"\s*:', text,
-    ))
+def plan_marker(text):
+    """Identify a malformed handoff without logging its content."""
+    if re.search(r'[{\[]', text):
+        match = re.search(
+            r'"(response_mode|verify_group_identity|reply_requirements|reply_format|answer_draft)"\s*:', text,
+        )
+        if match:
+            return match[1]
+    return None

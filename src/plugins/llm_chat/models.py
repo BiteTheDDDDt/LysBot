@@ -394,6 +394,7 @@ class ModelManager:
                     caller=caller,
                     session_id=session_id,
                 )
+                resp.call_id = getattr(call, "call_id", None)
                 if idx > 0:
                     # The effective chain already includes any per-session override.
                     resp.candidate_count = len(candidates)

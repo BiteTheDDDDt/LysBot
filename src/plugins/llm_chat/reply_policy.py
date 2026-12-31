@@ -7,6 +7,7 @@ from nonebot import logger
 
 if TYPE_CHECKING:
     from .planner import PlannerDecision
+    from .followups import Window
 
 
 REPLY_MODE_GUIDANCE = (
@@ -31,11 +32,15 @@ class ReplyPolicy:
     addressing: QQAddressing | None = field(default=None, compare=False)
     implicit_followup: bool = False
     text_before_media: bool = False
-    followup_anchor: int | None = None
+    followup_anchor: Optional["Window"] = None
     text_only: bool = True
     reply_format: str = "text"
     requested_format: str | None = None
     social_reply: SocialReply | None = None
+
+    @property
+    def mode(self) -> str:
+        return "tiny" if self.tiny else "detailed" if self.detailed else "sentence"
 
     @property
     def optional_participation(self) -> bool:
@@ -48,6 +53,19 @@ class ReplyPolicy:
     @property
     def max_text_parts(self) -> int:
         return 1 if self.tiny or self.reply_format != "text" else 2
+
+    def resolve(self, *, mode="", text_parts=None, reply_format="text", required_tool=None):
+        """Resolve a provisional participation style once, after the execution plan."""
+        result = self
+        if mode and not required_tool and self.scene in {"chat", "multiuser", "close", "proactive", "poke"}:
+            result = replace(self, tiny=mode == "tiny",
+                             detailed=mode == "detailed" and self.scene in {"chat", "multiuser"})
+        if reply_format != "text":
+            return replace(result, reply_format=reply_format, text_parts=1, tiny=False)
+        if text_parts:
+            limit = 1 if required_tool or self.scene in {"close", "jrrp"} else result.max_text_parts
+            return replace(result, text_parts=min(text_parts, limit))
+        return result
 
     def system_hint(self) -> str:
         if self.reply_format != "text":
@@ -132,16 +150,14 @@ def constrain_plan(
 ) -> Optional["PlannerDecision"]:
     if not decision:
         return None
-    text_count = 0
-    parts = []
-    for part in decision.parts:
-        if part.type == "text":
-            text_count += 1
-            if text_count > policy.max_text_parts:
-                continue
-        parts.append(part)
-    # Do not mutate the decision stored on queued messages or deferred tasks.
-    return replace(decision, parts=parts)
+    if not decision.should_continue or decision.meme_part or decision.required_tool:
+        return decision
+    # Media keep their original order. Only a standalone text may gain a second bubble.
+    count = min(policy.text_parts or decision.text_part_count, policy.max_text_parts)
+    if count == decision.text_part_count:
+        return decision
+    from .planner import ReplyPart
+    return replace(decision, parts=[ReplyPart("text") for _ in range(count)])
 
 
 def finalize_reply_text(text: str) -> str:

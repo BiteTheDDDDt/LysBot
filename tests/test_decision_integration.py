@@ -6,7 +6,7 @@ import nonebot
 
 nonebot.init()
 
-from src.plugins.llm_chat import openai_decisions, participation, planner, proactive
+from src.plugins.llm_chat import followups, openai_decisions, participation, planner, proactive
 
 
 class DecisionIntegrationTests(unittest.IsolatedAsyncioTestCase):
@@ -122,7 +122,7 @@ class DecisionIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "direct": {"is_direct": True},
             "private": {"session_id": "private_1", "group_id": 0, "is_direct": True},
             "poke": {"is_direct": True, "trigger_kind": "poke"},
-            "followup": {"followup_context": "等待答复", "followup_anchors": (9,)},
+            "followup": {"followup": followups.Options.collect([(1, (followups.Window(1, "等待答复"),))])},
             "idle": {"mode": "proactive", "trigger_kind": "idle", "current_message": ""},
             "replan": {"mode": "proactive", "unread_through": None, "current_source_ids": (41,)},
         }
@@ -132,7 +132,7 @@ class DecisionIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.chat.reset_mock()
                 self.own.reset_mock()
                 self.chat.return_value = (
-                    '{"action":"reply","parts":["text"],"followup_target":"bot","followup_anchor_id":9}'
+                    '{"action":"reply","parts":["text"],"responding_to":"bot"}'
                     if case == "followup" else '{"action":"reply","parts":["text"]}'
                 )
                 decision = await planner.plan_chat_action(**(defaults | overrides))

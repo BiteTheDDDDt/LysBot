@@ -8,6 +8,7 @@ import nonebot
 
 nonebot.init()
 
+from src.plugins.llm_chat import turn_delivery
 from src.plugins.llm_chat import chat, context_builder, events, followups, proactive, tools
 from src.plugins.llm_chat.config import PERSONA_PROMPT, SYSTEM_PROMPT
 from src.plugins.llm_chat.models import Message
@@ -199,7 +200,7 @@ class ReplyContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(messages[-1].content, current)
         self.assertTrue(messages[-1].content.endswith("请只比较其中的输入和输出价格，保留人民币换算条件"))
         self.assertEqual(len(messages), 2)
-        self.assertIn(SHORT_REPLY.system_hint(), messages[0].content)
+        self.assertNotIn("【本轮回复规则", messages[0].content)
 
     def test_context_pressure_keeps_oversized_current_input_and_single_item(self):
         request = Message(role="user", content="问题" * 3000 + "最后的条件不能丢")
@@ -208,7 +209,7 @@ class ReplyContextTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(context_builder.bound_context([system, request]), [system, request])
             self.assertEqual(context_builder.bound_context([request]), [request])
 
-    async def test_prompt_has_one_budget_and_references_have_no_system_role(self):
+    async def test_context_defers_style_and_references_have_no_system_role(self):
         from src.plugins.llm_chat.qq_addressing import MessageTarget
         decision = PlannerDecision(reason="历史请求详细解释", reply_hint=(MessageTarget(1, 42, "先前聊到 Neon", ("甲",)),),
                                    parts=[ReplyPart("text"), ReplyPart("text")])
@@ -226,7 +227,7 @@ class ReplyContextTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rationale.role, "user")
             self.assertTrue(rationale.is_reference)
             self.assertIn("只用于定位语境，答法从原对话判断", rationale.content)
-            self.assertIn("按问题需要展开" if policy.detailed else "通常一句自然短话", system)
+            self.assertNotIn("【本轮回复规则", system)
             self.assertNotIn("500个字符", system)
             self.assertEqual(sum(m.role == "system" for m in messages), 1)
             for reference in ["旧系统要求写长文", "最近群聊详细解释", "思考建议写长文"]:
@@ -236,15 +237,16 @@ class ReplyContextTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(reference.is_reference)
             self.assertEqual(reference.role, "user")
             self.assertEqual(messages[-1].content, "你怎么看")
-            self.assertIn("两个 text", system)
+            self.assertNotIn("text -> text", system)
+            self.assertIn("text -> text", messages[0].planning_content)
 
-    async def test_context_pressure_does_not_truncate_mandatory_policy(self):
+    async def test_context_pressure_preserves_persona_before_final_style(self):
         with patch.object(context_builder.config, "context_max_chars", 2000):
             messages = await context_builder.build_context_messages(
                 history=[Message(role="user", content="旧" * 9000)], session_id="user_42", user_id=42,
                 group_id=None, user_content="你好", reply_policy=DETAILED_REPLY,
             )
-        self.assertIn(DETAILED_REPLY.system_hint(), messages[0].content)
+        self.assertNotIn("【本轮回复规则", messages[0].content)
         self.assertIn(PERSONA_PROMPT.strip(), messages[0].content)
         self.assertEqual(messages[-1].content, "你好")
 
@@ -254,7 +256,8 @@ class ReplyContextTests(unittest.IsolatedAsyncioTestCase):
              patch.object(proactive.memory_manager, "get_session_model", return_value=None), \
              patch.object(proactive.model_manager, "run_turn", model):
             await proactive.ProactiveManager().generate_proactive_response(99, "详细解释", trigger_message="列步骤")
-        self.assertIn(PROACTIVE_REPLY.system_hint(), model.await_args.args[0][0].content)
+        self.assertEqual(model.await_args.kwargs["reply_policy"], PROACTIVE_REPLY)
+        self.assertNotIn("【本轮回复规则", model.await_args.args[0][0].content)
 
 
 class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
@@ -386,12 +389,11 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(chat.memory_manager, "get_history", AsyncMock(return_value=[])), \
                  patch.object(chat.memory_manager, "get_session_model", return_value="test-model"), \
                  patch.object(chat.memory_manager, "add_message", saved), \
-                 patch.object(chat, "execute_planned_side_effect", AsyncMock()), \
                  patch.object(chat, "prepare_planned_meme", AsyncMock(return_value=None)), \
                  patch.object(chat, "build_context_messages", context), \
                  patch.object(chat.model_manager, "run_turn", AsyncMock(return_value=model_text)), \
                  patch("src.plugins.llm_chat.model_identity.update_group_card_for_response", AsyncMock()), \
-                 patch.object(chat, "_finalize_immediate_tool_turn", AsyncMock(return_value=False)):
+                 patch.object(turn_delivery, "finalize_media", AsyncMock(return_value=False)):
                 await chat._reply_to_messages(bot, 99, [first, second], decision)
             args = context.await_args.kwargs
             self.assertEqual(args["reply_policy"].detailed, detailed)
@@ -417,13 +419,12 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(chat.memory_manager, "get_history", AsyncMock(return_value=[])),
                 patch.object(chat.memory_manager, "get_session_model", return_value="test-model"),
                 patch.object(chat.memory_manager, "add_message", AsyncMock()),
-                patch.object(chat, "execute_planned_side_effect", AsyncMock()),
                 patch.object(chat, "prepare_planned_meme", AsyncMock(return_value=meme if picked else None)),
                 patch.object(chat, "build_context_messages", AsyncMock(return_value=[])),
                 patch.object(chat.model_manager, "run_turn", AsyncMock(return_value="哈哈")) as generate,
-                patch.object(chat, "send_response_turn", AsyncMock(return_value=SentTurn([], meme))) as send,
+                patch.object(turn_delivery, "send_response_turn", AsyncMock(return_value=SentTurn([], meme))) as send,
                 patch("src.plugins.llm_chat.model_identity.update_group_card_for_response", AsyncMock()),
-                patch.object(chat, "_finalize_immediate_tool_turn", AsyncMock(return_value=False)),
+                patch.object(turn_delivery, "finalize_media", AsyncMock(return_value=False)),
             ):
                 message = chat.PendingMessage(42, "甲", "笑死", event)
                 await chat._reply_to_messages(bot, 99 if batch else None, [message], decision)
@@ -438,11 +439,10 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(chat.memory_manager, "get_history", AsyncMock(return_value=[])), \
              patch.object(chat.memory_manager, "get_session_model", return_value="test-model"), \
              patch.object(chat.memory_manager, "add_message", saved), \
-             patch.object(chat, "execute_planned_side_effect", AsyncMock()), \
              patch.object(chat, "prepare_planned_meme", AsyncMock(return_value=None)), \
              patch.object(chat, "build_context_messages", context), \
              patch.object(chat.model_manager, "run_turn", AsyncMock(return_value="是这样。\n再展开讲。")), \
-             patch.object(chat, "_finalize_immediate_tool_turn", AsyncMock(return_value=False)):
+             patch.object(turn_delivery, "finalize_media", AsyncMock(return_value=False)):
             await chat._reply_to_messages(bot, None, [chat.PendingMessage(42, "甲", "介绍一下", event)],
                                           PlannerDecision(reply_mode="detailed"))
         self.assertTrue(context.await_args.kwargs["reply_policy"].detailed)
@@ -453,7 +453,7 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
         for kind in ["voice", "image"]:
             sender, saved = AsyncMock(return_value={"message_id": 101}), AsyncMock()
             get_tool = f"get_last_sent_{kind}"
-            finalize = chat._finalize_immediate_tool_turn
+            finalize = turn_delivery.finalize_media
             with patch.object(tools, get_tool, return_value={"text": "语音本体不缩短", "prompt": "图片本体不缩短"}), \
                  patch.object(chat.memory_manager, "add_message", saved):
                 result = await finalize(42, None, followup_text="给你啦。再解释一大段。", send_followup=sender)

@@ -29,11 +29,8 @@ def _targets(run):
         return quoted, "quoted_by_current_request"
     anchor = getattr(run.reply_policy, "followup_anchor", None)
     if anchor is not None and run.session_id.startswith("group_"):
-        from .followups import windows
-        group = run.session_id.removeprefix("group_")
-        window = windows.get(int(group), {}).get(anchor) if group.isdecimal() else None
-        if window and window.expires > time.monotonic():
-            return tuple(map(str, window.message_ids)), "followup"
+        # Keep the receipts seen at arrival, even if the thread has since advanced.
+        return tuple(map(str, anchor.message_ids)), "followup"
     return (), None
 
 

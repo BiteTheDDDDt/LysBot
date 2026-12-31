@@ -10,6 +10,7 @@ from nonebot.adapters.onebot.v11 import Message as QQMessage, MessageSegment
 
 nonebot.init()
 
+from src.plugins.llm_chat import turn_delivery
 from src.plugins.llm_chat import (
     agent_runner, chat, commands, followups, model_adapters, response_safety, tools,
 )
@@ -34,7 +35,7 @@ class TurnBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.record = self.enterContext(patch.object(chat.memory_manager, "record_decision", AsyncMock()))
         self.plan = self.enterContext(patch.object(chat, "plan_chat_action", AsyncMock(return_value=chat.PlannerDecision())))
         self.model = self.enterContext(patch.object(chat.model_manager, "run_turn", AsyncMock(return_value="答复")))
-        self.enterContext(patch.object(chat, "_finish_response_turn", AsyncMock()))
+        self.enterContext(patch.object(turn_delivery, "finish_response_turn", AsyncMock()))
 
     async def asyncTearDown(self):
         await chat.close_chat_tasks()

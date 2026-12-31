@@ -9,6 +9,7 @@ from nonebot.adapters.onebot.v11 import Message as QQMessage
 
 nonebot.init()
 
+from src.plugins.llm_chat import turn_delivery
 from src.plugins.llm_chat import agent_runner, chat, conversation, models, tools
 from src.plugins.llm_chat.planner import PlannerDecision
 
@@ -76,7 +77,7 @@ class TurnLifecycleTests(unittest.IsolatedAsyncioTestCase):
             chat_dependencies(),
             patch.object(chat, "plan_chat_action", AsyncMock(return_value=PlannerDecision())),
             patch.object(chat.model_manager, "run_turn", side_effect=capture),
-            patch.object(chat, "_finish_response_turn", AsyncMock()),
+            patch.object(turn_delivery, "finish_response_turn", AsyncMock()),
         ):
             with patch.object(chat, "GroupMessageEvent", SimpleNamespace):
                 await chat.handle_merged_chat(object(), 9701, batch[:1])
@@ -222,7 +223,7 @@ class TurnLifecycleTests(unittest.IsolatedAsyncioTestCase):
         group = 9784
         self.addCleanup(followups.windows.pop, group, None)
         for text in ("第一条", "第二条"):
-            followups.answered(group, text, direct=True)
+            followups.answered(group, text)
         incoming = event("这段已经讲过了", group_id=group)
         incoming.to_me = False
         pending = chat.PendingMessage(42, "甲", incoming.get_plaintext(), incoming)

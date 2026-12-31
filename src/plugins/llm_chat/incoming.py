@@ -97,6 +97,16 @@ def object_value(value: Any, key: str, default: Any = None) -> Any:
     return getattr(value, key, default)
 
 
+def event_message_id(event: Any) -> Optional[int]:
+    message_id = object_value(event, "message_id", None)
+    if message_id is None:
+        return None
+    try:
+        return int(message_id)
+    except (TypeError, ValueError):
+        return None
+
+
 def segment_type_and_data(segment: Any) -> tuple[str, dict[str, Any]]:
     if isinstance(segment, dict):
         seg_type = segment.get("type")

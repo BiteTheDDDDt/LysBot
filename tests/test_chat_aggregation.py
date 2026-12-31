@@ -8,6 +8,7 @@ import nonebot
 
 nonebot.init()
 
+from src.plugins.llm_chat import turn_delivery
 from src.plugins.llm_chat import chat, tools
 from src.plugins.llm_chat.planner import PlannerDecision
 
@@ -172,12 +173,11 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
             patch.object(chat.memory_manager, "get_history", AsyncMock(return_value=[])),
             patch.object(chat.memory_manager, "get_session_model", return_value="test-model"),
             patch.object(chat.memory_manager, "add_message", add_message),
-            patch.object(chat, "execute_planned_side_effect", AsyncMock()),
             patch.object(chat, "prepare_planned_meme", AsyncMock(return_value=None)),
             patch.object(chat, "build_context_messages", AsyncMock(return_value=[])),
             patch.object(chat.model_manager, "run_turn", AsyncMock(return_value="聚合回复")),
             patch("src.plugins.llm_chat.model_identity.update_group_card_for_response", AsyncMock()),
-            patch.object(chat, "_finalize_immediate_tool_turn", finalize_turn),
+            patch.object(turn_delivery, "finalize_media", finalize_turn),
         ):
             await chat.handle_merged_chat(bot, 99, [first, second])
 
@@ -197,12 +197,12 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
         from src.plugins.llm_chat.reply_policy import MEDIA_REPLY
 
         event = self._pending_message(42, "甲", "发张图").event
-        followups.answered(99, "晚饭吃什么？", direct=True)
+        followups.answered(99, "晚饭吃什么？")
         self.addCleanup(followups.windows.pop, 99, None)
         bot = SimpleNamespace(send=AsyncMock(return_value={"message_id": 700}))
         with (patch("src.plugins.llm_chat.tools.get_last_sent_image", return_value={"model": "test"}),
               patch.object(chat.memory_manager, "add_message", AsyncMock())):
-            await chat._finish_response_turn(bot, event, 42, 99, direct=True, response="天空换成什么颜色？",
+            await turn_delivery.finish_response_turn(bot, event, 42, 99, response="天空换成什么颜色？",
                                              reply_policy=MEDIA_REPLY, planner_decision=None, planned_meme=None)
         bot.send.assert_awaited_once()
         self.assertEqual(followups.active(99).answer, "天空换成什么颜色？")
@@ -218,8 +218,8 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(kind=kind, caption=caption, confirmed=confirmed):
                 followups.windows.clear()
-                followups.answered(99, "另一个话题", direct=True, message_ids=(400,))
-                followups.answered(99, "原问题", direct=True, message_ids=(401,))
+                followups.answered(99, "另一个话题", message_ids=(400,))
+                followups.answered(99, "原问题", message_ids=(401,))
                 anchor = followups.quoted_anchor(99, 401)
                 event = self._pending_message(42, "甲", "换成蓝色").event
                 receipt = {"message_id": "501", "delivery_status": "sent" if confirmed else "unconfirmed",
@@ -230,15 +230,16 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(tools, f"get_last_sent_{kind}", return_value=receipt),
                     patch.object(chat.memory_manager, "add_message", AsyncMock()) as save,
                 ):
-                    await chat._finish_response_turn(
-                        bot, event, 42, 99, direct=False, response=caption, reply_policy=MEDIA_REPLY,
+                    await turn_delivery.finish_response_turn(
+                        bot, event, 42, 99, previous=anchor, response=caption, reply_policy=MEDIA_REPLY,
                         planner_decision=PlannerDecision(followup_anchor=anchor), planned_meme=None, trace=trace,
                     )
                 self.assertEqual(bot.send.await_count, int(bool(caption)))
-                self.assertEqual(followups.quoted_anchor(99, 501), anchor if confirmed else None)
-                self.assertEqual(followups.quoted_anchor(99, 502), anchor if caption_ok else None)
+                latest = next(w for w in followups.snapshot(99) if w.thread == anchor.thread)
+                self.assertEqual(followups.quoted_anchor(99, 501), latest if confirmed else None)
+                self.assertEqual(followups.quoted_anchor(99, 502), latest if caption_ok else None)
                 self.assertEqual(len(followups.snapshot(99)), 2)
-                answer = followups.snapshot(99)[anchor]
+                answer = latest.answer
                 self.assertEqual("蓝色的天空" in answer, confirmed)
                 self.assertNotIn("内部生成参数", answer)
                 if caption:
@@ -260,7 +261,7 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(followups.windows.pop, 912, None)
         events = []
         for user, message_id in ((42, 105), (84, 106)):
-            followups.answered(912, str(user), direct=True, message_ids=(message_id,))
+            followups.answered(912, str(user), message_ids=(message_id,))
             events.append(SimpleNamespace(user_id=user, reply=SimpleNamespace(message_id=message_id)))
         self.assertIsNone(chat._direct_followup_anchor(912, events, chat.QQAddressing()))
         self.assertEqual(chat._direct_followup_anchor(912, events, chat.QQAddressing(audience=(84,))),
@@ -271,15 +272,16 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
         from src.plugins.llm_chat.planner import PlannerDecision, ReplyPart
         from src.plugins.llm_chat.reply_policy import select_reply_policy
 
-        decision = PlannerDecision(parts=[ReplyPart("text"), ReplyPart("meme", "funny")], followup_anchor=2)
+        from src.plugins.llm_chat.followups import Window
+        decision = PlannerDecision(parts=[ReplyPart("text"), ReplyPart("meme", "funny")], followup_anchor=Window(1, "回答"))
         response = ChatResponse("")
         response.agent_run = SimpleNamespace(should_reply=False)
-        with (patch.object(chat, "_finalize_immediate_tool_turn", AsyncMock(return_value=False)) as finalize,
-              patch.object(chat, "send_response_turn", AsyncMock()) as send,
+        with (patch.object(turn_delivery, "finalize_media", AsyncMock(return_value=False)) as finalize,
+              patch.object(turn_delivery, "send_response_turn", AsyncMock()) as send,
               patch.object(chat.memory_manager, "add_message", AsyncMock()) as save):
-            await chat._finish_response_turn(
+            await turn_delivery.finish_response_turn(
                 SimpleNamespace(), self._pending_message(42, "甲", "还是那个条件").event, 42, 99,
-                direct=False, response=response, reply_policy=select_reply_policy(decision=decision),
+                previous=decision.followup_anchor, response=response, reply_policy=select_reply_policy(decision=decision),
                 planner_decision=decision, planned_meme={"topic": "funny"},
             )
         finalize.assert_awaited_once()
@@ -294,7 +296,6 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(chat.memory_manager, "get_history", AsyncMock(return_value=[])),
             patch.object(chat.memory_manager, "get_session_model", return_value="test-model"),
-            patch.object(chat, "execute_planned_side_effect", AsyncMock()),
             patch.object(chat, "prepare_planned_meme", AsyncMock(return_value=None)),
             patch.object(chat, "build_context_messages", AsyncMock(return_value=[])),
             patch.object(
@@ -302,13 +303,13 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
                 "chat",
                 AsyncMock(side_effect=RuntimeError("provider failed after tool call")),
             ),
-            patch.object(chat, "_finalize_immediate_tool_turn", finalize_turn),
+            patch.object(turn_delivery, "finalize_media", finalize_turn),
         ):
             await chat.handle_merged_chat(bot, 99, [pending])
 
         finalize_turn.assert_awaited_once()
         self.assertEqual(finalize_turn.await_args.args, (42, 99))
-        self.assertTrue(finalize_turn.await_args.kwargs["direct"])
+        self.assertIsNone(finalize_turn.await_args.kwargs["previous"])
         bot.send.assert_not_awaited()
 
     async def test_media_timeout_reports_cause_without_large_exception_trace(self):
@@ -320,7 +321,7 @@ class AggregatedChatTests(unittest.IsolatedAsyncioTestCase):
             patch.object(chat.memory_manager, "get_session_model", return_value="test"),
             patch.object(chat, "build_context_messages", AsyncMock(return_value=[])),
             patch.object(chat.model_manager, "run_turn", AsyncMock(side_effect=timeout)),
-            patch.object(chat, "_finalize_immediate_tool_turn", AsyncMock(return_value=False)),
+            patch.object(turn_delivery, "finalize_media", AsyncMock(return_value=False)),
             patch.object(chat.logger, "exception") as exception_log,
         ):
             await chat.handle_merged_chat(bot, 99, [pending])

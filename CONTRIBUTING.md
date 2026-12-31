@@ -27,14 +27,14 @@ git diff --check
 | 关注点 | 从哪里读 |
 | --- | --- |
 | 启动与网关 | [bot.py](bot.py) 加载核心与扩展。[bootstrap.py](src/bootstrap.py) 准备环境，[onebot_accounts.py](src/onebot_accounts.py) 判断账号归属和在线状态，[group_speech.py](src/group_speech.py) 管理群内发言状态 |
-| 入站与聚合 | `incoming.py` 展开引用、转发、提及与图片，`chat.py` 串联入库、聚合与等待，`_reply_to_messages` 统一私聊和群聊的执行与投递，`interaction.py` 将决策和回执关联到原消息 |
-| 群聊参与 | `planner.py` 决定初始动作，`followups.py` 管理接话线索，`proactive.py`、`repeat.py` 和 `idle_memes.py` 对应普通主动、复读与冷场分享 |
+| 入站与聚合 | `incoming.py` 展开引用、转发、提及与图片，`chat.py` 串联入库、聚合与等待，`_reply_to_messages` 统一私聊和群聊的执行，`interaction.py` 将决策和回执关联到原消息 |
+| 群聊参与 | `planner.py` 决定初始动作，`followups.py` 按到达时间绑定群友消息和已送达的回复，`proactive.py`、`repeat.py` 和 `idle_memes.py` 对应普通主动、复读与冷场分享 |
 | 模型路由 | `roles.py` 解析用途和回退顺序，`providers.py` 描述协议能力，`models.py` 选择候选和缓存适配器，`model_adapters.py` 处理请求协议 |
 | 执行规划 | `model_turn.py` 管理回合和 planner 到 chat 的交接，`agent_runner.py` 执行工具循环、保存依据和动作记录，`working_context.py` 按需恢复近期任务 |
 | 工具与资源 | `capabilities.py` 声明工具，`tools.py` 绑定处理函数并用 `turn_tools` 管理本轮收话人和媒体，`execution.py` 管理资源、并发和时限，`network_retry.py` 统一处理可重试的网络错误 |
 | 会话与记忆 | `memory.py` 管理连接、事务和队列。`memory_selection.py` 选择摘要批次，`memory_facts.py` 核对原文与归属，`memory_schema.py` 在传入连接上建表和迁移，`memory_queries.py` 复用当前连接，`memory_changes.py` 处理纠错和撤销 |
 | 检索与引用 | `search_tools.py` 提供历史、静态知识和网页检索入口。`memory_index.py`、`local_embedding.py` 管理索引和本地向量，`retrieval.py` 召回与回读，`history_sql.py` 限定查询视图，`knowledge.py` 读取共享静态资料 |
-| 回复和排版 | `qq_addressing.py` 处理收话人、引用和 @，`turns.py` 安排投递，`reply_documents.py` 准备报告或转发，`markdown_card.py` 与 `card_renderer.py` 处理不同卡片，共用 `card_text.py` 测宽和绘制 |
+| 回复和排版 | `qq_addressing.py` 处理收话人、引用和 @，`turns.py` 安排文字与表情顺序，`turn_delivery.py` 按回执更新历史和接话窗口，`reply_documents.py` 准备报告或转发，`markdown_card.py` 与 `card_renderer.py` 处理不同卡片，共用 `card_text.py` 测宽和绘制 |
 | 定时内容 | `briefing.py`、`news_broadcast.py` 生成博物志和新闻，`digest_repository.py` 复用记忆连接读写，`delivery.py`、`delivery_outbox.py` 处理投递与回执 |
 | 用户说明与诊断 | `commands.py` 提供命令，`status.py` 和 `status_card.py` 汇集并展示状态，`health.py` 写心跳，`usage_db.py` 记录模型用量 |
 
@@ -42,6 +42,7 @@ git diff --check
 
 | 改动 | 优先运行的测试 | 核对要点 |
 | --- | --- | --- |
+| 无 @ 接话 | `test_dialogue_turns.py`、`test_followup_sources.py` | 群友互聊、同一话题前后两次回复、旁文、请求来源和回执 |
 | 群消息聚合和等待 | `test_chat_aggregation.py`、`test_turn_boundaries.py`、`test_planner_wait.py` | 单条群消息也走聚合。等待中的一个人改口后，只让剩下的人重新规划 |
 | 私聊、原图和媒体 | `test_image_references.py`、`test_turn_lifecycle.py`、`test_incoming_pipeline.py` | 原始图序号、请求来源、工具上下文、取消与发送回执 |
 | 记忆抽取与检索 | `test_important_info_queue.py`、`test_memory_selection.py`、`test_search_tools.py` | 不同人说相同的话、纠正边界、原文校验、基础与多步检索 |
@@ -53,6 +54,7 @@ git diff --check
 
 | 目的 | 入口和边界 |
 | --- | --- |
+| 评估群聊接话 | `python scripts/evaluate_dialogue.py` 用预设选择检查合成对话中的对象绑定。加 `--live` 评估实际参与模型，加 `--live --render` 继续生成纯文字回复。可用 `--suite social` 只跑闲聊，或用 `--suite followups` 检查追问和交错消息。两种在线模式都消耗模型额度。使用临时目录，关闭工具，不连接 QQ。分别看误接 `intrusion`、漏接 `miss`、错对象 `wrong_target`、成文阶段放弃 `declined` 和四个汉字的回复 `four_han`。用量只计成功返回的模型结果 |
 | 评估历史召回 | `scripts/evaluate_agentic_search.py` 的 `prepare` 和 `retrieve` 使用合成资料及独立的 `agentic-eval` 数据库，`agent` 会调用真实模型并消耗额度 |
 | 比较分词策略 | 同一脚本的 `bigrams` 动作在内存中比较 FTS5 词项、命中和空间开销，调用 `scripts/evaluate_search_bigrams.py` |
 | 验证本地向量 | `scripts/evaluate_local_embedding.py` 使用已有 BGE 工件和独立目录验证召回、来源、隔离和延迟，禁止网络请求 |
