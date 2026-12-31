@@ -14,7 +14,7 @@ from .logging_setup import general_logger
 from .response_safety import INVALID_REPLY
 from .model_types import (
     Message, ChatResponse, MediaFailureResponse, ModelTurnTimeout, current_session_id, current_user_message,
-    _add_usage, response_stage,
+    FACT_EXTRACTION, _add_usage, response_stage,
 )
 
 
@@ -41,7 +41,8 @@ async def execute_model_call(
         effective_role = role or "chat"
         budget = {
             "planner": config.planner_total_timeout,
-            "summary": config.summary_total_timeout,
+            "participation": config.planner_total_timeout,
+            "memory": config.background_llm_total_timeout if caller == FACT_EXTRACTION else config.summary_total_timeout,
             "chat": config.chat_turn_timeout,
         }.get(effective_role, config.background_llm_total_timeout)
         from .capabilities import MEDIA_TOOLS
@@ -115,33 +116,47 @@ async def execute_model_call(
             current_session_id.reset(token)
 
 
+def _history_text(message):
+    from .context_builder import history_prefix
+
+    text = message.content.removeprefix(history_prefix(message))
+    return text.removeprefix(f"【群员-{message.name}】 ") if message.name else text
+
+
 def _planning_background(messages, index=None, *, generation=None, protected_ids=()):
     """Keep history as data, with one actor entry per distinct identity and model."""
-    from .context_builder import history_prefix
+    from .image_observations import unsolicited_view
 
     actors = {}
     entries = []
     images = []
     last_day = None
-    for message in messages:
+    recent_start = len(messages) - max(1, int(config.planner_context_messages))
+    for offset, message in enumerate(messages):
         role = "reference" if message.is_reference or message.is_summary else message.role
         actor = (role, message.sender_id, message.name, message.model_spec)
         author = actors.setdefault(actor, len(actors) + 1)
-        content = message.content.removeprefix(history_prefix(message))
-        if message.name:
-            content = content.removeprefix(f"【群员-{message.name}】 ")
-        # Only the planner's copy of a persisted background message is shortened.
-        # read_history checks both session and generation when resolving the handle.
-        if (len(content) > 1200 and role in {"user", "assistant"} and generation is not None
-                and message.source_id and message.source_id not in protected_ids):
-            ref = f"h:{generation}:messages:{message.source_id}"
-            content = content[:600] + f'…[预览，原文用 read_history(ids=["{ref}"])]…' + content[-180:]
+        content = _history_text(message)
+        # Only compact rows that read_history can reopen in this session.
+        if (role in {"user", "assistant"} and generation is not None and message.source_id
+                and message.source_id not in protected_ids and message.context_section != "anchor"
+                and not message.images):
+            older = offset < recent_start
+            preview = unsolicited_view(content) if older and role == "user" else content
+            head, tail = (48, 24) if older else (240, 120)
+            ref = f'h:{generation}:messages:{message.source_id}'
+            locator = f' [预览，原文用 read_history(ids=["{ref}"])]'
+            if preview != content and len(preview) + len(locator) < len(content):
+                content = preview + locator
+            elif len(content) > head + tail + 80:
+                content = content[:head] + "…" + locator + "…" + content[-tail:]
         stamp = message.timestamp
         if stamp:
             day, separator, clock = stamp.partition("T")
             if separator and len(day) == 10:
                 if day == last_day:
-                    stamp = clock
+                    seconds, _, fraction = clock.partition(".")
+                    stamp = seconds if fraction.isdigit() else clock
                 last_day = day
         entry = [stamp, author, content]
         mid = index.record(message) if index else None
@@ -191,9 +206,13 @@ def _social_history(background, *, handoff=False):
     if not recent:
         return []
     label = "最近对话，用于理解指代、语气和梗" + ("，事实依据见本轮交接" if handoff else "")
-    return [Message(role="user", is_reference=True,
-                    content=label + "。\n" +
-                            "\n".join(f"{m.role}: {unsolicited_view(m.content)[:400]}" for m in recent))]
+    lines = []
+    for message in recent:
+        # The planner sees full timestamps and model ownership. Chat needs the speaker and quote.
+        name = f"({message.name})" if message.name and message.role == "user" else ""
+        lines.append(f"{message.role}{name}: {unsolicited_view(_history_text(message))[:400]}")
+    return [Message(role="user", is_reference=True, context_section="history",
+                    content=label + "。\n" + "\n".join(lines))]
 
 
 async def _own_context(runner, request):
@@ -242,6 +261,7 @@ async def _render_social(manager, runner, instructions, background, request, *, 
 async def run_stages(manager, messages, *, model, role, caller, session_id,
                       allow_fallback, required_tool, media_followup):
     from .agent_runner import current_run
+    from .context_builder import addressed_sources
     from .conversation_style import (
         GROUP_PLANNING_STYLE, GROUP_REPLY_FORMAT_GUIDANCE, PLANNING_STYLE, RENDERING_STYLE, build_rendering_handoff,
     )
@@ -266,13 +286,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         and session_id.startswith("group_") and not required_tool
     )
     index = MessageIndex(addressing.candidates, allow_reply=addressing.allow_reply) if addressing else None
-    protected_ids = set(runner.request_source_ids)
-    if addressing:
-        targets = {row.quoted_message_id for row in addressing.candidates if row.origin == "current"}
-        targets.add(addressing.reply_to)
-        targets.discard(None)
-        protected_ids.update(row.source_id for row in addressing.candidates
-                             if row.origin == "current" or row.message_id in targets)
+    protected_ids = set(runner.request_source_ids) | addressed_sources(addressing)
     timeline = _planning_background(background, index,
                                     generation=runner.memory_generation if config.agentic_search_enabled else None,
                                     protected_ids=protected_ids) if background else None
@@ -385,7 +399,8 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     rendering_messages = instructions.copy()
     if addressing is not None:
         allow_inline = not runner.media_delivered and runner.reply_policy.reply_format == "text"
-        rendering_messages.append(Message(role="system", content=addressing.rendering_hint(allow_inline=allow_inline)))
+        rendering_messages.append(Message(role="system", content=addressing.rendering_hint(allow_inline=allow_inline),
+                                          context_section="addressing"))
     if runner.reply_policy:
         old_hint, final_hint = policy.system_hint(), runner.reply_policy.system_hint()
         if auto_layout and not runner.reply_policy.tiny and (long_reply or runner.reply_format_choice != "text"):
@@ -405,7 +420,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         rendering_messages.extend(m for m in background if m.context_section == "thread")
     rendering_messages.extend([
         Message(role="system", content=RENDERING_STYLE, context_section="long_reply" if long_reply else None),
-        Message(role="system", content=build_rendering_handoff(
+        Message(role="system", context_section="handoff", content=build_rendering_handoff(
             str(plan), response_mode=runner.response_mode,
             requirements=runner.reply_requirements, answer_draft=draft,
             identity=bool(runner.identity_verdict),

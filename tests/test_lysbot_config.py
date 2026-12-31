@@ -22,7 +22,7 @@ class MinimumConfigTests(unittest.IsolatedAsyncioTestCase):
     def test_only_general_is_required(self):
         with patch.object(config, "enable_daily_news_broadcast", False):
             self.assertEqual(roles.validate_all(), [])
-        for role in ("chat", "planner", "summary", "important_info", "briefing"):
+        for role in ("chat", "planner", "participation", "memory", "general"):
             self.assertEqual(roles.resolve_role(role), ("openai:test-general", []))
         for role in ("vision", "search", "tts", "image_gen"):
             self.assertFalse(roles.role_available(role))

@@ -6,7 +6,7 @@
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ts TEXT NOT NULL,                -- ISO 时间
         session_id TEXT NOT NULL,        -- group_xxx / user_xxx / _unknown_
-        role TEXT NOT NULL,              -- chat / summary / search / ...
+        role TEXT NOT NULL,              -- chat / memory / search / ...
         spec TEXT NOT NULL,              -- 实际命中的 spec (provider:model_id)
         provider TEXT NOT NULL,          -- 平台名（dashscope / nvidia / ...）
         model_id TEXT NOT NULL,          -- 模型 id（stepfun-ai/step-3.5-flash 等）
@@ -201,12 +201,16 @@ async def recent_candidates(since: datetime) -> list[tuple]:
     """Latest success and failure per exact candidate, newest first, across sessions."""
     db = await _get_db()
     async with db.execute("""
-        WITH ranked AS (
+        WITH routes AS (
+            SELECT CASE WHEN caller LIKE '%:decision' THEN 'decision' ELSE role END AS role,
+                   spec, fallback_attempt, success, ts, id
+            FROM llm_usage WHERE ts >= ?
+        ), ranked AS (
             SELECT role, spec, fallback_attempt, success, ts, id,
                    row_number() OVER (
                        PARTITION BY role, spec, fallback_attempt, success ORDER BY ts DESC, id DESC
                    ) AS n
-            FROM llm_usage WHERE ts >= ?
+            FROM routes
         )
         SELECT role, spec, fallback_attempt, success, ts FROM ranked WHERE n=1 ORDER BY ts DESC, id DESC
     """, (since.isoformat(),)) as cursor:

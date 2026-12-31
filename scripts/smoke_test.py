@@ -212,12 +212,12 @@ def main():
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(payload)
             messages = payload.get("messages", [])
-            text = "\n".join(str(message.get("content", "")) for message in messages)
             has_tool_results = any(message.get("role") == "tool" for message in messages)
             is_execution_plan = has_tool_results or any(
                 tool.get("function", {}).get("name") == "smoke_owner" for tool in payload.get("tools", [])
             )
-            if "参与规划器" in text:
+            # The participation request is one user message, independent of prompt wording.
+            if not is_execution_plan and len(messages) == 1 and messages[0]["role"] == "user":
                 content = json.dumps({"action": "reply", "reply_mode": "sentence",
                                       "parts": [{"type": "text"}], "reason": "回应问候"})
             elif is_execution_plan:

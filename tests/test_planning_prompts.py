@@ -7,7 +7,8 @@ nonebot.init()
 
 from src.plugins.llm_chat import context_builder, models
 from src.plugins.llm_chat.config import PERSONA
-from src.plugins.llm_chat.conversation_style import GROUP_CHAT_STYLE
+from src.plugins.llm_chat.conversation_style import GROUP_CHAT_STYLE, build_rendering_handoff
+from src.plugins.llm_chat.model_turn import _planning_background, _social_history
 from src.plugins.llm_chat.persona import SYSTEM_RULES
 from src.plugins.llm_chat.planner import PlannerDecision, ReplyPart
 from src.plugins.llm_chat.qq_addressing import MessageTarget, QQAddressing
@@ -60,3 +61,58 @@ class PlanningPromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("暂定 reply_mode=sentence", "\n".join(normal))
         self.assertIn("暂定 reply_mode=detailed", "\n".join(detailed))
         self.assertNotIn("本轮允许展开", "\n".join(detailed))
+
+    async def test_chat_prefix_stable_across_modes_and_empty_requirements_omitted(self):
+        for mode in ("tiny", "sentence", "detailed"):
+            first = (await self.prompts(mode=mode))["chat"][0]
+            self.assertTrue(first.startswith(context_builder.PERSONA_PROMPT.strip() + "\n\n" + GROUP_CHAT_STYLE))
+            self.assertNotIn("暂定输出顺序", first)
+        handoff = build_rendering_handoff("接梗", response_mode="social", requirements=[])
+        self.assertNotIn("reply_requirements", handoff)
+
+    async def test_linked_original_and_current_correction_survive_context_pressure(self):
+        original = "报价" * 300 + "唯一条件" + "附件" * 400
+        quote = MessageTarget(70, 20, "报价", source_id=5)
+        request = MessageTarget(71, 42, "帮我问问", origin="current", quoted_message_id=70)
+        decision = PlannerDecision(addressing=QQAddressing(candidates=(quote, request)))
+        with patch.object(context_builder.config, "context_max_chars", 2000):
+            messages = await context_builder.build_context_messages(
+                history=[models.Message("user", original, source_id=5), models.Message("user", "长转发" * 900, source_id=6)],
+                session_id="group_7", user_id=42, group_id=7, user_content=request.text,
+                recent_context="更正，按300元", reply_policy=select_reply_policy(decision=decision),
+                planner_decision=decision,
+            )
+        timeline = _planning_background(messages[1:-1], generation=0)
+        self.assertIn(original, timeline.content)
+        self.assertIn("更正，按300元", timeline.content)
+        self.assertEqual(messages[-1].content, request.text)
+
+    def test_oversized_last_history_message_remains_recoverable(self):
+        original = models.Message("user", "长文开头" + "略" * 30000 + "最后一点", source_id=17)
+        prompt = [models.Message("system", "规则"), original, models.Message("user", "上一篇说了什么")]
+        with patch.object(context_builder.config, "agentic_search_enabled", True):
+            bounded = context_builder.bound_context(prompt)
+        projected = _planning_background(bounded[1:-1], generation=3).content
+        for marker in ("长文开头", "最后一点", "h:3:messages:17"):
+            self.assertIn(marker, projected)
+        self.assertLess(len(projected), 1200)
+
+    def test_older_recoverable_images_keep_caption_and_id_while_chat_keeps_speaker(self):
+        photo = "[甲] 图片1（自动识别，仅作背景）: [图片引用:img_a] " + "风景" * 130 + "\n\n用户消息: 认得这里吗"
+        rows = [
+            models.Message("user", photo, name="甲", source_id=5, timestamp="2026-12-27T10:01:00.010121"),
+            models.Message("assistant", "去过这里", model_spec="test:old", timestamp="2026-12-27T10:02:00.123456"),
+        ]
+        history = [context_builder._format_history_message(m) for m in rows]
+        with patch.object(context_builder.config, "planner_context_messages", 1):
+            compact = _planning_background(history, generation=2).content
+            self.assertIn("风景", _planning_background(history).content)
+        for text in ("认得这里吗", "图片引用:img_a", "h:2:messages:5", "10:02:00", "test:old"):
+            self.assertIn(text, compact)
+        self.assertNotIn("风景", compact)
+        self.assertNotIn("123456", compact)
+        chat = _social_history(history)[0].content
+        for text in ("认得这里吗", "甲", "去过这里"):
+            self.assertIn(text, chat)
+        for text in ("test:old", "<time=", "风景"):
+            self.assertNotIn(text, chat)

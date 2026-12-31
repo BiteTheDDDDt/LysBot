@@ -43,6 +43,18 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.route())["reply_mode"], "detailed")
         self.assertEqual(self.full.await_count, 5)
 
+    async def test_native_action_provenance_is_distinct_from_a_text_route(self):
+        self.request = ActionRequest(
+            "full prompt", ("silent", "reply"), "group_7", "planner:example",
+            ChoiceQuestion("instructions", "sample text", {"tiny": "reaction", "silent": "listen"},
+                           action_map={"tiny": "reply"}),
+        )
+        self.native.return_value = ("tiny", .92)
+        result = await self.route()
+        self.assertEqual(result["_stage"], {"spec": "openai:gpt-6-luna", "attempt": 0,
+                                            "role": "participation", "decision": True})
+        self.full.assert_not_awaited()
+
     async def test_ordinary_llm_can_serve_the_same_contract_without_decisions(self):
         alternative = SimpleNamespace(chat=AsyncMock(return_value='{"action":"silent"}'))
         self.router = ParticipationRouter(lambda _: ("other", LLMBackend(alternative)))

@@ -661,11 +661,11 @@ async def _send_daily_briefing_impl(
                     LLMMessage(role="user", content=prompt)
                 ]
 
-                # 主+回退已统一在 ModelManager.chat(role="briefing") 内部处理，
+                # 主+回退已统一在 ModelManager.chat(role="general") 内部处理，
                 # 这里不再手写 try/except；retry 顺序由 roles.py 决定
                 response = ""
                 try:
-                    response = await model_manager.chat(messages, role="briefing", caller="briefing:daily", session_id=f"group_{group_id}")
+                    response = await model_manager.chat(messages, role="general", caller="briefing:daily", session_id=f"group_{group_id}")
                 except Exception as e:
                     logger.error(f"[每日简报] 全部模型生成简报失败: {e}")
 

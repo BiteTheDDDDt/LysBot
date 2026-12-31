@@ -233,12 +233,11 @@ class ProactiveManager:
         history = await memory_manager.get_history(0, group_id, check_compress=True)
 
         # Previous participation decisions are not user requests or fresh evidence.
-        from .image_observations import UNSOLICITED_IMAGE_POLICY, unsolicited_view
+        from .image_observations import unsolicited_view
         recent_context = unsolicited_view(recent_context)
         trigger_message = unsolicited_view(trigger_message)
 
-        from .proactive_style import PROACTIVE_VALUE_POLICY
-        extra_system = PROACTIVE_VALUE_POLICY + UNSOLICITED_IMAGE_POLICY + "\n本轮是主动参与；围绕触发消息自然接话，不必复述或总结。"
+        extra_system = "自然接话，不复述群友或主动解说图片。"
         # 主动发言原本只把最近 5 条普通历史交给 chat 模型；保留这个 token 边界。
         # Participation hides image observations to avoid unsolicited narration;
         # execution still needs the actual nearby evidence to answer a question.
@@ -255,7 +254,7 @@ class ProactiveManager:
             user_id=0,
             group_id=group_id,
             user_content=trigger_message.strip() or recent_context.strip(),
-            recent_context=recent_context,
+            recent_context=recent_context if trigger_message.strip() else "",
             extra_system=extra_system,
             reply_policy=reply_policy,
             planner_decision=planner_decision,
@@ -536,7 +535,7 @@ class ProactiveManager:
                     trace.finish("failed", run_id=run_id)
                     return poke_sent
             else:
-                logger.info(f"[主动发言] 判断无意义，暂不发言")
+                logger.info("[主动发言] 判断无意义，暂不发言")
 
         except Exception as e:
             from .agent_runner import DeliveryUncertain

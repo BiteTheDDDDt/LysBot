@@ -51,7 +51,7 @@ LysBot 是一个能接话、记得前情、也能自己查资料的 QQ 群友。
 | 目标 | 从哪里开始 |
 | --- | --- |
 | 只开基础聊天，按需加能力 | [配置示例](.env.example) · [模型协议与选型](docs/providers.md) · [CLIProxyAPI](docs/cliproxyapi.md) |
-| 给规划、聊天和识图分别选模型，配置回退顺序 | [多模型示例](.env.models.example) · [模型配置](docs/configuration.md) |
+| 给参与、规划、聊天、记忆和识图分别选模型，配置回退顺序 | [多模型示例](.env.models.example) · [模型配置](docs/configuration.md) |
 | 换人设、补资料和参考图、调整主动互动、接入两个 QQ | [配置手册](docs/configuration.md) |
 | 查用量、排查漏答、维护检索索引或升级 | [Planner 用量](docs/ai-operations.md#模型用量与-planner-开销) · [架构排查入口](docs/architecture.md#从现象定位) · [AI 操作说明](docs/ai-operations.md) |
 | 注册工具，或把任务完成通知发给管理员 | [扩展接口](docs/extensions.md) · [本地队列示例](examples/queued_notifications/README.md) |
@@ -64,7 +64,7 @@ LysBot 是一个能接话、记得前情、也能自己查资料的 QQ 群友。
 
 ## 4. 原理、架构与目录
 
-参与规划和执行规划共用 `planner` 角色。前者判断什么时候接话、回应谁，简单的文字反应可直接交给 `chat`。需要查证或办事时，执行规划结合检索和工具结果决定交付内容与形式。`chat` 负责措辞，实际送达以 QQ 回执为准。
+普通群聊由 `participation` 判断是否接话，直接请求和执行规划使用 `planner`，简单文字反应可直接交给 `chat`。需要查证或办事时，执行规划结合检索和工具结果决定交付内容与形式。`chat` 负责措辞，实际送达以 QQ 回执为准。
 
 [![从 QQ 接入、群消息聚合到规划、检索、回复和回执的处理路径](assets/architecture.svg)](docs/architecture.md)
 

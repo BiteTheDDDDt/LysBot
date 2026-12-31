@@ -44,6 +44,21 @@ class DoctorTests(unittest.TestCase):
         self.assertNotIn("private-model-value", output)
         self.assertFalse((self.root / "data").exists())
 
+    def test_common_text_tail_and_migration_conflicts_match_runtime(self):
+        result = self.diagnose(MODEL_GENERAL="openai:g | openai:backup", MODEL_PARTICIPATION="deepseek:optional")
+        self.assertTrue(result["ok"])
+        checks = {c["name"]: c["code"] for c in result["checks"]}
+        self.assertEqual(checks["MODEL_PARTICIPATION"], "configured_not_network_verified")
+        self.assertEqual(checks["MODEL_MEMORY"], "inherits_general")
+        self.assertNotIn("MODEL_FALLBACK", checks)
+        old = {"MODEL_SUMMARY": "openai:a", "MODEL_IMPORTANT_INFO": "openai:b"}
+        result = self.diagnose(**old)
+        self.assertFalse(result["ok"])
+        self.assertIn("memory_routes_conflict", {c["code"] for c in result["checks"]})
+        result = self.diagnose(**old, MODEL_MEMORY="openai:chosen")
+        self.assertTrue(result["ok"])
+        self.assertIn("legacy_model_routes", {c["code"] for c in result["checks"]})
+
     def test_shared_text_check_uses_injected_keys_without_leaking_matches(self):
         docs = self.root / "knowledge"
         docs.mkdir()

@@ -32,25 +32,36 @@ def diagnose(root, environment=None, *, runtime=False):
     check("onebot_auth", "ok" if token_ok else "error",
           "configured" if token_ok else "onebot_token_missing_or_placeholder", "Use one shared random ACCESS_TOKEN")
     capabilities = {}
-    inherited = {"CHAT", "PLANNER", "SUMMARY", "IMPORTANT_INFO"}
-    for role in ("GENERAL", "CHAT", "PLANNER", "SUMMARY", "IMPORTANT_INFO", "FALLBACK",
-                 "SEARCH", "VISION", "TTS", "IMAGE_GEN"):
-        key = "MODEL_" + role
-        raw = str(values.get(key) or "").strip()
-        if role not in inherited | {"FALLBACK"}:
-            capabilities[role.lower()] = bool(raw)
-        if not raw:
-            check(key, "error" if role == "GENERAL" else "ok",
-                  "model_required" if role == "GENERAL" else "inherits_general" if role in inherited
-                  else "no_fallback" if role == "FALLBACK" else "disabled")
+    if any(k in values for k in providers["LEGACY_ROUTE_KEYS"]):
+        check("model_routes", "warning", "legacy_model_routes",
+              "MODEL_GENERAL backups remain private while old keys exist. A configured MODEL_MEMORY overrides "
+              "both legacy memory keys. Migrate MODEL_FALLBACK and remove all old keys.")
+    for role in (*providers["TEXT_ROLES"], *providers["SPECIAL_TOOL_ROLES"]):
+        key = "MODEL_" + role.upper()
+        try:
+            source, local, shared = providers["model_chain"](values, role)
+        except ValueError:
+            check(key, "error", "memory_routes_conflict",
+                  "Choose MODEL_MEMORY to replace the two different legacy memory model chains.")
+            continue
+        if role in providers["SPECIAL_TOOL_ROLES"]:
+            capabilities[role] = bool(local)
+            if not (values.get(key) or "").strip():
+                check(key, "ok", "disabled")
+                continue
+        if role != "general" and source == "MODEL_GENERAL":
+            check(key, "ok", "inherits_general")
+            continue
+        if not local:
+            check(key, "error", "model_required" if not values.get(source) else "invalid_model_spec")
             continue
         try:
-            candidates = [providers["parse_spec"](part) for part in providers["parse_chain"](raw)]
+            candidates = [providers["parse_spec"](part) for part in local + shared]
         except ValueError:
             check(key, "error", "invalid_model_spec", "Use provider:model_id")
             continue
-        compatible = {"SEARCH": "supports_web_search", "VISION": "supports_vision",
-                      "TTS": "supports_tts", "IMAGE_GEN": "supports_image_generation"}.get(role)
+        compatible = {"search": "supports_web_search", "vision": "supports_vision",
+                      "tts": "supports_tts", "image_gen": "supports_image_generation"}.get(role)
         if compatible and not all(providers[compatible](f"{provider}:{model}") for provider, model in candidates):
             check(key, "error", "incompatible_model_capability", "Check the supported protocol/model combination")
             continue
@@ -71,7 +82,7 @@ def diagnose(root, environment=None, *, runtime=False):
         check("PLANNER_DECISION_MODEL", "ok", "configured_not_network_verified")
     else:
         check("PLANNER_DECISION_MODEL", "warning", "planner_decision_unavailable",
-              "Using the regular planner. Set one openai:model_id and OPENAI_API_KEY, or leave the option empty.")
+              "Using regular participation. Set one openai:model_id and OPENAI_API_KEY, or leave the option empty.")
     news = str(values.get("ENABLE_DAILY_NEWS_BROADCAST") or "false").lower() in {"1", "true", "yes"}
     briefing = str(values.get("ENABLE_DAILY_BRIEFING") or "false").lower() in {"1", "true", "yes"}
     if news and (not briefing or not capabilities["search"]):

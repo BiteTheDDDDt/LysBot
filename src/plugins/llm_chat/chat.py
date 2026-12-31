@@ -968,7 +968,7 @@ async def _enrich_group_record(bot, event, resolved, stored_message, sender_name
         ensure_current_session()
         if not updated:
             return
-    logger.info(f"[群聊记忆] 消息已保存")
+    logger.info("[群聊记忆] 消息已保存")
     ensure_current_session()
     if await _listen_only(event):
         await _skip_group_events(group_id, [event], "群内处于只听状态")

@@ -47,68 +47,48 @@ class DecisionIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.choose.assert_not_awaited()
         self.advance.assert_awaited_once_with("group_7", 41)
 
-    async def test_confident_silence_consumes_only_the_observed_window_without_full_planning(self):
-        decision = await self.proactive_message()
-        self.assertEqual((decision.action, decision.parts), ("silent", []))
-        self.choose.assert_awaited_once()
-        args = self.choose.await_args.kwargs
-        self.assertEqual(set(args["options"]), {"silent", "tiny", "reply", "plan"})
-        self.assertIn("表情", args["options"]["plan"])
-        self.assertEqual(args["session_id"], "group_7")
-        self.assertIn("触发前的讨论", args["context"])
-        self.assertIn("本轮触发原话", args["context"])
-        self.chat.assert_not_awaited()
-        self.advance.assert_awaited_once_with("group_7", 41)
-
-    async def test_shortcut_and_full_planner_share_one_lightweight_self_context(self):
+    async def test_open_ended_window_has_one_model_pass_and_keeps_its_self_context(self):
         self.own.return_value = "我想试着给大家的涂鸦配音"
-        self.choose.return_value = ("plan", .95)
-        await self.proactive_message()
-        self.own.assert_awaited_once_with("group_7", include_dreams=False, query="本轮触发原话", people=())
-        self.assertEqual(self.choose.await_args.kwargs["context"].count(self.own.return_value), 1)
-        self.assertEqual(self.chat.await_args.args[0][0].content.count(self.own.return_value), 1)
+        for action in ("silent", "reply", "wait"):
+            with self.subTest(action=action):
+                self.chat.return_value = '{"action":"' + action + '","reason":"看群聊语境","wait_seconds":7}'
+                self.chat.reset_mock()
+                self.own.reset_mock()
+                self.advance.reset_mock()
+                decision = await self.proactive_message()
+                self.assertEqual((decision.action, decision.reason), (action, "看群聊语境"))
+                if action == "wait":
+                    self.assertEqual(decision.wait_seconds, 7)
+                self.own.assert_awaited_once_with("group_7", include_dreams=False, query="本轮触发原话", people=())
+                self.choose.assert_not_awaited()
+                self.chat.assert_awaited_once()
+                self.assertEqual(self.chat.await_args.kwargs["caller"], "planner:proactive")
+                self.assertEqual(self.chat.await_args.kwargs["role"], "participation")
+                prompt = self.chat.await_args.args[0][0].content
+                for text in (self.own.return_value, "触发前的讨论", "本轮触发原话"):
+                    self.assertEqual(prompt.count(text), 1)
+                self.advance.assert_awaited_once_with("group_7", 41)
 
-    async def test_only_a_pure_reaction_can_skip_execution_planning(self):
+    async def test_only_an_explicit_reaction_can_skip_execution_planning(self):
         from src.plugins.llm_chat.reply_policy import select_reply_policy
+        from src.plugins.llm_chat.models import ChatResponse
 
-        for choice, mode in (("tiny", "tiny"), ("reply", "sentence")):
-            self.choose.return_value = (choice, .64)
+        for route in ("chat", "plan"):
+            self.chat.return_value = ChatResponse(
+                '{"action":"reply","reply_mode":"tiny","parts":["text"],"route":"' + route + '"}',
+                role="participation", model_spec="openai:judge",
+            )
             decision = await self.proactive_message()
-            self.assertEqual((decision.action, decision.reply_mode), ("reply", mode))
-            self.assertEqual([p.type for p in decision.parts], ["text"])
-            self.assertEqual(decision.required_tool, "")
-            self.assertIsNone(decision.addressing.reply_to)
             policy = select_reply_policy(scene="proactive", decision=decision)
             self.assertTrue(policy.optional_participation)
-            self.assertEqual(policy.tiny, choice == "tiny")
-            if choice == "tiny":
-                self.assertEqual(policy.social_reply.stage, {"spec": "openai:gpt-6-luna", "attempt": 0})
+            self.assertTrue(policy.tiny)
+            if route == "chat":
+                self.assertEqual(policy.social_reply.stage,
+                                 {"spec": "openai:judge", "attempt": 0, "role": "participation"})
             else:
                 self.assertIsNone(policy.social_reply)
         self.assertEqual(self.advance.await_count, 2)
-        self.chat.assert_not_awaited()
-
-    async def test_plan_or_uncertain_silence_preserves_the_full_wait_decision(self):
-        async def full_planner(*args, **kwargs):
-            self.advance.assert_not_awaited()
-            return '{"action":"wait","wait_seconds":7,"reason":"还在输入"}'
-
-        self.chat.side_effect = full_planner
-        for answer in (("plan", .99), ("silent", .25), ("reply", .49), ("tiny", .08)):
-            with self.subTest(answer=answer):
-                self.choose.return_value = answer
-                self.choose.reset_mock()
-                self.chat.reset_mock()
-                self.advance.reset_mock()
-                decision = await self.proactive_message()
-                self.assertEqual((decision.action, decision.wait_seconds, decision.reason), ("wait", 7, "还在输入"))
-                self.choose.assert_awaited_once()
-                self.chat.assert_awaited_once()
-                self.assertEqual(self.chat.await_args.kwargs["caller"], "planner:proactive")
-                prompt = self.chat.await_args.args[0][0].content
-                self.assertIn("触发前的讨论", prompt)
-                self.assertIn("本轮触发原话", prompt)
-                self.advance.assert_awaited_once_with("group_7", 41)
+        self.choose.assert_not_awaited()
 
     async def test_repeat_only_uses_the_binary_gate_and_supplied_context(self):
         for choice, action in (("玩梗", "repeat"), ("办事", "silent")):
@@ -134,6 +114,7 @@ class DecisionIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.choose.assert_awaited_once()
         self.chat.assert_awaited_once()
         self.assertEqual(self.chat.await_args.kwargs["caller"], "planner:repeat")
+        self.assertEqual(self.chat.await_args.kwargs["role"], "participation")
         self.advance.assert_not_awaited()
 
     async def test_direct_incomplete_followup_idle_and_wait_replan_bypass_gate(self):
@@ -155,6 +136,8 @@ class DecisionIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.chat.assert_awaited_once()
                 self.choose.assert_not_awaited()
                 self.advance.assert_not_awaited()
+                expected = "planner" if case in ("direct", "private", "poke") else "participation"
+                self.assertEqual(self.chat.await_args.kwargs["role"], expected)
                 if case == "private":
                     self.own.assert_not_awaited()
                 else:

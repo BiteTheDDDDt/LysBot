@@ -160,6 +160,17 @@ class UsageDatabaseTests(unittest.IsolatedAsyncioTestCase):
             ("planner", "test:model", 0, 1, first),
         ])
 
+    async def test_decisions_and_participation_can_share_model_and_position(self):
+        db = await usage_db._get_db()
+        await db.executemany(
+            "INSERT INTO llm_usage(ts,session_id,role,caller,spec,provider,model_id,fallback_attempt,success) "
+            "VALUES('2026-10-20T00:00:00','group_7','participation',?,'test:model','test','model',0,1)",
+            [("planner:repeat:decision",), ("planner:proactive",)],
+        )
+        await db.commit()
+        rows = await usage_db.recent_candidates(datetime(2026, 10, 20))
+        self.assertEqual({row[0] for row in rows}, {"participation", "decision"})
+
     async def test_missing_usage_is_distinct_from_measured_zero_in_all_aggregates(self):
         for usage, success in (
             (None, True), (None, False),

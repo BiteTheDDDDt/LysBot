@@ -113,6 +113,13 @@ def register_user_links(run, text):
             pass
 
 
+def link_directory(run):
+    """Only user-provided links get handles. Keep exact addresses in the source registry."""
+    entries = [[key, urlparse(source["url"]).hostname]
+               for key, source in run.sources.items() if source.get("input_url")]
+    return "用户链接（按首次出现顺序去重，ID、域名）：" + encode(entries) if entries else ""
+
+
 def _source_items(run, payload, domains, limit):
     """Limit the displayed catalog, not the citations of a complete answer."""
     items, cited = [], []

@@ -126,7 +126,7 @@ class ParticipationPromptTests(unittest.IsolatedAsyncioTestCase):
         for reader in (history, own, window, advance):
             reader.assert_not_awaited()
         call.assert_awaited_once()
-        self.assertEqual(call.await_args.kwargs, {"role": "planner", "caller": "planner:repeat", "session_id": "group_7"})
+        self.assertEqual(call.await_args.kwargs, {"role": "participation", "caller": "planner:repeat", "session_id": "group_7"})
         [message] = call.await_args.args[0]
         self.assertEqual(json.loads(message.content.split("\n", 1)[1]), {"近期群聊": "大家在接梗", "复读原文": text})
 

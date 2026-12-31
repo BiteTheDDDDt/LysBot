@@ -108,13 +108,16 @@ class ProactiveValueTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"type":"text"', prompt)
         self.assertEqual(request.await_args.kwargs["actions"], ("silent", "reply"))
 
-    async def test_generation_receives_same_policy(self):
+    async def test_proactive_value_judgment_only_goes_to_planning(self):
         with (
             patch.object(proactive.memory_manager, "get_history", AsyncMock(return_value=[])),
             patch.object(proactive.memory_manager, "get_session_model", return_value=""),
-            patch.object(proactive, "build_context_messages", AsyncMock(return_value=[])) as build,
-            patch.object(proactive.model_manager, "run_turn", AsyncMock(return_value="一句新内容")),
+            patch.object(proactive.model_manager, "run_turn", AsyncMock(return_value="一句新内容")) as turn,
         ):
             await proactive.ProactiveManager().generate_proactive_response(7, "群友讨论")
-        self.assertIn(PROACTIVE_VALUE_POLICY, build.await_args.kwargs["extra_system"])
-        self.assertEqual("群友讨论", build.await_args.kwargs["user_content"])
+        messages = turn.await_args.args[0]
+        self.assertIn(PROACTIVE_VALUE_POLICY, messages[0].planning_content)
+        self.assertNotIn(PROACTIVE_VALUE_POLICY, messages[0].content)
+        self.assertIn("不复述群友或主动解说图片", messages[0].content)
+        self.assertEqual(messages[-1].content, "群友讨论")
+        self.assertEqual(sum(m.content.count("群友讨论") for m in messages), 1)

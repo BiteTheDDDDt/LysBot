@@ -62,7 +62,7 @@ class OpenAIRoleTests(unittest.IsolatedAsyncioTestCase):
     async def test_general_inheritance_reaches_official_api_for_each_text_role(self):
         with patch.object(config, "cliproxyapi_api_key", ""):
             self.assertEqual(roles.validate_all(), [])
-            for role in ("chat", "planner", "summary", "important_info", "general", "briefing", "news_interest"):
+            for role in ("chat", "planner", "participation", "memory", "general"):
                 with self.subTest(role=role):
                     answer = await self.manager.chat([models.Message("user", "test")], role=role)
                     self.assertEqual((answer.role, answer.model_spec, answer.fallback_attempt), (role, DIRECT, 0))
@@ -73,6 +73,15 @@ class OpenAIRoleTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("max_completion_tokens", payload)
                     self.assertNotIn("max_tokens", payload)
                     self.assertFalse({"_request_timeout", "_request_max_retries"} & payload.keys())
+
+    def test_memory_uses_one_chain_with_task_specific_limits(self):
+        from src.plugins.llm_chat.model_types import FACT_EXTRACTION
+        from src.plugins.llm_chat.models import REQUEST_MAX_RETRIES_EXTRA_KEY, REQUEST_TIMEOUT_EXTRA_KEY
+        for caller in ("memory:incremental_summary", "memory:dream"):
+            self.assertIsNone(self.manager._extra_for_role("memory", caller))
+        opts = self.manager._extra_for_role("memory", FACT_EXTRACTION)(DIRECT)
+        self.assertEqual(opts[REQUEST_TIMEOUT_EXTRA_KEY], config.important_info_request_timeout)
+        self.assertEqual(opts[REQUEST_MAX_RETRIES_EXTRA_KEY], 0)
 
     async def test_same_model_fallback_uses_credentials_and_label_of_each_provider(self):
         direct = ("direct.test", "Bearer direct-test")

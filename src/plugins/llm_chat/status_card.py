@@ -117,6 +117,15 @@ def _header(image, data):
         _text(image, right - 26, 175, label, 25, "#ffffff" if serving else "#c2dbdc", align="r")
 
 
+def _stage_name(stage, index):
+    if stage.get("decision"):
+        return "预判"
+    if stage.get("role") == "participation":
+        return "参与"
+    # Older two-stage paths only recorded the models and their positions.
+    return "聊天" if index else "规划"
+
+
 def _path(image, data, top):
     path = data["path"]
     scope = "本群" if data["group"] else "私聊"
@@ -129,7 +138,7 @@ def _path(image, data, top):
         rounded_box(image, (x, y, x + 452, y + 116), 20, bg)
         model, platform = _model(stage["spec"])
         slot = _slot(stage["attempt"], stage.get("global_slot", 0))
-        _text(image, x + 22, y + 32, ("规划" if not i else "聊天") + "  ·  " + slot,
+        _text(image, x + 22, y + 32, _stage_name(stage, i) + "  ·  " + slot,
               23, color, bold=True)
         _text(image, x + 428, y + 32, platform, 21, color, width=218, align="r")
         _text(image, x + 22, y + 77, model, 31, bold=True, width=410)
@@ -269,10 +278,12 @@ def render_status_card(data) -> bytes:
     accounts = "，".join(f"尾号{row['suffix']} {STATUS.get(row['status'], '未知')}" for row in data["accounts"])
     lines = ["运行状态卡（发送时）", accounts]
     if path := data["path"]:
-        lines.append("最近成功链路 " + " → ".join(_model(stage["spec"])[0] for stage in path["stages"]))
+        lines.append("最近成功链路 " + " → ".join(
+            f"{_stage_name(stage, i)} {_model(stage['spec'])[0]}" for i, stage in enumerate(path["stages"])
+        ))
     for route in data["routes"]:
         if success := route["success"]:
             model, provider = _model(success["spec"])
             lines.append(f"{route['label']}最近成功 {model} · {provider} · "
-                         + _slot(success["attempt"], success.get("global_slot", 0)))
+                         + _slot(success["attempt"], success["attempt"] - route["local"] + 1))
     return card_png(image.convert("RGB"), text="\n".join(lines))

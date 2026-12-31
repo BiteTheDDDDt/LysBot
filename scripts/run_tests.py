@@ -30,7 +30,7 @@ def main() -> int:
                     if isinstance(node, ast.Assign) and any(
                         getattr(target, "id", "") == "TEST_MODEL_ENV" for target in node.targets))
     for key in list(env):
-        if key.startswith("ROLE_") or key == "MODEL_IMAGE_DRIVER":
+        if key.startswith("ROLE_") or key in {"MODEL_IMAGE_DRIVER", "MODEL_FALLBACK", "MODEL_SUMMARY", "MODEL_IMPORTANT_INFO"}:
             del env[key]
     env.update(defaults)
     for provider in ("deepseek", "openai", "cliproxyapi", "nvidia", "dashscope", "google", "openrouter",

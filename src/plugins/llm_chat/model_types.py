@@ -75,6 +75,9 @@ def current_user_message(messages: List[Message]) -> Optional[Message]:
                  and not (m.is_reference or m.is_summary or m.is_thinking)), None)
 
 
+FACT_EXTRACTION = "memory:important_info_background"
+
+
 class ChatResponse(str):
     def __new__(cls, text: str, reasoning_details: Optional[Any] = None,
                 usage: Optional[Dict[str, int]] = None,
@@ -113,6 +116,8 @@ def response_stage(result) -> dict | None:
     if not (spec := getattr(result, "model_spec", None)):
         return None
     stage = {"spec": spec, "attempt": getattr(result, "fallback_attempt", 0)}
+    if getattr(result, "role", None) == "participation":
+        stage["role"] = "participation"
     if count := getattr(result, "candidate_count", None):
         stage["count"] = count
     return stage

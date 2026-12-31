@@ -33,6 +33,7 @@ class ActionRequest:
     session_id: str
     caller: str
     question: ChoiceQuestion | None = None
+    role: str = "participation"
 
 
 class ActionBackend(Protocol):
@@ -42,7 +43,7 @@ class ActionBackend(Protocol):
 
 
 class LLMBackend:
-    """The complete planner works independently of any classification API."""
+    """Both text routes use the same action contract."""
 
     def __init__(self, manager):
         self.manager = manager
@@ -50,7 +51,7 @@ class LLMBackend:
     async def decide(self, request: ActionRequest) -> dict:
         result = await self.manager.chat(
             [Message(role="user", content=request.prompt)],
-            role="planner", caller=request.caller, session_id=request.session_id,
+            role=request.role, caller=request.caller, session_id=request.session_id,
         )
         raw = (result or "").strip()
         try:
@@ -102,7 +103,7 @@ class DecisionsBackend:
         }
         if choice == "tiny" and action == "reply":
             payload.update(route="chat", reason=question.options[choice],
-                           _stage={"spec": self.spec, "attempt": 0})
+                           _stage={"spec": self.spec, "attempt": 0, "role": "participation", "decision": True})
         return payload
 
 

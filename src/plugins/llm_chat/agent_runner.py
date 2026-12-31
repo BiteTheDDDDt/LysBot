@@ -838,6 +838,12 @@ class AgentRunner:
             id(wire): (message.context_section or message.role, len(message.content or ""))
             for message, wire in zip(messages, formatted)
         }
+        if any(tool["function"]["name"] == "read_web" for tool in selected_tools):
+            from .web_search import link_directory
+            if directory := link_directory(self):
+                note = {"role": "user", "content": directory}
+                self._context_sections[id(note)] = ("links", len(directory))
+                formatted.insert(-1, note)
         # Provider fallback within planning still needs the paired tool calls.
         # The separate chat stage receives their outcome in the handoff.
         if tools_enabled or not self.revise_output:

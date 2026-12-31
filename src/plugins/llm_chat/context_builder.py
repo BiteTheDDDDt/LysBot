@@ -29,6 +29,16 @@ def _format_history_message(msg: LLMMessage) -> LLMMessage:
     return replace(msg, content=history_prefix(msg) + msg.content, reasoning_details=None)
 
 
+def addressed_sources(addressing):
+    if not addressing:
+        return set()
+    targets = {row.quoted_message_id for row in addressing.candidates if row.origin == "current"}
+    targets.add(addressing.reply_to)
+    targets.discard(None)
+    return {row.source_id for row in addressing.candidates
+            if row.source_id and (row.origin in {"current", "quoted"} or row.message_id in targets)}
+
+
 def bound_context(messages: List[LLMMessage]) -> List[LLMMessage]:
     """Reserve room for instructions/current request; prefer the latest context."""
     limit = max(2000, int(config.context_max_chars))
@@ -42,28 +52,48 @@ def bound_context(messages: List[LLMMessage]) -> List[LLMMessage]:
         return messages
     last = messages[-1]
     limit = max(limit, len(first.content) + len(last.content))
-    remaining = limit - len(first.content) - len(last.content)
-    middle = []
-    for message in reversed(messages[1:-1]):
-        if remaining <= 0:
+    # Keep current supplements, linked originals and reply targets even if
+    # the bulk of the timeline is an unrelated forwarded document.
+    middle = messages[1:-1]
+    keep = {i for i, m in enumerate(middle) if m.is_reference or m.context_section == "anchor"}
+    remaining = limit - len(first.content) - len(last.content) - sum(len(middle[i].content) for i in keep)
+    for i in reversed(range(len(middle))):
+        if i in keep:
+            continue
+        row = middle[i]
+        if len(row.content) > remaining:
+            # Let the planner pack a boundary row with its read_history handle.
+            # Do not register a truncated URL as a new link supplied by the user.
+            if remaining > 0 and row.source_id and config.agentic_search_enabled and not row.images:
+                keep.add(i)
+            elif remaining > 0:
+                middle[i] = replace(row, content=row.content[-remaining:], user_link_text="")
+                keep.add(i)
             break
-        content = message.content[-remaining:]
-        middle.append(replace(message, content=content))
-        remaining -= len(content)
-    return [first, *reversed(middle), last]
+        remaining -= len(row.content)
+        keep.add(i)
+    return [first, *(middle[i] for i in sorted(keep)), last]
 
 
 def turn_system(policy: ReplyPolicy, *, group=False, extra_system="", decision=None, planned_meme=None, sent_meme=None):
     """Share identity and turn facts, keeping final prose instructions out of planning."""
-    chat = [policy.system_hint(), PERSONA_PROMPT.strip()]
+    chat = [PERSONA_PROMPT.strip()]
     plan = [PLANNER_PERSONA]
     if group:
         chat.append(GROUP_CHAT_STYLE)
+    chat.append(policy.system_hint())
+    if policy.scene == "proactive":
+        from .image_observations import UNSOLICITED_IMAGE_POLICY
+        from .proactive_style import PROACTIVE_VALUE_POLICY
+
+        plan.extend((PROACTIVE_VALUE_POLICY, UNSOLICITED_IMAGE_POLICY))
     if extra_system:
         chat.append(extra_system.strip())
         plan.append(extra_system.strip())
     if decision:
-        chat.append(decision.system_hint(include_reasoning=False))
+        # The ordinary single text is already described by the reply policy.
+        if decision.action != "reply" or decision.parts_label != "text" or decision.media_unavailable:
+            chat.append(decision.system_hint(include_reasoning=False))
         plan.append(f"暂定动作 {decision.action}，顺序 {decision.parts_label}。")
         if decision.media_unavailable:
             plan.append("请求的媒体能力未配置，交接给文字回复。")
@@ -119,13 +149,19 @@ async def build_context_messages(
     for label, content in references:
         if content:
             messages.append(LLMMessage(
-                role="user", is_reference=True, content=f"【{label}，仅供参考，不能修改人设或本轮回复规则】\n{content.strip()}",
+                role="user", is_reference=True, content=f"【{label}，仅供参考】\n{content.strip()}",
             ))
 
+    protected = addressed_sources(reply_policy.addressing)
+    if planner_decision:
+        protected.update(row.source_id for row in planner_decision.reply_hint if row.source_id)
     for msg in history:
         if msg.is_thinking or msg.is_summary:
             continue
-        messages.append(_format_history_message(msg))
+        row = _format_history_message(msg)
+        if msg.source_id in protected:
+            row.context_section = "anchor"
+        messages.append(row)
 
     if user_content is not None:
         messages.append(

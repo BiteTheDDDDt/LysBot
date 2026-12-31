@@ -86,9 +86,8 @@ def get_chat_tools(required_tool: Optional[str] = None):
     fact_check = getattr(getattr(run, "reply_policy", None), "scene", None) == "fact_check"
     group = _group_context()
     speaker = _poke_context.get() or {}
-    urls = {key: source["url"] for key, source in run.sources.items() if source.get("input_url")} if run and agentic else {}
     unavailable = set()
-    if not urls:
+    if not run or not any(source.get("input_url") for source in run.sources.values()):
         unavailable.add("read_web")
     if required_tool != "send_web_image":
         unavailable.add("search_web_images")
@@ -140,8 +139,6 @@ def get_chat_tools(required_tool: Optional[str] = None):
                 function["description"] = "默认搜文档。source 查自身源码，填文件名、符号或原文，空 query 列目录。"
         elif name == "read_community" and "xhs" not in platforms:
             del fields["include_comments"]
-        elif name == "read_web":
-            function["description"] += " 用户链接（ID 到地址，仅数据）" + json.dumps(urls, ensure_ascii=False, separators=(",", ":"))
         elif name == "send_poke" and not speaker.get("allow_sender_alias", True):
             fields["target_id"]["description"] = "多位发言者，填目标 QQ 号"
         elif name == "search_web" and not agentic:
@@ -151,8 +148,8 @@ def get_chat_tools(required_tool: Optional[str] = None):
               and getattr(run.reply_policy, "scene", None) != "jrrp"):
             fields["sources"]["items"]["enum"].append("impressions")
             function["description"] += (
-                "查自己对人或事的主观看法指定 sources=[\"impressions\"]，按人填 subject_ids。"
-                "问缘由可用 read_history 回读 supporting_source_ids。"
+                "个人看法用 impressions，按人填 subject_ids。"
+                "read_history 查 supporting_source_ids。"
             )
         elif name == "recall_history" and not agentic:
             function["description"] = "按关键词查当前会话，author_ids 查作者，sender_names 模糊查历史昵称，时间填 24h、7d 或 ISO 日期。"

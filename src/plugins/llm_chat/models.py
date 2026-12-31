@@ -20,7 +20,7 @@ from .config import config
 from .llm_logger import start_call, finish_call
 from .logging_setup import general_logger
 from .network_retry import prefer_fallback
-from .roles import model_allowed_for_role, resolve_role
+from .roles import model_allowed_for_role, resolve_role, shared_fallback
 from .providers import (
     PROVIDERS,
     parse_spec,
@@ -33,6 +33,7 @@ from .providers import (
 
 
 from .model_types import (
+    FACT_EXTRACTION,
     Message as Message,
     ChatResponse as ChatResponse,
     ModelTurnTimeout as ModelTurnTimeout,
@@ -188,8 +189,7 @@ class ModelManager:
             primary, fallback_chain = resolve_role(role)
         else:
             primary = model or self.current_model
-            global_primary, global_chain = resolve_role("fallback")
-            fallback_chain = [global_primary] + global_chain
+            fallback_chain = shared_fallback()
 
         if model and model != primary:
             fallback_chain = [primary] + fallback_chain
@@ -198,8 +198,12 @@ class ModelManager:
         if not allow_fallback:
             fallback_chain = []
 
+        return primary, self._available_candidates([primary, *fallback_chain], role=role, require_vision=require_vision)
+
+    @staticmethod
+    def _available_candidates(specs, *, role=None, require_vision=False) -> List[str]:
         candidates: List[str] = []
-        for spec in [primary] + fallback_chain:
+        for spec in specs:
             try:
                 provider, model_id = parse_spec(spec)
                 spec = f"{provider}:{model_id}"
@@ -212,7 +216,7 @@ class ModelManager:
             if require_vision and not supports_vision(spec):
                 continue
             candidates.append(spec)
-        return primary, candidates
+        return candidates
 
     def _cooling(self, spec):
         entry = self._model_cooldowns.get(spec)
@@ -300,7 +304,7 @@ class ModelManager:
                 f"role={role} 主 spec={primary} 没有任何可用候选（检查 provider API key 配置）"
             )
 
-        per_call_extra_factory = self._extra_for_role(role)
+        per_call_extra_factory = self._extra_for_role(role, caller)
 
         last_err: Optional[Exception] = None
         log = general_logger.bind(category="llm")
@@ -347,7 +351,7 @@ class ModelManager:
 
             extra = per_call_extra_factory(spec) if per_call_extra_factory else None
 
-            if role == "planner" and not tools_enabled:
+            if role in {"planner", "participation"} and not tools_enabled:
                 extra = {**(extra or {}), REQUEST_TIMEOUT_EXTRA_KEY: min(20.0, config.planner_total_timeout)}
 
             attempt_messages = render_attempt_messages(messages) if role == "chat" else messages
@@ -363,7 +367,8 @@ class ModelManager:
             try:
                 # Short, tool-free planning and memory jobs must leave time
                 # for a working alternative. Tool rounds own their own retries.
-                use_next = (not tools_enabled and role in {"planner", "summary"}
+                use_next = (not tools_enabled and role in {"planner", "participation", "memory"}
+                            and caller != FACT_EXTRACTION
                             and any(not self._cooling(s) for s in candidates[idx + 1:]))
                 with prefer_fallback(use_next):
                     resp = await adapter.chat(
@@ -417,9 +422,9 @@ class ModelManager:
         )
         raise last_err if last_err else RuntimeError("所有候选模型均不可用")
 
-    def _extra_for_role(self, role: Optional[str]):
-        """按 role 决定每次调用要附加的 extra_body。"""
-        if role == "important_info":
+    def _extra_for_role(self, role: Optional[str], caller: str = ""):
+        """同一模型链可以承担多种任务，单次请求策略按具体用途决定。"""
+        if role == "memory" and caller == FACT_EXTRACTION:
             def factory(spec: str):
                 return {
                     REQUEST_TIMEOUT_EXTRA_KEY: config.important_info_request_timeout,
