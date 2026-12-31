@@ -10,8 +10,8 @@ if TYPE_CHECKING:
 
 
 REPLY_MODE_GUIDANCE = (
-    "按本轮需要选 reply_mode。闲聊的文字反应优先 tiny，一两个词能接住情绪、玩笑或简单确认就够了，被 @、引用和连续接话时也一样。"
-    "有具体信息、观点或需要铺垫的笑点才用 sentence，追问只补缺口。调查、讲解或创作确需展开才用 detailed。用户指定的篇幅优先。"
+    "按本轮需要选 reply_mode。随口的感叹、笑声、简单确认优先 tiny。"
+    "普通聊天、表达看法、接话补充用 sentence，一句自然短话就够。调查、讲解或创作确需展开才用 detailed。用户指定的篇幅优先。"
 )
 
 
@@ -66,7 +66,7 @@ class ReplyPolicy:
         if self.tiny:
             return (
                 f"【本轮回复规则：{self.scene} / 极短】\n"
-                "只发一个词或两个短词组合，通常五字以内，不带标点符号。反应本身就是完整回复。"
+                "只随口回一个词，语气词、笑声也行，能短就短，不带标点符号。不必凑词组或沿用上句的句式。"
             )
         if self.detailed:
             length_rule = (

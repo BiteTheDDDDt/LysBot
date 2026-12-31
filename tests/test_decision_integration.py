@@ -131,6 +131,10 @@ class DecisionIntegrationTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(case=case):
                 self.chat.reset_mock()
                 self.own.reset_mock()
+                self.chat.return_value = (
+                    '{"action":"reply","parts":["text"],"followup_target":"bot","followup_anchor_id":9}'
+                    if case == "followup" else '{"action":"reply","parts":["text"]}'
+                )
                 decision = await planner.plan_chat_action(**(defaults | overrides))
                 self.assertEqual(decision.action, "reply")
                 self.chat.assert_awaited_once()

@@ -31,7 +31,9 @@ class ReplyPolicyTests(unittest.TestCase):
             policy = select_reply_policy(decision=decision, scene=scene)
             self.assertTrue(policy.tiny)
             self.assertEqual(policy.max_text_parts, 1)
-            self.assertIn("一个词或两个短词组合", policy.system_hint())
+            self.assertIn("随口", policy.system_hint())
+            self.assertNotIn("两个短词组合", policy.system_hint())
+            self.assertNotIn("五字以内", policy.system_hint())
             self.assertIn("不带标点符号", policy.system_hint())
             self.assertEqual(finalize_reply_text("这句完整的话不会因为极短模式被截断。"),
                              "这句完整的话不会因为极短模式被截断")

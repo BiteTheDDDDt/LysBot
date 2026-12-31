@@ -190,7 +190,9 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
     async def test_implicit_planner_requires_explicit_addressee_evidence(self):
         self.open()
         for fields, expected in [
-            ({}, "reply"),
+            ({}, "silent"),
+            ({"followup_target": "unknown"}, "silent"),
+            ({"followup_target": "bot", "followup_anchor_id": -1}, "silent"),
             ({"followup_target": "other", "followup_evidence": "延续同一话题"}, "silent"),
             ({"followup_target": "unclear", "followup_evidence": "时间相邻"}, "silent"),
             ({"followup_target": "bot", "followup_evidence": ""}, "reply"),
@@ -204,7 +206,7 @@ class FollowupTests(unittest.IsolatedAsyncioTestCase):
             ):
                 result = await planner.plan_chat_action(session_id="group_7", group_id=7,
                     current_message="那为什么呢", is_direct=False, default_action="silent",
-                    followup_context=followups.context(7))
+                    followup_context=followups.context(7), followup_anchors=tuple(followups.snapshot(7)))
                 self.assertEqual(result.action, expected)
 
     async def test_closed_window_drops_queued_implicit_messages(self):

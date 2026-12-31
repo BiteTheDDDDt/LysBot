@@ -139,7 +139,7 @@ class PlannerMediaTests(unittest.IsolatedAsyncioTestCase):
             patch.object(planner, "_resolve_planner_context", AsyncMock(return_value="")),
             patch.object(planner.model_manager, "chat", AsyncMock()) as model,
         ):
-            for anchor, expected in (("17", "reply"), ("99", "reply")):
+            for anchor, expected in (("17", "reply"), ("99", "silent"), (None, "silent")):
                 model.return_value = json.dumps({
                     "action": "reply", "followup_target": "bot",
                     "followup_evidence": "问旧方案的限制", "followup_anchor_id": anchor,

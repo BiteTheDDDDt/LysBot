@@ -585,6 +585,7 @@ async def plan_chat_action(
         default_action = "silent"
 
     from . import followups
+    implicit = not is_direct and not idle and bool(followup_context or followup_anchors)
     request_start = followups.request_start(group_id, followup_anchors) if followup_anchors else None
     candidates = {}
     if group_id and not idle:
@@ -683,11 +684,6 @@ async def plan_chat_action(
         if group_id:
             part["topic"] = "仅 meme 填"
         rules.append(REPLY_MODE_GUIDANCE)
-        rules.append(
-            '{"action":"动作","reason":"语境","reply_mode":"tiny|sentence|detailed",'
-            '"parts":[' + json.dumps(part, ensure_ascii=False, separators=(",", ":"))
-            + '],"topic_state":"active|closing|exhausted","wait_seconds":0}'
-        )
         if candidates:
             rules.append(
                 "可选 reply_hint（回看原话，至多三个 message_id 的数组）。"
@@ -695,6 +691,12 @@ async def plan_chat_action(
                 + ("本群关闭 QQ 原生引用。" if not config.enable_targeted_reply else "")
                 + "current 待回应，quoted 为背景。限候选 ID。"
             )
+        followup_fields = '"followup_target":"bot|other|unclear","followup_anchor_id":null,' if implicit else ""
+        rules.append(
+            '{"action":"动作","reason":"语境","reply_mode":"tiny|sentence|detailed",'
+            '"parts":[' + json.dumps(part, ensure_ascii=False, separators=(",", ":"))
+            + '],' + followup_fields + '"topic_state":"active|closing|exhausted","wait_seconds":0}'
+        )
         if group_id and not proactive:
             rules.append("明确指定才填 requested_format（text 文本、forward 合并转发、markdown_card 报告卡片）。")
         if proactive or not is_direct:
@@ -705,10 +707,11 @@ async def plan_chat_action(
             rules.append("本轮戳一戳当作招呼，结合已发内容和当前任务规划，不预设回戳。")
         rules.append(f"可选 action：{' | '.join(actions)}")
 
-    if not idle and followup_context:
+    if implicit:
         rules.append(
-            "连发算一轮。followup_target=bot|other|unclear，直接接你的话才填 bot 和 followup_anchor_id。"
-            "同话题或时间近不足以确定对象。对象不清或群友已接过就旁听。"
+            "没人点名你，连发算一轮。先看群友在接谁的话，直接回应你说的具体内容才填 bot 和对应的 followup_anchor_id。"
+            "同话题或时间近不足以判断对象，接别人的话或不确定就 silent。"
+            "再看有没有值得补的一句。群友接住你的梗就可以停在他那句，刚连着说过时有新东西才再接。"
         )
     data = []
     own = await memory_manager.self_context(
@@ -755,15 +758,16 @@ async def plan_chat_action(
             role="participation" if participation else "planner",
         )
         decision = _normalize_decision(payload, default_action)
-        if followup_context and not is_direct and decision.action != "silent":
-            target = payload.get("followup_target")
-            if target in ("other", "unclear"):
-                decision = PlannerDecision(action="silent", reason=decision.reason, parts=[])
-            else:
-                decision.followup_anchor = next(
-                    (key for key in followup_anchors if str(key) == str(payload.get("followup_anchor_id"))),
-                    followup_anchors[0] if len(followup_anchors) == 1 else None,
-                )
+        if implicit and decision.action != "silent":
+            # A QQ reply destination says where we'd send, not who was being addressed.
+            anchor = payload.get("followup_anchor_id")
+            if payload.get("followup_target") == "bot":
+                if anchor is None and len(followup_anchors) == 1:
+                    decision.followup_anchor = followup_anchors[0]
+                else:
+                    decision.followup_anchor = next((key for key in followup_anchors if str(key) == str(anchor)), None)
+            if decision.followup_anchor is None:
+                decision = PlannerDecision(action="silent", reason="未确认在接哪条 Bot 发言")
         unavailable = [part.type for part in decision.parts if part.type in allowed_media and not allowed_media[part.type]]
         if unavailable:
             decision.parts = [ReplyPart("text")]

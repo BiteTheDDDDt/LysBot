@@ -26,7 +26,7 @@ class PlannerRouteTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(planner, "_resolve_planner_context", AsyncMock(return_value="甲刚提到午饭")))
         self.enterContext(patch.object(proactive.proactive_manager, "get_recent_targets", return_value=[]))
         self.enterContext(patch.object(agent_runner, "_runtime_path", None))
-        self.plan.return_value = '{"action":"reply","parts":["text"],"reason":"在继续问"}'
+        self.plan.return_value = '{"action":"reply","parts":["text"],"followup_target":"bot","followup_anchor_id":31}'
 
     async def followup(self, **kwargs):
         return await planner.plan_chat_action(**({
@@ -43,11 +43,34 @@ class PlannerRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plan.await_args.kwargs["role"], "participation")
         for text in ("甲刚提到午饭", "饭店还开着", "几点开会"):
             self.assertIn(text, self.plan.await_args.args[0][0].content)
-        self.plan.return_value = '{"action":"reply","parts":["text"],"reason":"在继续问"}'
+        self.plan.return_value = '{"action":"reply","parts":["text"],"followup_target":"bot","reason":"在继续问"}'
         decision = await self.followup(current_message="那还去吃吗")
         self.assertEqual((decision.action, decision.followup_anchor), ("reply", 31))
         self.assertEqual(self.plan.await_count, 2)
         self.choose.assert_not_awaited()
+
+    async def test_qq_destination_does_not_establish_an_implicit_followup(self):
+        target = MessageTarget(51, 11, "这下好了", origin="current")
+        base = {"action": "reply", "reply_mode": "tiny", "parts": ["text"], "route": "chat",
+                "reply_to_message_id": 51}
+        for extra in ({}, {"followup_anchor_id": 31}, {"followup_target": "bot", "followup_anchor_id": 99},
+                      {"action": "close"}, {"action": "poke"}, {"action": "wait"}, {"parts": ["image"]}):
+            with self.subTest(extra=extra):
+                self.plan.return_value = json.dumps(base | extra)
+                decision = await self.followup(current_targets=(target,))
+                self.assertEqual(decision.action, "silent")
+                self.assertIsNone(decision.social_reply)
+                self.assertIsNone(decision.followup_anchor)
+                self.assertFalse(decision.parts)
+        prompt = self.plan.await_args.args[0][0].content
+        schema = json.loads(next(line for line in prompt.splitlines() if line.startswith('{"action"')))
+        self.assertIn("followup_target", schema)
+        self.assertIn("followup_anchor_id", schema)
+        self.plan.return_value = json.dumps(base)
+        direct = await self.followup(current_targets=(target,), is_direct=True, followup_context="", followup_anchors=())
+        self.assertEqual(direct.action, "reply")
+        self.assertIsNotNone(direct.social_reply)
+        self.assertNotIn("followup_target", self.plan.await_args.args[0][0].content)
 
     async def test_ambiguous_threads_and_direct_tasks_go_to_planner(self):
         for extra in (dict(is_direct=True), dict(replan=True), dict(has_images=True),
@@ -67,7 +90,7 @@ class PlannerRouteTests(unittest.IsolatedAsyncioTestCase):
             patch.object(proactive.proactive_manager, "get_recent_targets", return_value=targets),
             patch("src.plugins.llm_chat.followups.request_start", return_value=11),
         ):
-            self.plan.return_value = '{"action":"reply","reply_hint":[42,43,44]}'
+            self.plan.return_value = '{"action":"reply","followup_target":"bot","reply_hint":[42,43,44]}'
             decision = await self.followup(current_targets=(
                 MessageTarget(51, 11, "这句呢", origin="current", quoted_message_id=43),
                 MessageTarget(43, 2, "本轮引用的旧话", origin="quoted"),
@@ -120,7 +143,7 @@ class PlannerRouteTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(decision.addressing.reply_to, extra.get("reply_to_message_id"))
 
     async def test_social_turn_keeps_real_models_and_receipt_without_executing_tools(self):
-        choice = ChatResponse(json.dumps({"action": "reply", "parts": ["text"], "route": "chat",
+        choice = ChatResponse(json.dumps({"action": "reply", "parts": ["text"], "route": "chat", "followup_target": "bot",
                               "reply_mode": "tiny", "reason": "顺着开店的梗", "_stage": {"spec": "fake"}}),
                               model_spec="openai:judge", fallback_attempt=1)
         choice.candidate_count = 2
