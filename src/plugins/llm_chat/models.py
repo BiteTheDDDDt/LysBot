@@ -27,6 +27,7 @@ from .providers import (
     provider_configured,
     configured_providers,
     supports_vision,
+    model_supports_forced_tools,
     web_search_backend,
     get_provider_proxy,
 )
@@ -41,6 +42,7 @@ from .model_types import (
     current_model_call,
     REQUEST_TIMEOUT_EXTRA_KEY as REQUEST_TIMEOUT_EXTRA_KEY,
     REQUEST_MAX_RETRIES_EXTRA_KEY as REQUEST_MAX_RETRIES_EXTRA_KEY,
+    OUTPUT_SCHEMA_EXTRA_KEY,
     _attach_response_context as _attach_response_context,
     _extract_openai_usage as _extract_openai_usage,
     _add_usage as _add_usage,
@@ -250,6 +252,7 @@ class ModelManager:
         _orchestrate: bool = False,
         progress_callback=None,
         reply_policy=None,
+        output_schema: dict | None = None,
     ) -> str:
         # 解析最终 session_id：显式 > contextvar > _unknown_
         return await execute_model_call(
@@ -265,6 +268,7 @@ class ModelManager:
             _orchestrate=_orchestrate,
             progress_callback=progress_callback,
             reply_policy=reply_policy,
+            output_schema=output_schema,
         )
 
     async def _run_stages(self, messages, *, model, role, caller, session_id,
@@ -292,6 +296,7 @@ class ModelManager:
         required_tool: Optional[str],
         media_followup: bool,
         tools_enabled: bool = False,
+        output_schema: dict | None = None,
     ) -> str:
         primary, candidates = self._resolve_candidates(
             role=role,
@@ -309,6 +314,11 @@ class ModelManager:
         last_err: Optional[Exception] = None
         log = general_logger.bind(category="llm")
         for idx, spec in enumerate(candidates):
+            extra = per_call_extra_factory(spec) if per_call_extra_factory else None
+            if required_tool and not model_supports_forced_tools(spec, extra):
+                last_err = last_err or RuntimeError(f"模型 {spec} 不支持强制工具 {required_tool}")
+                log.info(f"[fallback] spec={spec} 不支持 required_tool={required_tool}，跳过")
+                continue
             if tools_enabled:
                 from .agent_runner import current_run
                 run = current_run.get()
@@ -349,10 +359,10 @@ class ModelManager:
                 log.warning(f"[fallback] 构造 adapter 失败 spec={spec}: {error_summary(e)}")
                 continue
 
-            extra = per_call_extra_factory(spec) if per_call_extra_factory else None
-
             if role in {"planner", "participation"} and not tools_enabled:
                 extra = {**(extra or {}), REQUEST_TIMEOUT_EXTRA_KEY: min(20.0, config.planner_total_timeout)}
+            if output_schema is not None and parse_spec(spec)[0] == "anthropic":
+                extra = {**(extra or {}), OUTPUT_SCHEMA_EXTRA_KEY: output_schema}
 
             attempt_messages = render_attempt_messages(messages) if role == "chat" else messages
             call = start_call(

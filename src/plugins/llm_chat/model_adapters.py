@@ -1,5 +1,6 @@
 """Provider wire protocols and request formatting, independent of model routing."""
 from abc import ABC, abstractmethod
+from dataclasses import replace
 import hashlib
 import re
 from typing import Any, Dict, List, Optional
@@ -7,15 +8,17 @@ from typing import Any, Dict, List, Optional
 import httpx
 from openai import AsyncOpenAI
 
+from . import anthropic_compat as anthropic
 from .config import config, get_tool_usage_prompt
 from .image_references import image_data_url
-from .llm_logger import native_usage
+from .network_retry import ResponseError
 from .openai_compat import chat_wire_message, normalize_chat_kwargs, requires_responses, tool_completion
-from .providers import parse_spec, model_supports_tools
+from .providers import parse_spec, model_supports_tools, model_supports_forced_tools
 from .streaming import collect_completion
+from .logging_setup import general_logger
 from .model_types import (
-    Message, ChatResponse, current_session_id,
-    REQUEST_TIMEOUT_EXTRA_KEY, REQUEST_MAX_RETRIES_EXTRA_KEY,
+    Message, current_session_id,
+    REQUEST_TIMEOUT_EXTRA_KEY, REQUEST_MAX_RETRIES_EXTRA_KEY, OUTPUT_SCHEMA_EXTRA_KEY,
 )
 
 
@@ -26,6 +29,62 @@ class ModelAdapter(ABC):
         self.model_name = model_name
 
     @abstractmethod
+    def prepare_request(self, messages, extra_body=None, tools_enabled=False, required_tool=None, media_followup=True):
+        """Prepare mutable runner state. Wire conversion happens at each step."""
+
+    @abstractmethod
+    async def _create_completion(self, client, kwargs):
+        """Issue one request and expose its text, calls and usage to the runner."""
+
+    def _uses_buffered_stream(self):
+        return False
+
+    def _format_messages(self, messages: List[Message], *, supports_names=True) -> List[Dict[str, Any]]:
+        formatted = []
+        for msg in messages:
+            msg_dict = {"role": msg.role}
+            if hasattr(msg, "reasoning_details") and msg.reasoning_details:
+                msg_dict["reasoning_details"] = msg.reasoning_details
+            text = msg.content
+            if msg.name:
+                if not supports_names:
+                    if msg.role == "user" and not (text or "").startswith(f"【发言人：{msg.name}】"):
+                        text = f"【发言人：{msg.name}】\n{text or ''}"
+                elif re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", msg.name):
+                    msg_dict["name"] = msg.name
+                else:
+                    name_hash = hashlib.md5(msg.name.encode("utf-8")).hexdigest()[:8]
+                    msg_dict["name"] = f"user_{name_hash}"
+                    if msg.role == "user" and msg.name not in text:
+                        text = f"【发言人：{msg.name}】\n{text}"
+            if msg.images:
+                content = ([{"type": "text", "text": text}] if text else [])
+                for img in msg.images:
+                    content.append({
+                        "type": "image_url",
+                        "image_url": {"url": image_data_url(img)},
+                    })
+                msg_dict["content"] = content
+            else:
+                msg_dict["content"] = text
+            formatted.append(msg_dict)
+        return formatted
+
+    def _prepare_turn(self, messages, tools_enabled, required_tool, media_followup):
+        from .tools import get_chat_tools
+
+        formatted = self._format_messages(messages)
+        supports_tools = tools_enabled and model_supports_tools(self.model_name)
+        if required_tool and not supports_tools:
+            raise RuntimeError(f"模型 {self.model_name} 不支持 required_tool={required_tool}")
+        tools = get_chat_tools(required_tool) if supports_tools else []
+        if supports_tools:
+            for message in formatted:
+                if message["role"] == "system" and isinstance(message.get("content"), str):
+                    message["content"] += get_tool_usage_prompt(required_tool or "", media_followup=media_followup)
+                    break
+        return formatted, supports_tools, tools
+
     async def chat(
         self,
         messages: List[Message],
@@ -34,9 +93,24 @@ class ModelAdapter(ABC):
         required_tool: Optional[str] = None,
         media_followup: bool = True,
     ) -> str:
-        pass
+        from .agent_runner import AgentRunner, current_run
+        active = current_run.get() if tools_enabled else None
+        runner = active or AgentRunner(current_session_id.get() or "_unknown_")
+        token = current_run.set(runner) if tools_enabled and active is None else None
+        completed = False
+        try:
+            if token is not None:
+                await runner.start(messages)
+            response = await runner.run(self, messages, extra_body, tools_enabled, required_tool, media_followup)
+            completed = True
+            return response
+        finally:
+            if token is not None:
+                try:
+                    await runner.finish("complete" if completed else "interrupted")
+                finally:
+                    current_run.reset(token)
 
-    @abstractmethod
     async def chat_with_images(
         self,
         messages: List[Message],
@@ -46,7 +120,15 @@ class ModelAdapter(ABC):
         required_tool: Optional[str] = None,
         media_followup: bool = True,
     ) -> str:
-        pass
+        if messages and messages[-1].role == "user":
+            messages = [*messages[:-1], replace(messages[-1], images=list(images))]
+        return await self.chat(
+            messages,
+            extra_body=extra_body,
+            tools_enabled=tools_enabled,
+            required_tool=required_tool,
+            media_followup=media_followup,
+        )
 
 
 _TOOL_PREFIX = re.compile(
@@ -113,6 +195,17 @@ class OpenAICompatibleAdapter(ModelAdapter):
                 return await tool_completion(client, kwargs)
             # Tool steps and provider fallback append messages after prepare_request.
             kwargs = {**kwargs, "messages": [chat_wire_message(m) for m in kwargs["messages"]]}
+        else:
+            internal_fields = {
+                "_anthropic_content", "_anthropic_prefix", "_is_error", "is_error", "_responses_items",
+            }
+            kwargs = {
+                **kwargs,
+                "messages": [
+                    {key: value for key, value in message.items() if key not in internal_fields}
+                    for message in kwargs["messages"]
+                ],
+            }
         # Antigravity's non-streaming gpt-oss endpoint rejects an upstream-added
         # stream_options field (reproduced with CLIProxyAPI v7.2.149). Only this
         # confirmed route uses SSE; callers still receive a complete response.
@@ -123,34 +216,6 @@ class OpenAICompatibleAdapter(ModelAdapter):
         async with await client.chat.completions.create(**stream_kwargs) as raw_stream:
             return await collect_completion(raw_stream)
 
-    def _format_messages(self, messages: List[Message]) -> List[Dict[str, Any]]:
-        formatted = []
-        for msg in messages:
-            msg_dict = {"role": msg.role}
-            if hasattr(msg, "reasoning_details") and msg.reasoning_details:
-                msg_dict["reasoning_details"] = msg.reasoning_details
-            text = msg.content
-            if msg.name:
-                if re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", msg.name):
-                    msg_dict["name"] = msg.name
-                else:
-                    name_hash = hashlib.md5(msg.name.encode("utf-8")).hexdigest()[:8]
-                    msg_dict["name"] = f"user_{name_hash}"
-                    if msg.role == "user" and msg.name not in text:
-                        text = f"【发言人：{msg.name}】\n{text}"
-            if msg.images:
-                content = [{"type": "text", "text": text}]
-                for img in msg.images:
-                    content.append({
-                        "type": "image_url",
-                        "image_url": {"url": image_data_url(img)},
-                    })
-                msg_dict["content"] = content
-            else:
-                msg_dict["content"] = text
-            formatted.append(msg_dict)
-        return formatted
-
     def prepare_request(
         self,
         messages: List[Message],
@@ -159,26 +224,9 @@ class OpenAICompatibleAdapter(ModelAdapter):
         required_tool: Optional[str] = None,
         media_followup: bool = True,
     ):
-        from .tools import get_chat_tools
-
-        formatted = self._format_messages(messages)
-
-        supports_tools = tools_enabled and model_supports_tools(self.model_name)
-        if required_tool and not supports_tools:
-            raise RuntimeError(
-                f"模型 {self.model_name} 不支持 required_tool={required_tool}"
-            )
-        selected_tools = get_chat_tools(required_tool) if supports_tools else []
-        # Tool-free callers own their output contract. Only the execution
-        # planner needs the tool guide in its reusable system prefix.
-        if supports_tools:
-            for message in formatted:
-                if message.get("role") == "system" and isinstance(message.get("content"), str):
-                    message["content"] += get_tool_usage_prompt(
-                        required_tool or "", media_followup=media_followup,
-                    )
-                    break
-
+        formatted, supports_tools, selected_tools = self._prepare_turn(
+            messages, tools_enabled, required_tool, media_followup,
+        )
         kwargs: Dict[str, Any] = {
             "model": self.model_id,
             "messages": formatted,
@@ -219,6 +267,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
             merged_extra.update(extra_body)
         request_timeout = merged_extra.pop(REQUEST_TIMEOUT_EXTRA_KEY, None)
         request_max_retries = merged_extra.pop(REQUEST_MAX_RETRIES_EXTRA_KEY, None)
+        merged_extra.pop(OUTPUT_SCHEMA_EXTRA_KEY, None)
         if merged_extra:
             kwargs["extra_body"] = merged_extra
 
@@ -234,45 +283,6 @@ class OpenAICompatibleAdapter(ModelAdapter):
         kwargs = normalize_chat_kwargs(self._provider, self.model_id, kwargs)
         return client, kwargs, formatted, supports_tools, selected_tools
 
-    async def chat(self, messages, extra_body=None, tools_enabled=False,
-                   required_tool=None, media_followup=True) -> str:
-        from .agent_runner import AgentRunner, current_run
-        active = current_run.get() if tools_enabled else None
-        runner = active or AgentRunner(current_session_id.get() or "_unknown_")
-        token = current_run.set(runner) if tools_enabled and active is None else None
-        completed=False
-        try:
-            if token is not None:
-                await runner.start(messages)
-            response=await runner.run(self,messages,extra_body,tools_enabled,required_tool,media_followup)
-            completed=True
-            return response
-        finally:
-            if token is not None:
-                try:
-                    await runner.finish("complete" if completed else "interrupted")
-                finally:
-                    current_run.reset(token)
-
-    async def chat_with_images(
-        self,
-        messages: List[Message],
-        images: List[str],
-        extra_body: Optional[Dict[str, Any]] = None,
-        tools_enabled: bool = False,
-        required_tool: Optional[str] = None,
-        media_followup: bool = True,
-    ) -> str:
-        if messages and messages[-1].role == "user":
-            messages[-1].images = images
-        return await self.chat(
-            messages,
-            extra_body=extra_body,
-            tools_enabled=tools_enabled,
-            required_tool=required_tool,
-            media_followup=media_followup,
-        )
-
 
 class VolcAdapter(OpenAICompatibleAdapter):
     """火山引擎豆包适配器，重写 _format_messages 以适配多模态消息顺序。"""
@@ -287,7 +297,8 @@ class VolcAdapter(OpenAICompatibleAdapter):
                         "type": "image_url",
                         "image_url": {"url": image_data_url(img)},
                     })
-                content.append({"type": "text", "text": msg.content})
+                if msg.content:
+                    content.append({"type": "text", "text": msg.content})
                 formatted.append({"role": msg.role, "content": content})
             else:
                 formatted.append({"role": msg.role, "content": msg.content})
@@ -308,71 +319,73 @@ class ClaudeAdapter(ModelAdapter):
         super().__init__(model_name)
         self.api_key = api_key
         self.base_url = (base_url or "").rstrip("/").removesuffix("/v1")
+        self.messages_url = f"{self.base_url}/v1/messages"
         self.model_id = model_id
         self.proxy_url = proxy_url
+        self._provider = "anthropic"
+        # ModelManager reuses this adapter for the configured endpoint and model.
+        self._output_config_unsupported = False
 
-    async def chat(
-        self,
-        messages: List[Message],
-        extra_body: Optional[Dict[str, Any]] = None,
-        tools_enabled: bool = False,
-        required_tool: Optional[str] = None,
-        media_followup: bool = True,
-    ) -> str:
-        if required_tool:
-            raise RuntimeError(
-                f"Claude 原生适配器暂不支持 required_tool={required_tool}"
-            )
-        system_parts = []
-        chat_messages = []
-        for msg in messages:
-            if msg.role == "system":
-                system_parts.append(msg.content)
-            else:
-                chat_messages.append({"role": msg.role, "content": msg.content})
-        system_prompt = "\n\n".join(system_parts)
+    def _format_messages(self, messages):
+        return super()._format_messages(messages, supports_names=False)
 
-        headers = {
-            "x-api-key": self.api_key,
-            "anthropic-version": "2023-06-01",
-            "Content-Type": "application/json",
-        }
-        payload: Dict[str, Any] = {
-            "model": self.model_id,
-            "max_tokens": 4096,
-            "system": system_prompt,
-            "messages": chat_messages,
-        }
-        if extra_body:
-            payload.update(extra_body)
-
-        async with httpx.AsyncClient(proxy=self.proxy_url) as client:
-            from .network_retry import ResponseError, request_with_retry
-            async def request():
-                response = await client.post(f"{self.base_url}/v1/messages", headers=headers, json=payload, timeout=60.0)
-                if not response.is_success:
-                    raise ResponseError.from_http(response, prefix="Anthropic ")
-                return response
-            response = await request_with_retry(request, operation=self.model_name)
-            data = response.json()
-            text = data.get("content", [{}])[0].get("text", "")
-            return ChatResponse(text, usage=native_usage(data.get("usage"), anthropic=True))
-
-    async def chat_with_images(
-        self,
-        messages: List[Message],
-        images: List[str],
-        extra_body: Optional[Dict[str, Any]] = None,
-        tools_enabled: bool = False,
-        required_tool: Optional[str] = None,
-        media_followup: bool = True,
-    ) -> str:
-        if messages and messages[-1].role == "user":
-            messages[-1].images = images
-        return await self.chat(
-            messages,
-            extra_body=extra_body,
-            tools_enabled=tools_enabled,
-            required_tool=required_tool,
-            media_followup=media_followup,
+    def prepare_request(self, messages, extra_body=None, tools_enabled=False,
+                        required_tool=None, media_followup=True):
+        merged_extra = dict(extra_body or {})
+        request_timeout = merged_extra.pop(REQUEST_TIMEOUT_EXTRA_KEY, None)
+        merged_extra.pop(REQUEST_MAX_RETRIES_EXTRA_KEY, None)
+        output_schema = merged_extra.pop(OUTPUT_SCHEMA_EXTRA_KEY, None)
+        if "tools" in merged_extra:
+            raise RuntimeError("Anthropic tools 由 AgentRunner 管理，不接受 extra_body.tools")
+        formatted, supports_tools, selected_tools = self._prepare_turn(
+            messages, tools_enabled, required_tool, media_followup,
         )
+        if required_tool and not model_supports_forced_tools(self.model_name, merged_extra):
+            raise RuntimeError(f"模型 {self.model_name} 不支持强制 Anthropic tool_choice")
+        kwargs = merged_extra
+        if output_schema is not None or "output_config" in kwargs:
+            kwargs["output_config"] = anthropic.output_config(kwargs.get("output_config", {}), output_schema)
+        kwargs.update(model=self.model_id, messages=formatted, system=anthropic.system_prompt(formatted))
+        kwargs.setdefault("max_tokens", config.model_max_tokens)
+        if supports_tools:
+            kwargs["tools"] = selected_tools
+            kwargs.setdefault("tool_choice", {"type": "auto"})
+        choice = kwargs.pop("tool_choice", None)
+        if choice is not None:
+            choice = anthropic.tool_choice(choice)
+            forced = choice.get("type") in {"any", "tool"}
+            if forced and not supports_tools:
+                raise RuntimeError("tools_enabled=False 时不允许强制 tool_choice")
+            if forced and not model_supports_forced_tools(self.model_name, kwargs):
+                raise RuntimeError(f"模型 {self.model_name} 不支持强制 Anthropic tool_choice")
+            if supports_tools:
+                kwargs["tool_choice"] = choice
+        timeout = config.llm_request_timeout if request_timeout is None else request_timeout
+        kwargs["timeout"] = max(1.0, float(timeout))
+        return None, kwargs, formatted, supports_tools, selected_tools
+
+    async def _create_completion(self, client, kwargs):
+        payload = anthropic.request_body(kwargs, self.model_name, self.model_id, config.model_max_tokens)
+        headers = {"x-api-key": self.api_key, "anthropic-version": "2023-06-01", "Content-Type": "application/json"}
+        if self._output_config_unsupported:
+            payload.pop("output_config", None)
+        async with httpx.AsyncClient(proxy=self.proxy_url, timeout=kwargs.get("timeout")) as http:
+            response = await http.post(self.messages_url, headers=headers,
+                                       json=payload, timeout=kwargs.get("timeout"))
+            if (
+                "output_config" in payload
+                and response.status_code == 400
+                and anthropic.unsupported_output_config(response)
+            ):
+                general_logger.warning(
+                    f"[anthropic] endpoint 不支持 output_config，降级重试 model={self.model_id}"
+                )
+                retry_payload = {key: value for key, value in payload.items() if key != "output_config"}
+                response = await http.post(self.messages_url, headers=headers,
+                                           json=retry_payload, timeout=kwargs.get("timeout"))
+                # A failed retry doesn't establish a compatibility limitation.
+                if response.is_success:
+                    self._output_config_unsupported = True
+        if not response.is_success:
+            raise ResponseError.from_http(response, prefix="Anthropic ")
+        return anthropic.completion(response.json(), payload)

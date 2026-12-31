@@ -31,6 +31,7 @@ async def execute_model_call(
     _orchestrate: bool = False,
     progress_callback=None,
     reply_policy=None,
+    output_schema: dict | None = None,
 ) -> str:
     # 解析最终 session_id：显式 > contextvar > _unknown_
     sid = session_id or current_session_id.get() or "_unknown_"
@@ -63,10 +64,12 @@ async def execute_model_call(
             from .network_retry import retry_scope
             with activity_scope(caller or effective_role, kind="turn", session_id=sid,
                                 run_id=runner.id if runner else None), retry_scope(budget):
+                schema_args = {"output_schema": output_schema} if not _orchestrate and output_schema is not None else {}
                 return await (manager._run_stages if _orchestrate else manager._chat_impl)(
                     messages, model=model, role=role, caller=caller, session_id=sid,
                     allow_fallback=allow_fallback, required_tool=required_tool,
                     media_followup=media_followup,
+                    **schema_args,
                 )
         task = asyncio.create_task(execute_turn())
         try:
@@ -264,6 +267,7 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
     from .context_builder import addressed_sources
     from .conversation_style import (
         GROUP_PLANNING_STYLE, GROUP_REPLY_FORMAT_GUIDANCE, PLANNING_STYLE, RENDERING_STYLE, build_rendering_handoff,
+        execution_plan_schema,
     )
     from .qq_addressing import ADDRESSING_GUIDE, MessageIndex
 
@@ -352,6 +356,10 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         planning_messages, model=None, role="planner", caller=caller + ":plan",
         session_id=session_id, allow_fallback=allow_fallback,
         required_tool=required_tool, media_followup=media_followup, tools_enabled=True,
+        output_schema=execution_plan_schema(
+            allow_format=bool(allow_format),
+            allow_addressing=addressing is not None,
+        ),
     )
     media_failure = isinstance(plan, MediaFailureResponse)
     if runner.media_delivered:

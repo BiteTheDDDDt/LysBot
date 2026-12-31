@@ -39,6 +39,34 @@ RENDERING_STYLE = (
 )
 
 
+def execution_plan_schema(*, allow_format: bool, allow_addressing: bool):
+    """Build the strict handoff contract consumed by ``unpack_plan``."""
+    from .qq_addressing import addressing_schema_properties
+
+    properties = {
+        "response_mode": {"type": "string", "enum": ["social", "factual", "mixed"]},
+        "verify_group_identity": {"type": "boolean"},
+        "content": {"type": "string"},
+        "should_reply": {"type": "boolean"},
+        "reply_requirements": {"type": "array", "items": {"type": "string"}},
+        "reply_mode": {"type": "string", "enum": ["tiny", "sentence", "detailed"]},
+        "text_parts": {"type": "integer", "enum": [0, 1, 2]},
+        "answer_draft": {"type": "string"},
+    }
+    required = list(properties)
+    if allow_format:
+        properties["reply_format"] = {"type": "string", "enum": ["text", "markdown_card", "forward"]}
+        required.append("reply_format")
+    if allow_addressing:
+        properties["addressing"] = {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "properties": addressing_schema_properties(),
+        }
+        properties["requested_image_from"] = {"type": ["integer", "string", "null"]}
+    return {"type": "object", "additionalProperties": False, "properties": properties, "required": required}
+
+
 def build_rendering_handoff(content, *, response_mode, requirements, answer_draft="", identity=False):
     """Keep one semantic handoff for every chat candidate, including fallbacks."""
     payload = {"response_mode": response_mode, "content": content}

@@ -29,7 +29,7 @@ git diff --check
 | 启动与网关 | [bot.py](bot.py) 加载核心与扩展。[bootstrap.py](src/bootstrap.py) 准备环境，[onebot_accounts.py](src/onebot_accounts.py) 判断账号归属和在线状态，[group_speech.py](src/group_speech.py) 管理群内发言状态 |
 | 入站与聚合 | `incoming.py` 展开引用、转发、提及与图片，`chat.py` 串联入库、聚合与等待，`_reply_to_messages` 统一私聊和群聊的执行，`interaction.py` 将决策和回执关联到原消息 |
 | 群聊参与 | `planner.py` 决定初始动作，`followups.py` 按到达时间绑定群友消息和已送达的回复，`proactive.py`、`repeat.py` 和 `idle_memes.py` 对应普通主动、复读与冷场分享 |
-| 模型路由 | `roles.py` 解析用途和回退顺序，`providers.py` 描述协议能力，`models.py` 选择候选和缓存适配器，`model_adapters.py` 处理请求协议 |
+| 模型路由 | `roles.py` 解析用途和回退顺序，`providers.py` 描述协议能力，`models.py` 选择候选和缓存适配器，`model_adapters.py` 统一回合入口，`openai_compat.py` 和 `anthropic_compat.py` 负责各自协议转换 |
 | 执行规划 | `model_turn.py` 管理回合和 planner 到 chat 的交接，`agent_runner.py` 执行工具循环、保存依据和动作记录，`working_context.py` 按需恢复近期任务 |
 | 工具与资源 | `capabilities.py` 声明工具，`tools.py` 绑定处理函数并用 `turn_tools` 管理本轮收话人和媒体，`execution.py` 管理资源、并发和时限，`network_retry.py` 统一处理可重试的网络错误 |
 | 会话与记忆 | `memory.py` 管理连接、事务和队列。`memory_selection.py` 选择摘要批次，`memory_facts.py` 核对原文与归属，`memory_schema.py` 在传入连接上建表和迁移，`memory_queries.py` 复用当前连接，`memory_changes.py` 处理纠错和撤销 |

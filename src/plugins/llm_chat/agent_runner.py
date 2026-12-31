@@ -16,6 +16,7 @@ from .config import config
 from .delivery import has_message_receipt, is_definite_send_failure
 from .logging_setup import general_logger
 from .model_types import _step_tokens, current_model_call
+from .network_retry import ResponseError
 from .response_safety import INVALID_REPLY, is_tool_call_text
 from .source_links import citation_tokens
 
@@ -849,6 +850,12 @@ class AgentRunner:
             messages, extra_body, tools_enabled, required_tool,
             None if self.revise_output and required_tool else media_followup,
         )
+        # Keep any explicit auto settings for later steps without leaking a named
+        # tool requirement into subsequent requests or an adapter fallback.
+        initial_choice = kwargs.get("tool_choice")
+        auto_choice = initial_choice if (
+            initial_choice == "auto" or isinstance(initial_choice, dict) and initial_choice.get("type") == "auto"
+        ) else None
         # Preserve labels across context trimming without adding fields to the wire format.
         self._context_sections = {
             id(wire): (message.context_section or message.role, len(message.content or ""))
@@ -882,6 +889,12 @@ class AgentRunner:
         media_failure_reply = (
             "语音生成或发送失败，请稍后再试。" if required_tool == "send_voice" else "图片生成或发送失败，请稍后再试。"
         )
+
+        def force_required_tool():
+            nonlocal required_tool_forced
+            kwargs["tool_choice"] = {"type": "function", "function": {"name": required_tool}}
+            required_tool_forced = True
+
         try:
             response = await self.step(backend, client, kwargs)
             accumulated_usage = _add_usage(accumulated_usage, _extract_openai_usage(response))
@@ -921,11 +934,7 @@ class AgentRunner:
                         # 才用 named tool_choice 保证 Planner 的媒体意图被执行。
                         kwargs["messages"] = formatted
                         kwargs["tools"] = selected_tools
-                        kwargs["tool_choice"] = {
-                            "type": "function",
-                            "function": {"name": required_tool},
-                        }
-                        required_tool_forced = True
+                        force_required_tool()
                         log.debug(f"[adapter] 模型准备结束但尚未执行必需工具，强制调用 {required_tool}")
                         response = await self.step(backend, client, kwargs)
                         accumulated_usage = _add_usage(
@@ -983,10 +992,10 @@ class AgentRunner:
                     )
                 if required_tool_forced and required_tool not in tool_names:
                     raise RuntimeError(f"模型忽略指定 required_tool，返回 {tool_names}，期望 {required_tool}")
-                if backend._provider == "nvidia":
-                    kwargs["tool_choice"] = "auto"
-                else:
+                if auto_choice is None:
                     kwargs.pop("tool_choice", None)
+                else:
+                    kwargs["tool_choice"] = auto_choice
                 assistant_call = (
                     message.model_dump(exclude_none=True) if hasattr(message, "model_dump") else dict(message)
                 )
@@ -1072,6 +1081,8 @@ class AgentRunner:
                         "name": func_name,
                         "content": str(tool_result),
                     }
+                    if isinstance(tool_result, (MediaValidationFailure, MediaExecutionFailure)):
+                        observation["_is_error"] = True
                     formatted.append(observation)
                     self.transcript.append(observation)
 
@@ -1111,16 +1122,7 @@ class AgentRunner:
                 else:
                     kwargs["tools"] = selected_tools
                     if required_tool and not required_tool_attempted and tool_round >= max_tool_rounds - 1:
-                        kwargs["tool_choice"] = {
-                            "type": "function",
-                            "function": {"name": required_tool},
-                        }
-                        required_tool_forced = True
-                    else:
-                        if backend._provider == "nvidia":
-                            kwargs["tool_choice"] = "auto"
-                        else:
-                            kwargs.pop("tool_choice", None)
+                        force_required_tool()
                     log.debug(f"[adapter] 继续下一轮工具请求 round={tool_round + 1}/{max_tool_rounds}")
 
                 response = await self.step(backend, client, kwargs)
@@ -1140,6 +1142,9 @@ class AgentRunner:
                 return MediaFailureResponse(media_failure_reply, usage=accumulated_usage)
             # 降为 warning：fallback 链会接管，最终全部失败时由 ModelManager 打 error
             log.warning(f"[adapter] {backend.model_name} API 调用异常: {error_summary(e)}")
+            if isinstance(e, ResponseError):
+                e.usage = accumulated_usage
+                raise
             error = RuntimeError(f"API 请求出现错误: {error_summary(e)}")
             error.usage = accumulated_usage
             raise error from e
