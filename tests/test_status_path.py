@@ -15,7 +15,8 @@ nonebot.init()
 
 from src.plugins.llm_chat import agent_runner, memory, models, status
 from src.plugins.llm_chat.memory_schema import initialize_schema
-from src.plugins.llm_chat.reply_policy import PROACTIVE_REPLY
+from src.plugins.llm_chat.model_types import response_stage
+from src.plugins.llm_chat.reply_policy import PROACTIVE_REPLY, ReplyPolicy, SocialReply
 
 
 class StatusPathTests(unittest.IsolatedAsyncioTestCase):
@@ -78,6 +79,20 @@ class StatusPathTests(unittest.IsolatedAsyncioTestCase):
             {"spec": "openai:test-fallback", "attempt": 1, "count": 2, "global_slot": 1},
             {"spec": "openai:test-fallback", "attempt": 3, "count": 4, "global_slot": 1},
         ])
+
+    async def test_direct_social_handoff_preserves_participation_and_decision_stage(self):
+        stage = response_stage(models.ChatResponse("参与", role="participation", model_spec="openai:light"))
+        self.assertEqual(stage, {"spec": "openai:light", "attempt": 0, "role": "participation"})
+        for first in (stage, {**stage, "decision": True}):
+            with self.subTest(first=first), patch.object(
+                self.manager, "_chat_impl", return_value=models.ChatResponse("好", model_spec="openai:chat"),
+            ) as render:
+                response = await self.manager.run_turn(
+                    self.messages, session_id="group_1", reply_policy=ReplyPolicy(social_reply=SocialReply("接话", first)),
+                )
+                render.assert_awaited_once()
+                self.assertEqual((await self.stored_answer(response))["model_path"],
+                                 [first, {"spec": "openai:chat", "attempt": 0}])
 
     async def test_only_final_delivery_with_receipt_can_publish_this_sessions_path(self):
         since = datetime.now().astimezone() - timedelta(hours=24)

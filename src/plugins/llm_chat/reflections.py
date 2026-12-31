@@ -365,7 +365,7 @@ async def _write(sid, data):
     prompt = f"你是{PERSONA.name}。{DREAM_PROMPT}"
     result = await model_manager.chat(
         [Message(role="system", content=prompt), Message(role="user", content=encode(data))],
-        role="summary", caller="memory:dream", session_id=sid,
+        role="memory", caller="memory:dream", session_id=sid,
     )
     text = str(result).strip()
     if text.startswith("```") and text.endswith("```"):

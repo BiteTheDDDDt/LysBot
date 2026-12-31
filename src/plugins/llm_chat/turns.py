@@ -2,7 +2,7 @@
 import asyncio
 import random
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Awaitable, Callable, Optional
 
 from nonebot import logger
@@ -10,7 +10,7 @@ from nonebot.adapters.onebot.v11 import Message
 
 from .delivery import is_definite_send_failure
 from .forward_reply import send_group_forward
-from .planner import PlannerDecision, ReplyPart
+from .planner import PlannerDecision
 from .qq_addressing import MENTION_SLOT, QQAddressing
 from .reply_documents import GroupForward, prepare_document
 from .reply_policy import ReplyPolicy, SHORT_REPLY, constrain_plan, finalize_reply_text
@@ -159,6 +159,8 @@ def build_turn_items(
     group_chat: bool = False,
 ) -> list[tuple[str, str | dict]]:
     """Return ordered ('text'|'meme', payload) items, capped at two."""
+    if decision and not decision.should_continue:
+        return []
     if decision:
         text = decision.addressing.strip_repeated_mentions(text)
     text = finalize_reply_text(text)
@@ -183,8 +185,6 @@ def build_turn_items(
     if not decision:
         return [("text", clean_text)] if clean_text else []
 
-    if reply_policy.text_parts and decision.action in {"reply", "close", "poke"} and not decision.meme_part and not decision.required_tool:
-        decision = replace(decision, parts=[ReplyPart("text")] * reply_policy.text_parts)
     text_slots = decision.text_part_count
     text_parts = (
         split_two_texts(text, preserve_paragraphs=reply_policy.detailed)[:text_slots]

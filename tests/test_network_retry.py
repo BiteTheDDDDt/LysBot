@@ -35,7 +35,7 @@ class NetworkRetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_short_calls_move_to_next_route_and_last_route_can_retry(self):
         from src.plugins.llm_chat import models
         manager = models.ModelManager()
-        for role in ('planner', 'summary', 'vision'):
+        for role in ('planner', 'participation', 'memory', 'vision'):
             with self.subTest(role=role):
                 self.sleep.reset_mock()
                 first, last = AsyncMock(), AsyncMock()

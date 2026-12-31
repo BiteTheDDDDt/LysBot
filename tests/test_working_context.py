@@ -549,7 +549,7 @@ class WorkingContextTests(unittest.IsolatedAsyncioTestCase):
                                   "WHERE id=?", (json.dumps(actions), rid))
         await self.db.commit()
         with patch.object(followups, "windows", {}):
-            followups.answered(7, "thread", direct=True, message_ids=(81,))
+            followups.answered(7, "thread", message_ids=(81,))
             thread = followups.quoted_anchor(7, 81)
             self.assertIsNotNone(thread)
             for expected, mid in (("thread", None), ("quoted", 82)):

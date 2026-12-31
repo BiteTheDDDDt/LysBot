@@ -8,7 +8,8 @@ nonebot.init()
 
 from src.plugins.llm_chat import models
 from src.plugins.llm_chat.agent_runner import current_run
-from src.plugins.llm_chat.conversation_style import GROUP_REPLY_FORMAT_GUIDANCE, looks_like_plan, unpack_plan
+from src.plugins.llm_chat.context_builder import turn_system
+from src.plugins.llm_chat.conversation_style import GROUP_REPLY_FORMAT_GUIDANCE, plan_marker, unpack_plan
 from src.plugins.llm_chat.planner import PlannerDecision, ReplyPart, _normalize_decision
 from src.plugins.llm_chat.qq_addressing import QQAddressing
 from src.plugins.llm_chat.reply_policy import ReplyPolicy, select_reply_policy
@@ -167,7 +168,7 @@ class ReplyFormatPlanningTests(unittest.IsolatedAsyncioTestCase):
             parsed = unpack_plan(json.dumps({**plan, "reply_format": value}))
             self.assertEqual((parsed["reply_format"], parsed["content"]), ("text", "事实依据"))
             self.assertEqual(parsed["reply_format_choice"], "text" if value == "text" else "invalid")
-        self.assertTrue(looks_like_plan('{"reply_format":"forward",'))
+        self.assertTrue(plan_marker('{"reply_format":"forward",'))
 
     async def test_group_plan_and_chat_produce_one_composite_without_extra_call(self):
         manager = models.ModelManager()
@@ -194,7 +195,7 @@ class ReplyFormatPlanningTests(unittest.IsolatedAsyncioTestCase):
                 ])) as complete,
             ):
                 result = await manager.run_turn([
-                    models.Message("system", policy.system_hint() + "\n" + decision.system_hint(include_reasoning=False)),
+                    turn_system(policy, group=True, decision=decision),
                     models.Message("user", "比较一下两条路线"),
                 ], session_id="group_7", reply_policy=policy)
                 self.assertEqual(str(result), answer)

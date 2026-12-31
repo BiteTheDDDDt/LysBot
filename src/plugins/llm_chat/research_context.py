@@ -126,30 +126,32 @@ def knowledge_excerpt(item, limit):
 
 
 def _deduplicate_pages(messages, newest):
-    """Focus and cursor reads can overlap. Give the newest read the full text."""
+    """Retain the newest copy of an identical hit, or the non-overlapping parts of a page."""
     seen = {}
     newest_sources = {}
     for i in reversed(range(len(messages))):
         message = messages[i]
-        if message.get("role") != "tool" or message.get("name") not in ("read_web", "search_web"):
+        tool = message.get("name")
+        if message.get("role") != "tool" or tool not in _REPLAYABLE or tool == "query_history":
             continue
         try:
             result = json.loads(message["content"])
             if result["status"] not in {"ok", "partial"} or result.get("error"):
                 continue
-            if message["name"] == "search_web":
+            if tool != "read_web":
                 # Only the newest batch is guaranteed to survive eviction. Keep
                 # the answer, query, citation IDs and changed snippets on every hit.
                 defaults = result.get("item_defaults", {})
                 for item in result["items"]:
-                    if not isinstance(item, dict) or not item.get("id") or not item.get("url"):
+                    if not isinstance(item, dict) or not item.get("id"):
                         continue
-                    key = item["id"]
+                    source_id = item["id"]
+                    key = (tool, source_id)
                     if i >= newest:
                         newest_sources[key] = (defaults, item)
                     elif newest_sources.get(key) == (defaults, item):
                         item.clear()
-                        item.update(id=key, repeated_in_latest=True)
+                        item.update(id=source_id, repeated_in_latest=True)
                 if i < newest:
                     brief = _encode(result)
                     if len(brief) < len(message["content"]):

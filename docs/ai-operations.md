@@ -160,13 +160,15 @@ docker compose exec bot python scripts/token_usage.py --since 2026-10-20T12:00:0
 
 | 用途 | `llm_usage.caller` 示例 | 怎样读数 |
 | --- | --- | --- |
-| 被动判断 | `planner:passive:direct`、`planner:passive:followup`、`planner:passive:private` | 分别对应群内点名、隐式接话和私聊。旧记录还可能有 `planner:passive` 或 `planner:passive:followup:decision` |
-| 主动判断 | `planner:proactive`、`planner:repeat`、`planner:idle` | 普通主动参与、复读、冷群分享。启用预判后，前两类可另有 `:decision`，转交完整规划时两次各计一笔 |
+| 被动判断 | `planner:passive:direct`、`planner:passive:followup`、`planner:passive:private` | 依次对应群内点名、无 @ 接话和私聊。只有中间一项使用 participation，另外两项用 planner |
+| 主动判断 | `planner:proactive`、`planner:repeat`、`planner:idle` | 使用 participation。复读预判另记 `planner:repeat:decision`，旧版主动预判和接话预判仍会出现在历史统计 |
 | 执行规划 | `chat:reply:plan`、`commands:dczx:plan`、`commands:jrrp:plan` | 查 `api_steps` 和 `tool_rounds`。对照 `context_chars` 的 `history`（对话）、`working`（近期查证）、`schemas`（工具定义）和 `tool`（工具结果） |
 | 聊天成文 | `chat:reply:render`、`proactive:speak:social`、`agent:progress` | `:social` 直接使用参与判断，没有额外的 `:plan`。进度短句单独记账 |
-| 角色做梦 | `memory:choice`、`memory:dream` | 前者记在 planner，后者记在 summary，均与群聊实时回复分开统计 |
+| 角色做梦 | `memory:choice`、`memory:dream` | 前者记在 planner，后者记在 memory。增量摘要和事实抽取共用 memory，分别看 `memory:incremental_summary`、`memory:important_info_background` |
 
-日志 `[planner] input` 按规则、历史、当前消息、同批消息、接话和送达候选记录字符数。它显示完整候选提示的长度，分类器只取其中部分信息。
+排查漏接时，先看群消息的 `messages_detail.interaction_json.decision`。新记录里的 `decision_id` 对应 `llm_usage.call_id`，同批多条消息按编号去重。`candidate_count` 和 `responding_to` 记录参与模型看到几条候选、选了哪条。标签只在本批有效。选中的回复已入库时，`responding_to_source_id` 指向对应的助手历史行。对照 `proposed_action`、`action`、`adjustment` 和 `route`，可以区分选错对象、执行阶段旁听和实际进入成文。对照 `proposed_mode`、`final_mode`、`final_format` 及 `run_id` 查看执行阶段的调整。最后按 `delivery`、`sent_parts` 和 `message_ids` 核对回执。历史数据及进入模型前被过滤的消息可能没有这些字段，等待重规划后只保留最新结果。
+
+日志 `[planner] input` 按规则、历史、当前消息、同批消息、接话和送达候选记录字符数。这里的 caller 标识业务用途，role 标识本次所走的模型链。比较不同版本时按 caller 对齐，避免把角色迁移当成用量增减。
 
 `agent_runs.state_json.tool_metrics` 按次记录实际执行的只读工具、状态、错误码和耗时。搜索和社区展开按 `platform` 区分实际来源。模型看到的 `search_web` 可以选择社区，统计时应查看工具记录中的实际平台。总耗时 `elapsed_ms` 已含工具排队 `queue_ms`。社区请求实际发起后才有 `request_ms`。排队超时也会记入工具结果。取得槽位时返还排队占用的请求时间，仍为最终回复保留时间。小红书浏览器继续串行访问。
 

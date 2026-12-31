@@ -89,7 +89,9 @@ async def handle_poke(bot: Bot, event: PokeNotifyEvent):
 async def _handle_poke_chat(bot: Bot, user_id: int, group_id: int = None):
     """处理戳一戳触发的聊天"""
     from .context_builder import build_context_messages
-    from .reply_policy import POKE_REPLY, select_reply_policy
+    from .reply_policy import select_reply_policy
+    from . import turn_delivery
+    from .interaction import track_decision
     from .models import model_manager
     from .memory import memory_manager
 
@@ -107,112 +109,67 @@ async def _handle_poke_chat(bot: Bot, user_id: int, group_id: int = None):
 
     session_id = memory_manager._get_session_id(0 if group_id else user_id, group_id)
     poke_message = f"【群员-{sender_name}】 [戳了戳你]" if group_id else "[戳了戳你]"
-    from .planner import plan_chat_action, execute_planned_side_effect
+    from .planner import plan_chat_action
     from .qq_addressing import MessageTarget
-    decision = await plan_chat_action(
-        session_id=session_id, group_id=group_id or 0,
-        current_message=poke_message, mode="passive", is_direct=True,
-        default_action="silent", trigger_kind="poke",
-        bot_self_id=str(getattr(bot, "self_id", "")),
-        current_targets=(MessageTarget(None, user_id, poke_message),),
-    )
     # Preserve ignored events as context for later participation decisions.
     request = await memory_manager.add_message(
         0 if group_id else user_id, "user", poke_message, group_id,
         name=sender_name if group_id else "系统", sender_id=user_id,
     )
-    if decision.action in {"silent", "wait"}:
-        logger.info(f"[poke] planner 保持安静: group={group_id} reason={decision.reason}")
-        return
     from .tools import turn_tools
     from .qq_addressing import QQAddressing
-    with turn_tools(bot, group_id, user_id, addressing=decision.addressing if group_id else QQAddressing()):
-        if decision.action == "poke":
-            if not group_id:
-                return
-            decision.poke_target_id = decision.poke_target_id or "sender"
-            result = await execute_planned_side_effect(decision)
-            if getattr(result, "delivery_status", None) == "sent":
-                target = user_id if decision.poke_target_id == "sender" else decision.poke_target_id
-                await memory_manager.add_message(0, "assistant", f"[已戳一戳 QQ:{target}]", group_id)
-            if not decision.parts:
-                return
-        from .turns import prepare_planned_meme, is_meme_only, make_turn_sender, send_response_turn
-        planned_meme = await prepare_planned_meme(decision)
-        reply_policy = select_reply_policy(scene="poke", decision=decision)
-        messages = await build_context_messages(
-            history=history,
-            session_id=session_id,
-            user_id=user_id,
-            group_id=group_id,
-            user_content=poke_message,
-            user_name=sender_name,
-            reply_policy=reply_policy,
-            planner_decision=decision,
-            planned_meme=planned_meme,
+    from .turns import prepare_planned_meme, is_meme_only
+
+    sid = getattr(request, "source_id", None)
+    async with track_decision(session_id, (sid,) if sid is not None else (), mode="poke") as trace:
+        decision = await plan_chat_action(
+            session_id=session_id, group_id=group_id or 0, current_source_ids=trace.source_ids,
+            current_message=poke_message, mode="passive", is_direct=True,
+            default_action="silent", trigger_kind="poke",
+            bot_self_id=str(getattr(bot, "self_id", "")),
+            current_targets=(MessageTarget(None, user_id, poke_message),),
         )
-
-        # 调用模型
-        try:
-            response_text = "" if is_meme_only(decision) else await model_manager.run_turn(
-                messages, model=memory_manager.get_session_model(user_id, group_id) or None,
-                role="chat", caller="events:trigger", session_id=session_id,
-                reply_policy=reply_policy, required_tool=decision.required_tool,
-                media_followup=decision.media_followup,
+        trace.plan(decision)
+        if not decision.should_continue:
+            if decision.action == "wait":
+                trace.finish("silent")
+            return
+        with turn_tools(bot, group_id, user_id, addressing=decision.addressing if group_id else QQAddressing(),
+                        history_request_ids=trace.source_ids):
+            if decision.action == "poke":
+                if not group_id:
+                    return
+                await turn_delivery.perform_interaction(decision, trace, group_id, user_id)
+                if not decision.parts:
+                    return
+            planned_meme = await prepare_planned_meme(decision)
+            reply_policy = select_reply_policy(scene="poke", decision=decision)
+            messages = await build_context_messages(
+                history=history,
+                session_id=session_id,
+                user_id=user_id,
+                group_id=group_id,
+                user_content=poke_message,
+                user_name=sender_name,
+                reply_policy=reply_policy,
+                planner_decision=decision,
+                planned_meme=planned_meme,
             )
-            reply_policy = getattr(response_text, "reply_policy", None) or POKE_REPLY
-            from .tools import (
-                _meme_context,
-                format_sent_meme_for_memory,
-                image_was_sent_this_round,
-                meme_was_sent_this_round,
-                voice_was_sent_this_round,
-            )
 
-            def send(payload):
-                if group_id:
-                    return bot.send_group_msg(group_id=group_id, message=payload)
-                return bot.send_private_msg(user_id=user_id, message=payload)
-
-            sent_ids = []
-            sent_turn = await send_response_turn(
-                text=response_text, decision=decision, planned_meme=planned_meme,
-                reply_policy=reply_policy, send_text=make_turn_sender(bot, group_id, response_text, send, sent_ids),
-                group_chat=bool(group_id) and not (image_was_sent_this_round() or voice_was_sent_this_round()),
-                allow_addressing=bool(group_id) and not (image_was_sent_this_round() or voice_was_sent_this_round()),
-            )
-            cleaned_response = sent_turn.text_for_memory
-            window = None
-            if group_id and cleaned_response:
-                from . import followups
-                run = getattr(response_text, "agent_run", None)
-                window = followups.answered(
-                    group_id, cleaned_response, direct=True, closed=decision.action == "close",
-                    requested_image_from=getattr(run, "requested_image_from", None) if sent_turn.all_text_sent else None,
-                    message_ids=sent_ids, source_ids=(getattr(request, "source_id", None),),
+            # 调用模型
+            try:
+                response_text = "" if is_meme_only(decision) else await model_manager.run_turn(
+                    messages, model=memory_manager.get_session_model(user_id, group_id) or None,
+                    role="chat", caller="events:trigger", session_id=session_id,
+                    reply_policy=reply_policy, required_tool=decision.required_tool,
+                    media_followup=decision.media_followup,
                 )
-            history_text = cleaned_response
-            if meme_was_sent_this_round():
-                sent = (_meme_context.get() or {}).get("last_sent") or {}
-                meme_memory = format_sent_meme_for_memory(sent)
-                history_text = f"{meme_memory} {cleaned_response}".strip() if meme_memory else cleaned_response
-
-            from .tools import (format_sent_image_for_memory, get_last_sent_image,
-                                format_sent_voice_for_memory, get_last_sent_voice)
-            history_text = "\n".join(p for p in (
-                format_sent_image_for_memory(get_last_sent_image()),
-                format_sent_voice_for_memory(get_last_sent_voice()), history_text,
-            ) if p)
-            # Only confirmed deliveries enter memory.
-            if not history_text:
-                return
-            answer = await memory_manager.add_message(
-                0 if group_id else user_id, "assistant", history_text, group_id,
-                model_spec=getattr(response_text, "model_spec", None) if cleaned_response else None,
-            )
-            if window:
-                window.answer_source_id = getattr(answer, "source_id", None)
-            logger.info(f"[poke] 已响应戳一戳: user={user_id}, group={group_id}")
-
-        except Exception as e:
-            logger.error(f"[poke] 处理戳一戳失败: {e}")
+                await turn_delivery.finish_response_turn(
+                    bot, None, user_id, group_id, response=response_text, trace=trace,
+                    reply_policy=reply_policy, planner_decision=decision, planned_meme=planned_meme,
+                )
+            except Exception as error:
+                from .agent_runner import DeliveryUncertain
+                if not await turn_delivery.finalize_media(user_id, group_id, trace=trace):
+                    trace.finish("unconfirmed" if isinstance(error, DeliveryUncertain) else "failed")
+                logger.error(f"[poke] 处理戳一戳失败: {error}")

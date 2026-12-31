@@ -1,25 +1,34 @@
 """Short-lived eligibility for implicit followups, not automatic replies."""
-import time
-from dataclasses import dataclass, replace
-from itertools import count
 import json
+import time
+from dataclasses import dataclass, field, replace
+from itertools import count
 
 from .config import config
 from .delivery import has_message_receipt
 
 
-@dataclass
+_ids = count(1)
+
+
+@dataclass(eq=False)
 class Window:
+    """One delivery. A renewed thread gets a new object, even for identical text.
+
+    Only the expiry and the link added by the history writer change in place.
+    Events retain exactly the version that was visible on arrival.
+    """
+
     expires: float
     answer: str
     message_ids: tuple[int, ...] = ()
     requested_image_from: int | None = None
     request_start: int | None = None
     answer_source_id: int | None = None
+    thread: int = field(default_factory=lambda: next(_ids))
 
 
 windows: dict[int, dict[int, Window]] = {}
-_ids = count(1)
 
 
 def _active(group) -> dict[int, Window]:
@@ -38,14 +47,17 @@ def active(group):
     return next(reversed(_active(group).values()), None)
 
 
-def snapshot(group, *, requested_image_from=None) -> dict[int, str]:
-    return {key: window.answer for key, window in _active(group).items()
-            if requested_image_from is None or window.requested_image_from == requested_image_from}
+def snapshot(group, *, requested_image_from=None) -> tuple[Window, ...]:
+    return tuple(window for window in _active(group).values()
+                 if requested_image_from is None or window.requested_image_from == requested_image_from)
 
 
-def answer_sources(group) -> dict[int, int]:
-    return {key: window.answer_source_id for key, window in _active(group).items()
-            if window.answer_source_id is not None}
+def visible(group, arrival, *, requested_image=False) -> tuple[Window, ...]:
+    """The thread must still be open. A pending image request must also be current."""
+    live = _active(group)
+    now = time.monotonic()
+    return tuple(w for w in arrival if w.thread in live and w.expires > now
+                 and (not requested_image or live[w.thread] is w))
 
 
 def without_repeats(messages, represented, *, reference=None):
@@ -85,43 +97,36 @@ def without_repeats(messages, represented, *, reference=None):
     return result
 
 
-def request_start(group, anchors) -> int | None:
-    """Keep history from the first request of every eligible conversation."""
-    active_windows = _active(group)
-    starts = [active_windows[key].request_start for key in anchors if key in active_windows]
-    if len(starts) != len(anchors) or None in starts:
-        return None
-    return min(starts, default=None)
-
-
-def quoted_anchor(group, message_id: int | None) -> int | None:
+def quoted_anchor(group, message_id: int | None, arrival=None) -> Window | None:
     if message_id is None:
         return None
-    return next((key for key, window in _active(group).items() if message_id in window.message_ids), None)
+    candidates = snapshot(group) if arrival is None else arrival
+    return next((w for w in candidates if message_id in w.message_ids), None)
 
 
-def skip(group, anchor_ids=None):
-    """Shorten the grace period of the threads that could have been addressed."""
+def skip(group, candidates=None):
+    """A decision on an old delivery must never shorten a newer one."""
+    live = _active(group)
     deadline = time.monotonic() + config.followup_window_seconds
-    for key, window in _active(group).items():
-        if anchor_ids is None or key in anchor_ids:
-            window.expires = min(window.expires, deadline)
+    for w in live.values() if candidates is None else candidates:
+        if live.get(w.thread) is w:
+            w.expires = min(w.expires, deadline)
 
 
-def answered(group, text, *, direct, closed=False, anchor_id=None, message_ids=(), requested_image_from=None,
-             source_ids=()):
+def answered(group, text, *, previous=None, closed=False, message_ids=(), requested_image_from=None,
+             source_ids=()) -> Window | None:
     if not group:
-        return
+        return None
     matches = _active(group)
-    if anchor_id is None and not direct and len(matches) == 1:
-        anchor_id = next(iter(matches))
+    current = previous is not None and matches.get(previous.thread) is previous
     if closed:
-        matches.pop(anchor_id, None)
+        if current:
+            del matches[previous.thread]
         if not matches:
             windows.pop(group, None)
-        return
+        return None
     if not text:
-        return
+        return None
     timeout = config.followup_window_seconds
     expires = time.monotonic() + (max(timeout, 600) if timeout > 0 else 0)
     if group not in windows:
@@ -129,33 +134,89 @@ def answered(group, text, *, direct, closed=False, anchor_id=None, message_ids=(
             _active(key)
     if group not in windows and len(windows) >= 1024:
         windows.pop(next(iter(windows)))
-    anchor_id = anchor_id if anchor_id is not None else next(_ids)
-    # Keep the match ID on renewal so events already collected can continue it.
-    previous = matches.pop(anchor_id, None)
-    if previous:
-        previous.answer = text[:600]
-        previous.answer_source_id = None
-        previous.expires = expires
-        previous.requested_image_from = requested_image_from
-        if message_ids:
-            previous.message_ids = tuple(message_ids)
-    matches[anchor_id] = previous or Window(
-        expires, text[:600], tuple(message_ids), requested_image_from,
-        request_start=min((sid for sid in source_ids if sid is not None), default=None),
-    )
+    # A delayed answer can branch from an older delivery but cannot overwrite the latest one.
+    if current:
+        del matches[previous.thread]
+    start = previous.request_start if previous else min((sid for sid in source_ids if sid is not None), default=None)
+    w = Window(expires, text[:600], tuple(message_ids), requested_image_from, start,
+               thread=previous.thread if current else next(_ids))
+    matches[w.thread] = w
     windows[group] = matches
-    return matches[anchor_id]
+    return w
 
 
 def record_delivery(group, text, receipt):
     if has_message_receipt(receipt):
-        return answered(group, text, direct=True, message_ids=(int(receipt["message_id"]),))
+        return answered(group, text, message_ids=(int(receipt["message_id"]),))
 
 
-def context(group, records=None):
-    if records is None:
-        records = [{"followup_anchor_id": key, "text": text} for key, text in snapshot(group).items()]
-    if not records:
-        return ""
-    return "近期 Bot 回复及能看到它的 candidate_message_ids：\n" + json.dumps(
-        records, ensure_ascii=False, separators=(",", ":"))
+def reference(anchor: Window | None):
+    if not anchor:
+        return "", {}
+    source = anchor.answer_source_id
+    linked = {source: (anchor.answer, "[接话原句]")} if source is not None else {}
+    return f"本轮接的是这条 Bot 发言：{anchor.answer}", linked
+
+
+@dataclass(frozen=True)
+class Options:
+    """Batch-local labels, unrelated to QQ recipients, history IDs or thread keys."""
+
+    authors: tuple[int, ...]
+    choices: dict[str, Window]
+    visible_to: dict[Window, tuple[int, ...]]
+
+    @classmethod
+    def collect(cls, rows):
+        authors = []
+        seen = {}
+        for i, (author, replies) in enumerate(rows):
+            authors.append(author)
+            for reply in replies:
+                seen.setdefault(reply, []).append(i)
+        selected = {}
+        budget = config.planner_context_max_chars
+        for reply, indices in reversed(seen.items()):
+            budget -= len(json.dumps(reply.answer, ensure_ascii=False)) + 32 + 8 * len(indices)
+            if selected and budget < 0:
+                break
+            selected[reply] = tuple(indices)
+        labels = {"bot": next(iter(selected))} if len(selected) == 1 else {
+            f"B{i}": w for i, w in enumerate(selected, 1)
+        }
+        return cls(tuple(authors), labels, selected)
+
+    @property
+    def request_start(self):
+        starts = [w.request_start for w in self.choices.values()]
+        return min(starts, default=None) if None not in starts else None
+
+    @property
+    def represented(self):
+        return {w.answer_source_id: (w.answer, f"[接话 {label}]") for label, w in self.choices.items()
+                if w.answer_source_id is not None}
+
+    @property
+    def multiple(self):
+        return len(self.authors) > 1
+
+    def prompt(self):
+        rows = {}
+        for label, w in self.choices.items():
+            row = {"text": w.answer}
+            if self.multiple:
+                row["visible_to"] = [f"M{i+1}" for i in self.visible_to[w]]
+            rows[label] = row
+        return "群友发言前看得到的 Bot 回复：\n" + json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
+
+    def requests(self, anchor, labels):
+        """Resolve selected messages in event order, never promoting a bystander to requester."""
+        eligible = self.visible_to[anchor]
+        if not self.multiple:
+            return eligible
+        if labels is None or labels == []:
+            return eligible if len({self.authors[i] for i in eligible}) == 1 else ()
+        if not isinstance(labels, list) or not all(isinstance(s, str) for s in labels):
+            return ()
+        selected = tuple(i for i in eligible if f"M{i+1}" in labels)
+        return selected if len(selected) == len(set(labels)) else ()

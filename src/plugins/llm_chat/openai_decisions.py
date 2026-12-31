@@ -58,7 +58,7 @@ async def choose(
             "choices": [{"value": key, "description": meaning} for key, meaning in options.items()],
         }],
     }
-    call = start_call(role="planner", model=spec, messages=[], caller=f"{caller}:decision", session_id=session_id)
+    call = start_call(role="participation", model=spec, messages=[], caller=f"{caller}:decision", session_id=session_id)
     usage = None
     try:
         async with asyncio.timeout(timeout), httpx.AsyncClient(

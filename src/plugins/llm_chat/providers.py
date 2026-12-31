@@ -115,11 +115,42 @@ def parse_spec(spec: str) -> Tuple[str, str]:
     return provider, model_id
 
 
-def parse_chain(raw: str) -> List[str]:
+def parse_chain(raw: str | None) -> List[str]:
     """`'a:x | b:y | c:z'` -> `['a:x', 'b:y', 'c:z']`，过滤空项。"""
     if not raw:
         return []
     return [re.sub(r"^codexproxy\s*:", "cliproxyapi:", p.strip()) for p in raw.split("|") if p.strip()]
+
+
+TEXT_ROLES = ("general", "chat", "planner", "participation", "memory")
+SPECIAL_TOOL_ROLES = ("search", "vision", "tts", "image_gen")
+LEGACY_ROUTE_KEYS = ("MODEL_FALLBACK", "MODEL_SUMMARY", "MODEL_IMPORTANT_INFO")
+
+
+def model_chain(values, role: str) -> tuple[str, list[str], list[str]]:
+    """Resolve the source key, local slots and shared tail for runtime and offline diagnostics."""
+    key = "MODEL_" + role.upper()
+    raw = (values.get(key) or "").strip()
+    if role in SPECIAL_TOOL_ROLES:
+        return key, parse_chain(raw), []
+    if role not in TEXT_ROLES:
+        raise ValueError(f"未知模型用途 role={role!r}")
+
+    general = parse_chain(values.get("MODEL_GENERAL"))
+    # A legacy GENERAL may contain private backups. Do not promote these to
+    # every other role until the operator has migrated the old keys.
+    legacy = any(k in values for k in LEGACY_ROUTE_KEYS)
+    shared = parse_chain(values.get("MODEL_FALLBACK")) if legacy else general[1:]
+    if legacy and role == "memory" and not raw:
+        summary = (values.get("MODEL_SUMMARY") or "").strip()
+        facts = (values.get("MODEL_IMPORTANT_INFO") or "").strip()
+        if (parse_chain(summary) if summary else general) != (parse_chain(facts) if facts else general):
+            raise ValueError("MODEL_SUMMARY 与 MODEL_IMPORTANT_INFO 的模型链不同，请明确设置 MODEL_MEMORY")
+        if summary or facts:
+            return ("MODEL_SUMMARY" if summary else "MODEL_IMPORTANT_INFO"), parse_chain(summary or facts), shared
+    if role == "general" or not raw:
+        return "MODEL_GENERAL", general if legacy else general[:1], shared
+    return key, parse_chain(raw), shared
 
 
 def planner_decision_spec(raw: str, api_key: str) -> str | None:

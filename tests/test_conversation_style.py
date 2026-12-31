@@ -49,6 +49,7 @@ class ConversationStyleTests(unittest.IsolatedAsyncioTestCase):
                 diagnostics = [str(call) for call in warning.call_args_list if '[planner_format]' in str(call)]
                 self.assertEqual(len(diagnostics), 1)
                 self.assertIn('response_mode', diagnostics[0])
+                self.assertNotIn('internal', diagnostics[0])
                 self.assertIn('hash=', diagnostics[0])
         finally:
             await adapter.client.close()

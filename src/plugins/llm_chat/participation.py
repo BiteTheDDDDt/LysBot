@@ -33,6 +33,7 @@ class ActionRequest:
     session_id: str
     caller: str
     question: ChoiceQuestion | None = None
+    role: str = "participation"
     output_schema: dict | None = None
 
 
@@ -43,7 +44,7 @@ class ActionBackend(Protocol):
 
 
 class LLMBackend:
-    """The complete planner works independently of any classification API."""
+    """Both text routes use the same action contract."""
 
     def __init__(self, manager):
         self.manager = manager
@@ -52,7 +53,7 @@ class LLMBackend:
         schema_args = {"output_schema": request.output_schema} if request.output_schema is not None else {}
         result = await self.manager.chat(
             [Message(role="user", content=request.prompt)],
-            role="planner", caller=request.caller, session_id=request.session_id,
+            role=request.role, caller=request.caller, session_id=request.session_id,
             **schema_args,
         )
         raw = (result or "").strip()
@@ -67,6 +68,9 @@ class LLMBackend:
         if not isinstance(payload, dict) or payload.get("action") not in request.actions:
             raise ValueError("Planner 返回无效动作，终止本轮")
         # A model cannot nominate itself or another provider for the status card.
+        payload.pop("_call_id", None)
+        if call_id := getattr(result, "call_id", None):
+            payload["_call_id"] = call_id
         payload.pop("_stage", None)
         if payload.get("route") == "chat":
             payload["_stage"] = response_stage(result)
@@ -105,7 +109,7 @@ class DecisionsBackend:
         }
         if choice == "tiny" and action == "reply":
             payload.update(route="chat", reason=question.options[choice],
-                           _stage={"spec": self.spec, "attempt": 0})
+                           _stage={"spec": self.spec, "attempt": 0, "role": "participation", "decision": True})
         return payload
 
 

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 import nonebot
 
 nonebot.init()
+from src.plugins.llm_chat import turn_delivery
 from src.plugins.llm_chat import chat, followups, reflections, tools
 from src.plugins.llm_chat.config import config
 from src.plugins.llm_chat.interaction import DecisionTrace
@@ -70,7 +71,7 @@ class ExperienceTests(unittest.IsolatedAsyncioTestCase):
                  "description": "红色的船", "prompt": "画一艘白船"}
         voice = {"message_id": 30, "delivery_status": "sent", "text": "别人给的台词"}
         self.enterContext(patch.object(followups, "windows", {}))
-        self.enterContext(patch.object(chat, "_deliver_agent_reply", AsyncMock(return_value={"message_id": 32})))
+        self.enterContext(patch.object(turn_delivery, "deliver_reply", AsyncMock(return_value={"message_id": 32})))
         store = self.enterContext(patch.object(chat.memory_manager, "add_message", AsyncMock()))
         for minute, (picture, audio, caption) in enumerate((
             (image, None, ""),
@@ -84,7 +85,7 @@ class ExperienceTests(unittest.IsolatedAsyncioTestCase):
             trace = DecisionTrace("group_7", (request.source_id,), mode="direct")
             with (patch.object(tools, "get_last_sent_image", return_value=picture),
                   patch.object(tools, "get_last_sent_voice", return_value=audio)):
-                await chat._finalize_immediate_tool_turn(
+                await turn_delivery.finalize_media(
                     0, 7, trace=trace, send_followup=AsyncMock(),
                     followup_text=ChatResponse(caption, model_spec="test:chat"),
                 )

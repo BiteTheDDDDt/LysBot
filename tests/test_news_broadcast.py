@@ -332,7 +332,7 @@ class NewsBroadcastAsyncTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(news_broadcast.model_manager, "chat", AsyncMock(return_value=response)) as chat:
             plan = await news_broadcast.extract_news_plan(card_data)
         self.assertEqual(plan["interests"], [{"label": "显卡", "query": "新显卡 发布"}])
-        self.assertEqual(chat.await_args.kwargs['role'], 'news_interest')
+        self.assertEqual(chat.await_args.kwargs['role'], 'general')
         search = news_broadcast.build_native_news_prompt(plan["interests"][0], now=datetime(2026, 8, 26, 8, 0))
         self.assertIn("新显卡 发布", search)
         exposed = "\n".join(message.content for message in chat.await_args.args[0]) + search

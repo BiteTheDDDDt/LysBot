@@ -126,7 +126,7 @@ def _format_message(msg: Any, idx: int, call_role: str = "") -> str:
     content = redact(str(content)) if content is not None else ""
     if role == "system":
         body = f"[hash={_hash(content)} len={len(content)}] {_short(content, SYSTEM_PROMPT_PREVIEW, 40)}"
-    elif call_role == "planner" and role == "user":
+    elif call_role in {"planner", "participation"} and role == "user":
         body = _planner_prompt_preview(content)
     else:
         body = _short(content)

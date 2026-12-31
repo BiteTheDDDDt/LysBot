@@ -7,7 +7,7 @@ import nonebot
 
 nonebot.init()
 
-from src.plugins.llm_chat import planner
+from src.plugins.llm_chat import planner, followups
 from src.plugins.llm_chat import llm_logger
 from src.plugins.llm_chat.config import get_tool_usage_prompt
 from src.plugins.llm_chat.tools import get_chat_tools
@@ -139,18 +139,16 @@ class PlannerMediaTests(unittest.IsolatedAsyncioTestCase):
             patch.object(planner, "_resolve_planner_context", AsyncMock(return_value="")),
             patch.object(planner.model_manager, "chat", AsyncMock()) as model,
         ):
-            for anchor, expected in (("17", "reply"), ("99", "reply")):
-                model.return_value = json.dumps({
-                    "action": "reply", "followup_target": "bot",
-                    "followup_evidence": "问旧方案的限制", "followup_anchor_id": anchor,
-                })
+            old, new = followups.Window(1, "旧方案"), followups.Window(2, "其他问题")
+            options = followups.Options.collect([(11, (old, new))])
+            for label, expected in (("B2", old), ("B1", new), ("B99", None), (17, None), (None, None)):
+                model.return_value = json.dumps({"action": "reply", "responding_to": label})
                 decision = await planner.plan_chat_action(
                     session_id="group_7", group_id=7, current_message="那个方案还能改吗",
-                    is_direct=False, followup_context="17: 旧方案\n19: 其他问题",
-                    followup_anchors=(17, 19),
+                    is_direct=False, followup=options,
                 )
-                self.assertEqual(decision.action, expected)
-                self.assertEqual(decision.followup_anchor, 17 if anchor == "17" else None)
+                self.assertEqual(decision.action, "reply" if expected else "silent")
+                self.assertIs(decision.followup_anchor, expected)
 
     def test_planner_log_preview_keeps_recent_context_visible(self):
         prompt = (
@@ -227,8 +225,9 @@ class PlannerMediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Bot（writer-a）: 好，我记下了", prompt)
         self.assertIn("Bot: 嗯，照之前说的来", prompt)
         self.assertIn("当前消息:\n那就念给我听", prompt)
-        self.assertIn("可选 action：reply | close | silent | wait", prompt)
-        self.assertIn("这句没必要接时用 silent", prompt)
+        self.assertIn("可选 action：reply | close\n", prompt)
+        self.assertNotIn("这句没必要接时用 silent", prompt)
+        self.assertNotIn("wait_seconds", prompt)
         self.assertIn('"parts"', prompt)
         self.assertNotIn("meme", prompt)
         self.assertNotIn('"response_shape"', prompt)
@@ -264,10 +263,21 @@ class PlannerMediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(decision.topic_state, "exhausted")
         self.assertFalse(decision.should_continue)
 
+    def test_terminal_actions_never_authorize_tools(self):
+        for action in ("silent", "wait"):
+            for media in ("image", "web_image", "voice", "meme"):
+                with self.subTest(action=action, media=media):
+                    decision = planner._normalize_decision(
+                        {"action": action, "parts": ["text", {"type": media}]}, "reply")
+                    self.assertEqual(decision.action, action)
+                    self.assertFalse(decision.parts)
+                    self.assertFalse(decision.required_tool)
+                    self.assertFalse(decision.should_continue)
+
     def test_new_media_request_reopens_an_exhausted_topic(self):
         decision = planner._normalize_decision(
             {
-                "action": "silent",
+                "action": "reply",
                 "topic_state": "exhausted",
                 "parts": [{"type": "image"}],
             },

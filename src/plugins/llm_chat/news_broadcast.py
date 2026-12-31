@@ -209,7 +209,7 @@ async def extract_news_plan(
                 ),
                 LLMMessage(role="user", content=prompt),
             ],
-            role="news_interest",
+            role="general",
             caller="news_broadcast:interest",
             session_id=session_id,
         )
@@ -627,7 +627,7 @@ async def search_news_interest(
                 )
                 native["content"] = await model_manager.chat(
                     [LLMMessage(role="user", content=selection_prompt)], model=spec,
-                    role="news_interest", allow_fallback=False,
+                    role="general", allow_fallback=False,
                     caller="news_broadcast:select_search_sources", session_id=session_id,
                 )
             selection = _json_object_from_text(native["content"]) or {}

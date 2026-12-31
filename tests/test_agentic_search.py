@@ -1097,7 +1097,9 @@ class RunnerContractTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({s["url"] for s in run.sources.values()}, {"https://user.example/article"})
             self.assertTrue(run.sources[source]["input_url"])
             reader = next(t for t in tools.get_chat_tools() if t["function"]["name"] == "read_web")
-            self.assertIn(source, reader["function"]["description"])
+            self.assertNotIn(source, reader["function"]["description"])
+            from src.plugins.llm_chat.web_search import link_directory
+            self.assertIn(source, link_directory(run))
         finally:
             await run.finish("complete")
             current_run.reset(token)

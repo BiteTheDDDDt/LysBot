@@ -8,7 +8,7 @@ import nonebot
 
 nonebot.init()
 
-from src.plugins.llm_chat import agent_runner, openai_decisions, participation, planner, proactive
+from src.plugins.llm_chat import agent_runner, followups, openai_decisions, participation, planner, proactive
 from src.plugins.llm_chat.context_builder import build_context_messages
 from src.plugins.llm_chat.models import ChatResponse, Message, ModelManager
 from src.plugins.llm_chat.qq_addressing import MessageTarget
@@ -20,18 +20,19 @@ class PlannerRouteTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.multiple(planner.config, openai_api_key="test", planner_decision_model="openai:example"))
         self.enterContext(patch.dict(participation.participation_router._paused_until, clear=True))
         self.choose = self.enterContext(patch.object(openai_decisions, "choose", AsyncMock()))
+        self.prior = followups.Window(1, "Bot 刚才说饭店还开着", request_start=11)
         self.plan = AsyncMock()
         self.enterContext(patch.object(planner, "model_manager", SimpleNamespace(chat=self.plan)))
         self.enterContext(patch.object(planner.memory_manager, "self_context", AsyncMock(return_value="")))
         self.enterContext(patch.object(planner, "_resolve_planner_context", AsyncMock(return_value="甲刚提到午饭")))
         self.enterContext(patch.object(proactive.proactive_manager, "get_recent_targets", return_value=[]))
         self.enterContext(patch.object(agent_runner, "_runtime_path", None))
-        self.plan.return_value = '{"action":"reply","parts":["text"],"reason":"在继续问"}'
+        self.plan.return_value = '{"action":"reply","parts":["text"],"responding_to":"bot"}'
 
     async def followup(self, **kwargs):
         return await planner.plan_chat_action(**({
             "group_id": 7, "session_id": "group_7", "current_message": "下午几点开会",
-            "followup_anchors": (31,), "followup_context": "Bot 刚才说饭店还开着",
+            "followup": followups.Options.collect([(3, (self.prior,))]),
             "is_direct": False, "current_source_ids": (56,),
         } | kwargs))
 
@@ -40,35 +41,109 @@ class PlannerRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.followup()).action, "silent")
         self.plan.assert_awaited_once()
         self.assertEqual(self.plan.await_args.kwargs["caller"], "planner:passive:followup")
+        self.assertEqual(self.plan.await_args.kwargs["role"], "participation")
         for text in ("甲刚提到午饭", "饭店还开着", "几点开会"):
             self.assertIn(text, self.plan.await_args.args[0][0].content)
-        self.plan.return_value = '{"action":"reply","parts":["text"],"reason":"在继续问"}'
+        self.plan.return_value = '{"action":"reply","parts":["text"],"responding_to":"bot","reason":"在继续问"}'
         decision = await self.followup(current_message="那还去吃吗")
-        self.assertEqual((decision.action, decision.followup_anchor), ("reply", 31))
+        self.assertEqual((decision.action, decision.followup_anchor), ("reply", self.prior))
         self.assertEqual(self.plan.await_count, 2)
         self.choose.assert_not_awaited()
 
+    async def test_qq_destination_does_not_establish_an_implicit_followup(self):
+        target = MessageTarget(51, 11, "这下好了", origin="current")
+        base = {"action": "reply", "reply_mode": "tiny", "parts": ["text"], "route": "chat",
+                "reply_to_message_id": 51}
+        for extra in ({}, {"followup_anchor_id": 31}, {"responding_to": "B99"},
+                      {"action": "close"}, {"action": "poke"}, {"action": "wait"}, {"parts": ["image"]}):
+            with self.subTest(extra=extra):
+                self.plan.return_value = json.dumps(base | extra)
+                decision = await self.followup(current_targets=(target,))
+                self.assertEqual(decision.action, "silent")
+                self.assertIsNone(decision.social_reply)
+                self.assertIsNone(decision.followup_anchor)
+                self.assertFalse(decision.parts)
+        prompt = self.plan.await_args.args[0][0].content
+        schema = json.loads(next(line for line in prompt.splitlines() if line.startswith('{"action"')))
+        self.assertIn("responding_to", schema)
+        self.assertNotIn("followup_anchor_id", schema)
+        self.plan.return_value = json.dumps(base)
+        direct = await self.followup(current_targets=(target,), is_direct=True, followup=None)
+        self.assertEqual(direct.action, "reply")
+        self.assertIsNotNone(direct.social_reply)
+        self.assertNotIn("responding_to", self.plan.await_args.args[0][0].content)
+
     async def test_ambiguous_threads_and_direct_tasks_go_to_planner(self):
         for extra in (dict(is_direct=True), dict(replan=True), dict(has_images=True),
-                      dict(followup_anchors=(11, 31)), dict(current_source_ids=(56, 57)),
+                      dict(current_source_ids=(56, 57)),
                       dict(current_targets=(MessageTarget(12, 3, "这句", quoted_message_id=43),))):
             self.assertEqual((await self.followup(**extra)).action, "reply")
         self.choose.assert_not_awaited()
+
+    async def test_candidate_excerpts_follow_thread_boundaries_unless_explicitly_quoted(self):
+        targets = [
+            MessageTarget(42, 1, "无关旧话题", source_id=7),
+            MessageTarget(43, 2, "本轮引用的旧话", source_id=8),
+            MessageTarget(44, 3, "线程内发言", source_id=11),
+            MessageTarget(45, 4, "未落库发言"),
+        ]
+        with (
+            patch.object(proactive.proactive_manager, "get_recent_targets", return_value=targets),
+        ):
+            self.plan.return_value = '{"action":"reply","responding_to":"bot","reply_hint":[42,43,44]}'
+            decision = await self.followup(current_targets=(
+                MessageTarget(51, 11, "这句呢", origin="current", quoted_message_id=43),
+                MessageTarget(43, 2, "本轮引用的旧话", origin="quoted"),
+            ))
+        prompt = self.plan.await_args.args[0][0].content
+        self.assertNotIn("无关旧话题", prompt)
+        for text in ("本轮引用的旧话", "线程内发言", "未落库发言"):
+            self.assertIn(text, prompt)
+        self.assertEqual([t.message_id for t in decision.reply_hint], [43, 44])
+        self.assertEqual(decision.reply_hint[0].source_id, 8)
 
     async def test_tiny_is_not_a_shortcut_and_tools_or_targeting_keep_the_execution_stage(self):
         base = {"action": "reply", "parts": ["text"], "reply_mode": "tiny", "reason": "接一下梗"}
         target = MessageTarget(51, 11, "这下好了", origin="current")
         for change in (dict(route=None), dict(parts=["image"]), dict(parts=["text", "meme"]),
                        dict(reply_mode="detailed"), dict(requested_format="markdown_card"),
-                       dict(reply_to_message_id=51), dict(mention_user_ids=[11])):
+                       dict(required_tool="search_web"), dict(mention_user_ids=[11])):
             with self.subTest(change=change):
                 self.plan.return_value = json.dumps(dict(base, route="chat") | change)
                 decision = await planner.plan_chat_action(session_id="group_7", group_id=7,
                     current_message=target.text, current_targets=(target,))
                 self.assertIsNone(decision.social_reply)
 
+    async def test_single_recipient_delivery_does_not_need_an_execution_planner(self):
+        speaker = MessageTarget(51, 11, "这下好了", origin="current", mentioned_user_ids=(77,))
+        bot = MessageTarget(None, 77, "机器人", origin="mentioned")
+        other = MessageTarget(42, 12, "顺便一提", source_id=10)
+        base = {"action": "reply", "reply_mode": "tiny", "parts": ["text"], "route": "chat"}
+        with patch.object(proactive.proactive_manager, "get_recent_targets", return_value=[other]):
+            for targets, extra, social in (
+                ((speaker, bot), {}, True),
+                ((speaker, bot), {"reply_to_message_id": 51, "audience_user_ids": [11]}, True),
+                ((speaker, bot), {"reply_to_message_id": 42}, False),
+                ((speaker, bot), {"audience_user_ids": [12]}, False),
+                ((speaker, bot), {"handoff_user_ids": [12]}, False),
+                ((speaker, bot), {"handoff_user_ids": [33]}, False),
+                ((speaker, bot), {"reply_hint": [42]}, False),
+                ((speaker, MessageTarget(None, 12, "另一个人", origin="mentioned")), {}, False),
+                ((MessageTarget(51, 11, "看看", origin="current", mentioned_user_ids=(12,)),), {}, False),
+                ((MessageTarget(51, 11, "看看", origin="current", quoted_message_id=42),), {}, False),
+            ):
+                with self.subTest(extra=extra, targets=targets):
+                    self.plan.return_value = json.dumps(base | extra)
+                    decision = await planner.plan_chat_action(
+                        session_id="group_7", group_id=7, bot_self_id="77", current_message=speaker.text,
+                        current_targets=targets,
+                    )
+                    self.assertEqual(bool(decision.social_reply), social)
+                    if social:
+                        self.assertEqual(decision.addressing.reply_to, extra.get("reply_to_message_id"))
+
     async def test_social_turn_keeps_real_models_and_receipt_without_executing_tools(self):
-        choice = ChatResponse(json.dumps({"action": "reply", "parts": ["text"], "route": "chat",
+        choice = ChatResponse(json.dumps({"action": "reply", "parts": ["text"], "route": "chat", "responding_to": "bot",
                               "reply_mode": "tiny", "reason": "顺着开店的梗", "_stage": {"spec": "fake"}}),
                               model_spec="openai:judge", fallback_attempt=1)
         choice.candidate_count = 2
@@ -120,7 +195,7 @@ class PlannerRouteTests(unittest.IsolatedAsyncioTestCase):
         for direct in (True, False):
             with self.subTest(direct=direct):
                 self.plan.return_value = json.dumps({"action": "reply", "parts": ["text"],
-                    "reason": "对上一句表示惊讶", "reply_mode": "sentence", "followup_target": "bot"})
+                    "reason": "对上一句表示惊讶", "reply_mode": "sentence", "responding_to": "bot"})
                 decision = await self.followup(current_message="真的假的", is_direct=direct)
                 prompt = self.plan.await_args.args[0][0].content
                 self.assertIn(REPLY_MODE_GUIDANCE, prompt)

@@ -59,7 +59,7 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
 
         async def respond(messages, role, caller, session_id):
             payload = messages[-1].content
-            self.assertEqual((role, caller), ("summary", "memory:dream"))
+            self.assertEqual((role, caller), ("memory", "memory:dream"))
             self.assertIn(PERSONA.name, messages[0].content)
             self.assertNotIn(PERSONA.prompt, messages[0].content)
             self.assertNotIn(SYSTEM_RULES, messages[0].content)

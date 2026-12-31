@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1120" height="952" viewBox="0 0 1120 952" role="img" aria-labelledby="title desc" lang="zh-CN">
   <title id="title">LysBot 从群消息到回复</title>
-  <desc id="desc">OneBot v11 事件由当前负责该群的账号接收。群消息保留原始提及、引用和来源，聚合后由 planner 判断是否参与，再按需检索或调用工具。chat 负责措辞，程序投递并记录 QQ 回执。静默或已由工具交付时可以提前结束。</desc>
+  <desc id="desc">OneBot v11 事件由当前负责该群的账号接收。群消息保留原始提及、引用和来源，聚合后由 participation 判断接话，明确请求由 planner 处理，再按需检索或调用工具。chat 负责措辞，程序投递并记录 QQ 回执。静默或已由工具交付时可以提前结束。</desc>
   <defs>
     <linearGradient id="sky" x2="1" y2=".3">
       <stop stop-color="#102f3b"/><stop offset="1" stop-color="#11575a"/>
@@ -62,8 +62,8 @@
     <rect class="plan" x="32" y="382" width="556" height="108" rx="17"/>
     <circle cx="75" cy="420" r="22" fill="#197d6a"/><text class="num" x="75" y="427">03</text>
     <text class="heading" x="114" y="428">参与规划</text>
-    <rect fill="#c6ebdb" x="463" y="402" width="99" height="32" rx="10"/>
-    <text class="tag" x="512" y="424">planner</text>
+    <rect fill="#c6ebdb" x="318" y="402" width="244" height="32" rx="10"/>
+    <text class="tag" x="440" y="424">participation / planner</text>
     <text class="detail" x="114" y="463">接话、旁听或等待。简单反应可直达 chat</text>
   </g>
   <g id="execution">

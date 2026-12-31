@@ -17,17 +17,15 @@ class ModelRoutingTests(unittest.TestCase):
         self.env_patch.start()
         self.addCleanup(self.env_patch.stop)
 
-    def test_general_tasks_share_one_configuration(self):
-        os.environ['MODEL_GENERAL'] = 'openai:general-first | openai:general-second'
-        for role in ('briefing', 'news_interest', 'general'):
-            with self.subTest(role=role):
-                self.assertEqual(roles.resolve_role(role), (
-                    'openai:general-first', ['openai:general-second', 'openai:test-fallback'],
-                ))
-                self.assertEqual(roles.role_config_source(role), 'MODEL_GENERAL')
+    def test_general_keeps_its_primary_and_exposes_only_tail_as_shared(self):
+        os.environ['MODEL_GENERAL'] = 'openai:general-first | openai:general-second | openai:last'
+        self.assertEqual(roles.shared_fallback(), ['openai:general-second', 'openai:last'])
+        self.assertEqual(roles.resolve_role('general'), ('openai:general-first', roles.shared_fallback()))
+        self.assertEqual(roles.role_config_source('general'), 'MODEL_GENERAL')
+        self.assertNotIn('fallback', roles.ROLE_MODEL_KEYS)
 
     def test_high_volume_tasks_inherit_general_when_unset_or_blank(self):
-        for role in ('chat', 'planner', 'summary', 'important_info'):
+        for role in ('chat', 'planner', 'participation', 'memory'):
             key = roles.env_key_for(role)
             for empty in ('', '  ', None):
                 with self.subTest(role=role, empty=empty):
@@ -40,23 +38,49 @@ class ModelRoutingTests(unittest.TestCase):
                     ))
 
     def test_explicit_task_chain_uses_fallback_without_adding_general(self):
-        os.environ['MODEL_SUMMARY'] = 'openai:summary-primary | openai:summary-secondary'
-        self.assertEqual(roles.resolve_role('summary'), (
-            'openai:summary-primary', ['openai:summary-secondary', 'openai:test-fallback'],
-        ))
-        self.assertEqual(roles.role_config_source('summary'), 'MODEL_SUMMARY')
+        for role in ('chat', 'planner', 'participation', 'memory'):
+            key = roles.env_key_for(role)
+            os.environ[key] = 'openai:first | openai:second'
+            self.assertEqual(roles.resolve_role(role), ('openai:first', ['openai:second', 'openai:test-fallback']))
+            self.assertEqual(roles.role_config_source(role), key)
+
+    def test_empty_local_slots_cannot_be_hidden_by_shared_fallback(self):
+        os.environ['MODEL_MEMORY'] = ' | '
+        with self.assertRaisesRegex(ValueError, 'MODEL_MEMORY'):
+            roles.resolve_role('memory')
+
+    def test_legacy_uses_private_general_backups_and_one_shared_tail(self):
+        os.environ.update(MODEL_GENERAL='openai:g | openai:private',
+                          MODEL_FALLBACK='openai:shared | openai:shared')
+        self.assertEqual(roles.resolve_role('general'), ('openai:g', ['openai:private', 'openai:shared', 'openai:shared']))
+        self.assertEqual(roles.resolve_role('chat'), ('openai:test-chat', ['openai:shared', 'openai:shared']))
+        os.environ['MODEL_PLANNER'] = ''
+        self.assertEqual(roles.resolve_role('planner'), roles.resolve_role('general'))
+        os.environ['MODEL_FALLBACK'] = ''
+        self.assertEqual(roles.resolve_role('chat'), ('openai:test-chat', []))
+        self.assertEqual(roles.resolve_role('planner'), ('openai:g', ['openai:private']))
+
+    def test_legacy_memory_requires_agreement_including_inherited_general(self):
+        os.environ.pop('MODEL_MEMORY')
+        os.environ.update(MODEL_SUMMARY='openai:m | openai:m', MODEL_IMPORTANT_INFO='openai:m|openai:m')
+        self.assertEqual(roles.resolve_role('memory'), ('openai:m', ['openai:m']))
+        self.assertEqual(roles.resolve_role('chat'), ('openai:test-chat', []))
+        for different in ('openai:other', ''):
+            os.environ['MODEL_IMPORTANT_INFO'] = different
+            self.assertTrue(any('MODEL_MEMORY' in e for e in roles.validate_all()))
+        os.environ['MODEL_MEMORY'] = 'openai:chosen'
+        self.assertEqual(roles.resolve_role('memory'), ('openai:chosen', []))
 
     def test_duplicates_remain_ordered_retry_slots(self):
-        os.environ['MODEL_GENERAL'] = 'openai:a | openai:a | openai:b'
-        os.environ['MODEL_FALLBACK'] = 'openai:b | openai:c | openai:a'
+        os.environ['MODEL_GENERAL'] = 'openai:a | openai:a | openai:b | openai:b | openai:c | openai:a'
         self.assertEqual(roles.resolve_role('general'), (
             'openai:a', ['openai:a', 'openai:b', 'openai:b', 'openai:c', 'openai:a'],
         ))
-        self.assertEqual(roles.resolve_role('fallback'), ('openai:b', ['openai:c', 'openai:a']))
+        self.assertEqual(roles.shared_fallback(), ['openai:a', 'openai:b', 'openai:b', 'openai:c', 'openai:a'])
 
     def test_no_role_keeps_duplicate_global_fallbacks_including_primary(self):
         os.environ['MODEL_CHAT'] = 'openai:a'
-        os.environ['MODEL_FALLBACK'] = 'openai:a | openai:b | openai:a'
+        os.environ['MODEL_GENERAL'] = 'openai:g | openai:a | openai:b | openai:a'
         manager = models.ModelManager()
         for explicit in (None, 'openai:a', 'openai:b'):
             with self.subTest(model=explicit):
@@ -67,7 +91,7 @@ class ModelRoutingTests(unittest.TestCase):
 
     def test_session_override_keeps_every_configured_retry_slot(self):
         os.environ['MODEL_CHAT'] = 'openai:a | openai:b | openai:a'
-        os.environ['MODEL_FALLBACK'] = 'openai:b | openai:a'
+        os.environ['MODEL_GENERAL'] = 'openai:g | openai:b | openai:a'
         manager = models.ModelManager()
         configured = ['openai:a', 'openai:b', 'openai:a', 'openai:b', 'openai:a']
         for explicit, expected in ((None, configured), ('openai:a', configured),
@@ -78,7 +102,7 @@ class ModelRoutingTests(unittest.TestCase):
                 self.assertEqual(candidates, expected)
 
     def test_tools_never_inherit_text_models(self):
-        os.environ['MODEL_FALLBACK'] = 'openai:ordinary-text'
+        os.environ['MODEL_GENERAL'] = 'openai:g | openai:ordinary-text'
         for role in ('search', 'vision', 'tts', 'image_gen'):
             key = roles.env_key_for(role)
             self.assertEqual(roles.resolve_role(role), (TEST_MODEL_ENV[key], []))

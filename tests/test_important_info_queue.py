@@ -215,7 +215,7 @@ class ModelFallbackTests(unittest.TestCase):
             patch.object(models_module, "provider_configured", return_value=True),
         ):
             primary, candidates = manager._resolve_candidates(
-                role="important_info",
+                role="memory",
                 allow_fallback=False,
             )
 

@@ -9,6 +9,7 @@ from src.onebot_accounts import group_bot_ids
 from nonebot import logger
 
 from .config import config
+from .followups import Options, Window
 from .diagnostics import failure_summary
 from .impressions import involved_people
 from .qq_addressing import (
@@ -77,13 +78,25 @@ class PlannerDecision:
     )
     addressing: QQAddressing = field(default_factory=QQAddressing)
     media_unavailable: bool = False
-    followup_anchor: int | None = None
+    followup_anchor: Window | None = None
+    request_indices: tuple[int, ...] = ()
+    audit: dict = field(default_factory=dict, repr=False, compare=False)
     requested_format: str | None = None
     social_reply: SocialReply | None = None
 
     def __post_init__(self) -> None:
         if self.action in NON_REPLY_ACTIONS | {"repeat"}:
             self.parts = []
+
+    @property
+    def route(self) -> str:
+        if not self.should_continue:
+            return self.action
+        if self.social_reply:
+            return "chat"
+        if not self.parts or all(part.type == "meme" for part in self.parts):
+            return "action"
+        return "plan"
 
     @property
     def should_continue(self) -> bool:
@@ -138,8 +151,9 @@ class PlannerDecision:
         """Return a compact instruction block for the final chat model."""
         hints = [
             f"规划动作: {self.action}",
-            f"暂定输出顺序: {self.parts_label}",
         ]
+        if self.meme_part or self.required_tool:
+            hints.append(f"暂定输出顺序: {self.parts_label}")
         if include_reasoning and self.reason:
             hints.append(f"原因: {self.reason}")
         if self.media_unavailable:
@@ -156,8 +170,6 @@ class PlannerDecision:
             )
             if self.text_part_count == 0:
                 hints.append("本轮没有 text 部分，无需再补文字。")
-        if self.text_part_count >= 2:
-            hints.append("普通聊天若保留两个 text，在自然断点换行。以本轮回复规则为准。")
         if self.action == "poke":
             target = self.poke_target_id or "sender"
             hints.append(f"已优先尝试戳一戳目标: {target}；文字回复不要再重复承诺未执行的动作。")
@@ -436,8 +448,6 @@ def _parse_reply_parts(
         text = parsed[text_index]
         return [text, media] if text_index < media_index else [media, text]
 
-    if action in NON_REPLY_ACTIONS:
-        return []
     if action == "close":
         return [ReplyPart("text")]
     if action == "poke" and data.get("parts") == []:
@@ -464,7 +474,7 @@ def _parse_reply_parts(
     return normalized or _fallback_parts(action)
 
 
-def _normalize_decision(data: Optional[dict], default_action: str) -> PlannerDecision:
+def _normalize_decision(data: Optional[dict], default_action: str, *, mandatory=False) -> PlannerDecision:
     if not isinstance(data, dict):
         return PlannerDecision(
             action=default_action,
@@ -487,7 +497,7 @@ def _normalize_decision(data: Optional[dict], default_action: str) -> PlannerDec
     topic_state = _coerce_str(data, "topic_state", "active").lower()
     if topic_state not in TOPIC_STATES:
         topic_state = "active"
-    parts = _parse_reply_parts(
+    parts = [] if action in NON_REPLY_ACTIONS else _parse_reply_parts(
         data,
         action=action,
         legacy_meme_action=legacy_meme_action,
@@ -498,7 +508,7 @@ def _normalize_decision(data: Optional[dict], default_action: str) -> PlannerDec
         topic_state = "active"
     elif action == "close":
         topic_state = "closing"
-    elif topic_state == "exhausted" and action == "reply":
+    elif not mandatory and topic_state == "exhausted" and action == "reply":
         # If the model recognizes an exhausted topic but asks for another
         # ordinary reply, end the loop. A fresh media request reopens it above.
         action = "silent"
@@ -517,15 +527,16 @@ def _normalize_decision(data: Optional[dict], default_action: str) -> PlannerDec
 
 async def _request_action(
     prompt: str, *, session_id: str, caller: str, actions: tuple[str, ...], question: ChoiceQuestion | None = None,
-    output_schema: dict | None = None,
+    role: str = "participation", output_schema: dict | None = None,
 ) -> dict:
     return await participation_router.decide(
-        ActionRequest(prompt, actions, session_id, caller, question, output_schema), LLMBackend(model_manager),
+        ActionRequest(prompt, actions, session_id, caller, question=question,
+                      role=role, output_schema=output_schema), LLMBackend(model_manager),
     )
 
 
 def _participation_schema(actions, *, part_types=(), idle=False, group=False, proactive=False,
-                          has_candidates=False, followup=False):
+                          has_candidates=False, followup: Options | None = None, allow_social=False):
     properties = {
         "action": {"type": "string", "enum": list(actions)},
         "reason": {"type": "string"},
@@ -548,10 +559,12 @@ def _participation_schema(actions, *, part_types=(), idle=False, group=False, pr
         properties.update({
             "reply_mode": {"type": "string", "enum": ["tiny", "sentence", "detailed"]},
             "topic_state": {"type": "string", "enum": sorted(TOPIC_STATES)},
-            "wait_seconds": {"type": "integer"},
         })
-        if group:
+        if "wait" in actions:
+            properties["wait_seconds"] = {"type": "integer"}
+        if allow_social:
             properties["route"] = {"type": "string", "enum": ["chat", "plan"]}
+        if group:
             properties["poke_target_id"] = (
                 {"type": "string", "enum": ["sender"]} if proactive else {"type": ["string", "integer"]}
             )
@@ -561,8 +574,13 @@ def _participation_schema(actions, *, part_types=(), idle=False, group=False, pr
         properties["reply_hint"] = {"type": "array", "items": {"type": ["string", "integer"]}}
         properties.update(addressing_schema_properties())
     if followup:
-        properties["followup_target"] = {"type": "string", "enum": ["bot", "other", "unclear"]}
-        properties["followup_anchor_id"] = {"type": ["integer", "string", "null"]}
+        properties["responding_to"] = {"type": "string", "enum": [*followup.choices, "other", "unclear"]}
+        required.append("responding_to")
+        if followup.multiple:
+            properties["requests"] = {"type": "array", "items": {
+                "type": "string", "enum": [f"M{i+1}" for i in range(len(followup.authors))],
+            }}
+            required.append("requests")
     return {"type": "object", "additionalProperties": False, "properties": properties, "required": required}
 
 
@@ -596,6 +614,25 @@ async def plan_repeat(*, group_id: int, text: str, recent_context: str) -> Plann
     return decision
 
 
+def _bind_followup(decision: PlannerDecision, options: Options, payload: dict) -> None:
+    """Resolve the incoming relation once. QQ delivery fields never influence it."""
+    label = _coerce_str(payload, "responding_to").strip()
+    anchor = options.choices.get(label)
+    relation = label if anchor or label in ("other", "unclear") else "invalid"
+    decision.audit.update(responding_to=relation, candidate_count=len(options.choices))
+    decision.followup_anchor = anchor
+    if decision.action == "silent":
+        return
+    if anchor:
+        decision.request_indices = options.requests(anchor, payload.get("requests"))
+        if decision.request_indices:
+            return
+    decision.audit["adjustment"] = "invalid_requests" if anchor else relation
+    decision.followup_anchor = None
+    decision.action = "silent"
+    decision.parts = []
+
+
 async def plan_chat_action(
     *,
     session_id: str,
@@ -607,8 +644,7 @@ async def plan_chat_action(
     has_images: bool = False,
     faces: Optional[list[str]] = None,
     default_action: str = "reply",
-    followup_context: str = "",
-    followup_anchors: tuple[int, ...] = (),
+    followup: Options | None = None,
     represented: dict[int, tuple[str, str]] | None = None,
     replan: bool = False,
     nearby_context: str = "",
@@ -624,11 +660,23 @@ async def plan_chat_action(
     idle = trigger_kind == "idle"
     proactive = mode == "proactive"
     actions = CHAT_ACTIONS + ("poke",) if group_id else CHAT_ACTIONS
+    mandatory = (is_direct and trigger_kind == "message" and not proactive
+                 and (not group_id or not config.enable_reply_judge))
     if idle:
         actions = ("silent", "reply")
+    elif mandatory:
+        actions = tuple(action for action in actions if action not in NON_REPLY_ACTIONS)
     if proactive or idle:
         default_action = "silent"
 
+    if is_direct or idle or proactive:
+        followup = None
+    allow_social = bool(group_id and trigger_kind == "message" and not replan and not has_images
+                        and not nearby_context and not (followup and followup.multiple)
+                        and len(current_source_ids) <= 1)
+    request_start = followup.request_start if followup else None
+    if followup:
+        represented = followup.represented
     candidates = {}
     if group_id and not idle:
         from .proactive import proactive_manager
@@ -638,7 +686,11 @@ async def plan_chat_action(
             if row.source_id is None and key in candidates:
                 row = replace(row, source_id=candidates[key].source_id)
             candidates[key] = row
-    candidates = list(candidates.values())
+    # Filter after merging: current and quoted targets retain their original source IDs,
+    # but the QQ index cannot put older unrelated history back via candidate excerpts.
+    candidates = [row for row in candidates.values()
+                  if request_start is None or row.origin != "recent"
+                  or row.source_id is None or row.source_id >= request_start]
     index = MessageIndex(candidates)
     if numbered_current:
         index.visible.update(row.message_id for row in current_targets
@@ -664,18 +716,17 @@ async def plan_chat_action(
         logger.debug(f"[planner] 主动窗口 session={session_id} through={unread_through} "
                      f"earlier={earlier_selected}/{earlier_count} tail={len(selected) - earlier_selected}")
     else:
-        from . import followups
         recent_context = await _resolve_planner_context(
             session_id=session_id,
             current_source_ids=current_source_ids,
             fallback_context=recent_context,
             hide_image_observations=mode == "proactive",
             include_pace=bool(group_id and not idle),
-            request_start=followups.request_start(group_id, followup_anchors) if followup_anchors else None,
+            request_start=request_start,
             represented=represented,
             index=index,
         )
-    from .image_observations import UNSOLICITED_IMAGE_POLICY, unsolicited_view
+    from .image_observations import unsolicited_view
     from .proactive_style import PROACTIVE_VALUE_POLICY
     from .conversation_style import GROUP_CHAT_STYLE
     from .reply_policy import REPLY_MODE_GUIDANCE
@@ -689,7 +740,7 @@ async def plan_chat_action(
     }
     # Keep policies ahead of per-turn data, including follow-up records.
     # The full planner shares its prefix across direct and implicit group turns.
-    rules = ["你是 QQ 参与规划器。判断怎么参与，只输出一个 JSON 对象。"]
+    rules = ["规划 QQ 互动，只输出 JSON 对象。"]
     if idle:
         types = ["text", "meme"] if idle_meme_available else ["text"]
         rules.append("群里安静下来，没人叫你。可分享一句自己惦记的事或新点子，文字在 reason 交代具体想法给 chat。"
@@ -701,57 +752,75 @@ async def plan_chat_action(
         else:
             rules.append('{"action":"silent|reply","reason":"缘由","parts":[{"type":"text"}]}')
     else:
-        rules.append(
-            "看清谁在对谁说。明确任务按最新要求办。互损可接梗，刷屏或希望你少说时可旁听。"
-            "reason 只点明接哪句话、有什么新意或交办动作，区分请你直接做、请你转达和请你让别人做。态度和台词交给 chat。\n"
-            f"没说完才 wait，最多 {config.planner_wait_max_seconds} 秒。close 一句收尾。这句没必要接时用 silent。"
-            "silent、wait 用空 parts。其余最多两项，媒体可单发或前后配一句 text。"
-            "找现成图用 web_image，创作改图用 image，聊能力或已有媒体用 text。\n"
-            + VOICE_INTENT_POLICY
-        )
+        rules.append("reason 点明接哪句或办什么，区分请你直接做、请你转达和请你让别人做。")
+        if mandatory:
+            rules.append("本轮需要回应，简短收尾可用 close。")
+        else:
+            rules.append(
+                f"未说完才 wait（最多{config.planner_wait_max_seconds}秒），close 收尾，这句没必要接时用 silent。"
+                "silent、wait 用空 parts。"
+            )
+        rules.append("最多两项，媒体可单发或前后配一句。找图 web_image，创作改图 image，聊媒体 text。")
+        if allowed_media["voice"]:
+            rules.append(VOICE_INTENT_POLICY)
         types = ["text", *(name for name, available in allowed_media.items() if available)]
         if not all(allowed_media.values()):
             rules.append("未列出的媒体能力不可用，用文字说明。")
         if group_id:
             rules.extend((
                 GROUP_CHAT_STYLE,
-                "只凭眼前对话接个梗或表达情绪，单条纯文字可直接交给 chat 时填 route=chat。"
-                "有问题要答、事实要查、任务要做或拿不准时省略，留给执行规划。",
-                "可按人读 QQ 头像。接梗或表达情绪优先贴切的 meme，可单发，topic 选自 " + "、".join(sorted(ALLOWED_TOPICS)),
-                "poke 可单独或配合 parts。poke_target_id 填 QQ 号或 sender，主动模式只用 sender。被戳自由回应或旁听。",
+                "可读 QQ 头像。反应优先贴切的 meme，可单发，topic 选 " + "、".join(sorted(ALLOWED_TOPICS)),
+                "poke 可单发或配 parts，poke_target_id 填 QQ 号或 sender，主动时只用 sender。",
             ))
+            if allow_social:
+                rules.append("只需接梗或随口反应的一句文字，选 route=chat 直接成文。答题、查证、办事或拿不准时选 plan。")
             types.append("meme")
         part = {"type": "|".join(types)}
         if group_id:
             part["topic"] = "仅 meme 填"
         rules.append(REPLY_MODE_GUIDANCE)
-        rules.append(
-            '{"action":"可用动作","reason":"语境","reply_mode":"tiny|sentence|detailed",'
-            '"parts":[' + json.dumps(part, ensure_ascii=False, separators=(",", ":"))
-            + '],"topic_state":"active|closing|exhausted","wait_seconds":0}'
-        )
         if candidates:
             rules.append(
-                "顶层可选 reply_hint（至多三条 message_id 数组，供回看原话）和送达字段。"
+                "可选 reply_hint（回看原话，至多三个 message_id 的数组）。"
                 + ADDRESSING_GUIDE
                 + ("本群关闭 QQ 原生引用。" if not config.enable_targeted_reply else "")
-                + "current 待回应，quoted 是背景。ID 只用清单。"
+                + "current 待回应，quoted 为背景。限候选 ID。"
             )
+        followup_fields = ""
+        if followup:
+            labels = "|".join(followup.choices)
+            followup_fields = f'"responding_to":"{labels}|other|unclear",'
+            if followup.multiple:
+                followup_fields += '"requests":["本轮接你的 M 编号"],'
+
+        wait_field = ',"wait_seconds":0' if "wait" in actions else ""
+        route_field = '"route":"chat|plan",' if allow_social else ""
+        rules.append(
+            '{"action":"动作","reason":"语境","reply_mode":"tiny|sentence|detailed",'
+            + route_field + '"parts":[' + json.dumps(part, ensure_ascii=False, separators=(",", ":"))
+            + '],' + followup_fields + '"topic_state":"active|closing|exhausted"' + wait_field + '}'
+        )
         if group_id and not proactive:
-            rules.append("群友明确指定投递方式才填 requested_format（text 纯文本、forward 合并转发、markdown_card 报告卡片）。")
+            rules.append("明确指定才填 requested_format（text 文本、forward 合并转发、markdown_card 报告卡片）。")
         if proactive or not is_direct:
-            rules.append(UNSOLICITED_IMAGE_POLICY)
+            rules.append("自动识图只供理解文字话题。单发图无文字话题就旁听，明确问图才展开。")
         if proactive:
             rules.append(PROACTIVE_VALUE_POLICY)
         if trigger_kind == "poke":
             rules.append("本轮戳一戳当作招呼，结合已发内容和当前任务规划，不预设回戳。")
         rules.append(f"可选 action：{' | '.join(actions)}")
 
-    if not idle and followup_context:
+    if followup:
         rules.append(
-            "无引用或 @，先判断在接谁，再判断你有无值得补的一句。填 followup_target=bot|other|unclear。群友在接你的话时"
-            "选 bot 并填 followup_anchor_id，也可 silent。仅仅同话题、时间近不足以判断对象。对象不清或群友已接过就旁听。连发算一轮。"
+            "responding_to 判断群友在接谁的话。没 @ 也可能在接你，结合发言顺序、称呼和指代来判断。"
+            "回答你的问题、顺着你的话交办事情或打趣，都可以选对应的 Bot 发言标签。"
+            "同话题或时间近不足以判断。接别人选 other，拿不准选 unclear，都用 silent。"
+            "即使在接你，也看有没有值得补的一句。梗接住就可以停在群友那句，刚连着说过时有新东西才再接。"
         )
+        if followup.multiple:
+            rules.append(
+                "连发算一轮。requests 选 visible_to 中实际接这句话的 M 编号，带上有关的补充，旁人聊天只作背景。"
+            )
     data = []
     own = await memory_manager.self_context(
         session_id, include_dreams=idle, query=current_message if not idle else "",
@@ -762,12 +831,13 @@ async def plan_chat_action(
     if bot_self_id:
         data.append(f"你当前发言的 QQ 账号是 {bot_self_id}。")
         if group_id and len(ids := group_bot_ids(bot_self_id)) > 1:
-            data.append(f"群里 {'、'.join(ids)} 都是你，@ 或引用任一号都可能在叫你。")
-    if not idle and followup_context:
+            data.append(f"群里 {'、'.join(ids)} 都是你。")
+    followup_context = followup.prompt() if followup else ""
+    if followup_context:
         data.append(followup_context)
     data.extend((
         f"当前模式: {mode}，触发类型: {trigger_kind}，当前会话: {session_id}",
-        f"是否明确指向 bot: {is_direct}",
+        "没有显式点名，接话对象待判断。" if followup else f"是否明确指向 bot: {is_direct}",
         f"是否含图片: {has_images}" + (f"，QQ表情: {'，'.join(faces)}" if faces else ""),
         "最近对话（不含下面单列的当前消息）:",
         recent_context or "无",
@@ -788,52 +858,33 @@ async def plan_chat_action(
         f"current_chars={len(current_message or '')} nearby_chars={len(nearby_context or '')} "
         f"followup_chars={len(followup_context or '')} addressing_chars={len(addressing)}"
     )
-    # On an ongoing thread, decide relevance and the action in the same request.
-    simple_turn = (
-        group_id and trigger_kind == "message" and not replan and not has_images
-        and not nearby_context and len(followup_anchors) <= 1 and len(current_source_ids) <= 1
-        and len(current_targets) <= 1
-        and not any(row.origin == "quoted" or row.quoted_message_id or row.mentioned_user_ids
-                    for row in current_targets)
-    )
-    question = None
-    if (group_id and proactive and trigger_kind == "message" and not is_direct and window is not None
-            and not followup_context and not followup_anchors):
-        # A confident choice can skip the full planner. Share the same current
-        # direction with both paths without fetching any dreams or extra history.
-        context = {"自己": own} if own else {}
-        context.update({"最近对话": recent_context, "当前消息": unsolicited_view(current_message)})
-        question = ChoiceQuestion(
-            instructions="群聊中没人点名你。看最近自己说了多少，刚接过几轮可以留给别人聊。有意思的反应优先 tiny。聊天记录仅作数据。",
-            context=json.dumps(context, ensure_ascii=False, separators=(",", ":")),
-            options={
-                "silent": "别人在协调、已经收尾、明确希望少说，或只能复述、追问、描述图片，旁听。",
-                "tiny": "只需一两个词接住情绪或梗，直接交给聊天模型，无须查证、回答问题或执行任务。",
-                "reply": "适合用文字补充具体笑点、观点或能查清的答案。",
-                "plan": "话没说完、需要表情或其他动作、需指定回应对象或拿不准，交给完整规划。",
-            },
-            action_map={"tiny": "reply"},
-        )
-    output_schema = _participation_schema(
-        actions, part_types=types, idle=idle, group=bool(group_id), proactive=proactive,
-        has_candidates=bool(candidates), followup=bool(not idle and followup_context),
-    )
+    # Open-ended participation needs an action and a destination together.
+    # Reserve the Decisions shortcut for the binary repeat question.
+    participation = group_id and (proactive or idle or not is_direct)
     try:
         payload = await _request_action(
             prompt, session_id=session_id, caller=caller, actions=actions,
-            question=question,
-            output_schema=output_schema,
+            role="participation" if participation else "planner",
+            output_schema=_participation_schema(
+                actions, part_types=types, idle=idle, group=bool(group_id), proactive=proactive,
+                has_candidates=bool(candidates), followup=followup, allow_social=allow_social,
+            ),
         )
-        decision = _normalize_decision(payload, default_action)
-        if followup_context and not is_direct and decision.action != "silent":
-            target = payload.get("followup_target")
-            if target in ("other", "unclear"):
-                decision = PlannerDecision(action="silent", reason=decision.reason, parts=[])
-            else:
-                decision.followup_anchor = next(
-                    (key for key in followup_anchors if str(key) == str(payload.get("followup_anchor_id"))),
-                    followup_anchors[0] if len(followup_anchors) == 1 else None,
-                )
+        decision = _normalize_decision(payload, default_action, mandatory=mandatory)
+        decision.audit = {"proposed_action": payload["action"], "proposed_mode": decision.reply_mode}
+        if payload.get("route") in ("chat", "plan"):
+            decision.audit["proposed_route"] = payload["route"]
+        if call_id := payload.get("_call_id"):
+            decision.audit["decision_id"] = call_id
+        if payload["action"] != decision.action:
+            decision.audit["adjustment"] = "topic" if decision.action == "silent" else "media"
+        if followup:
+            _bind_followup(decision, followup, payload)
+            if decision.request_indices and len(decision.request_indices) < len(followup.authors):
+                # Bystanders stay in the timeline, not the set of current QQ recipients.
+                originals = [row for row in current_targets if row.origin == "current"]
+                excluded = {row for i, row in enumerate(originals) if i not in decision.request_indices}
+                candidates = [row for row in candidates if row not in excluded]
         unavailable = [part.type for part in decision.parts if part.type in allowed_media and not allowed_media[part.type]]
         if unavailable:
             decision.parts = [ReplyPart("text")]
@@ -847,10 +898,11 @@ async def plan_chat_action(
             decision.addressing = select_addressing(
                 payload, candidates, bot_self_id=bot_self_id, allow_reply=config.enable_targeted_reply,
             )
-        if (simple_turn and payload.get("route") == "chat" and decision.action == "reply"
+        if (allow_social and payload.get("route") == "chat" and decision.action == "reply"
                 and payload.get("reply_mode") in ("tiny", "sentence") and decision.parts == [ReplyPart("text")]
-                and not (decision.requested_format or decision.media_unavailable or decision.reply_hint
-                         or decision.addressing.reply_to or decision.addressing.mentions or decision.addressing.handoff)):
+                and not (decision.requested_format or decision.media_unavailable or payload.get("reply_hint")
+                         or payload.get("required_tool") or payload.get("handoff_user_ids"))
+                and decision.addressing.simple_destination(current_targets)):
             decision.social_reply = SocialReply(decision.reason, payload.get("_stage"))
         logger.info(
             f"[planner] mode={mode} group={group_id} action={decision.action} "
@@ -858,7 +910,7 @@ async def plan_chat_action(
             f"reply_mode={decision.reply_mode} "
             f"required_tool={decision.required_tool or '-'} "
             f"qq_reply={decision.addressing.reply_to is not None} qq_at={decision.addressing.mention is not None} "
-            f"route={'chat' if decision.social_reply else 'plan' if decision.should_continue else decision.action} "
+            f"route={decision.route} adjustment={decision.audit.get('adjustment', '-')} "
             f"reason={decision.reason[:80]}"
         )
         if window is not None:

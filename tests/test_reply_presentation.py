@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, patch
 import nonebot
 nonebot.init()
 
+from src.plugins.llm_chat import turn_delivery
 from src.plugins.llm_chat import chat, models
 from src.plugins.llm_chat.agent_runner import current_run
 from src.plugins.llm_chat.planner import PlannerDecision, ReplyPart
@@ -56,11 +57,10 @@ class ReplyPresentationTests(unittest.IsolatedAsyncioTestCase):
                         patch.object(chat.memory_manager, 'get_history', AsyncMock(return_value=[])),
                         patch.object(chat.memory_manager, 'get_session_model', return_value='test-model'),
                         patch.object(chat.memory_manager, 'add_message', saved),
-                        patch.object(chat, 'execute_planned_side_effect', AsyncMock()),
                         patch.object(chat, 'prepare_planned_meme', AsyncMock(return_value=None)),
                         patch.object(chat, 'build_context_messages', AsyncMock(return_value=[])),
                         patch.object(chat.model_manager, 'run_turn', AsyncMock(return_value=original)),
-                        patch.object(chat, '_finalize_immediate_tool_turn', AsyncMock(return_value=False)),
+                        patch.object(turn_delivery, 'finalize_media', AsyncMock(return_value=False)),
                         patch('src.plugins.llm_chat.followups.answered'),
                         patch('src.plugins.llm_chat.model_identity.update_group_card_for_response', AsyncMock()),
                     ):

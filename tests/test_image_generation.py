@@ -11,6 +11,7 @@ import nonebot
 
 nonebot.init()
 
+from src.plugins.llm_chat import turn_delivery
 from src.plugins.llm_chat import chat, followups, image_generation, models, tools
 from src.plugins.llm_chat.config import config, get_tool_usage_prompt
 from src.plugins.llm_chat.planner import PlannerDecision, ReplyPart
@@ -47,7 +48,7 @@ class CLIProxyAPIImageGenerationTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(tools, f"get_last_sent_{kind}", return_value=receipt), \
                      patch.object(chat.memory_manager, "add_message", AsyncMock()) as save:
                     with self.assertRaises(asyncio.CancelledError):
-                        await chat._finalize_immediate_tool_turn(
+                        await turn_delivery.finalize_media(
                             42, 99, followup_text="未发出的附言",
                             send_followup=AsyncMock(side_effect=asyncio.CancelledError),
                         )
@@ -370,7 +371,7 @@ class CLIProxyAPIImageGenerationTests(unittest.IsolatedAsyncioTestCase):
         add_message = AsyncMock()
         send_followup = AsyncMock(return_value={"message_id": 702})
         with patch.object(chat.memory_manager, "add_message", add_message):
-            finalized = await chat._finalize_immediate_tool_turn(
+            finalized = await turn_delivery.finalize_media(
                 user_id=42,
                 group_id=99,
                 followup_text="喏，这块宝石还挺亮吧。",

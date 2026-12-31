@@ -13,6 +13,7 @@ import nonebot
 
 nonebot.init()
 
+from src.plugins.llm_chat import turn_delivery
 from src.plugins.llm_chat import chat, tools, tts
 from src.plugins.llm_chat.config import config, get_tool_usage_prompt
 from src.plugins.llm_chat.providers import supports_tts
@@ -209,7 +210,7 @@ class GeminiTTSTests(unittest.IsolatedAsyncioTestCase):
         add_message = AsyncMock()
         send_followup = AsyncMock(return_value={"message_id": 702})
         with patch.object(chat.memory_manager, "add_message", add_message):
-            finalized = await chat._finalize_immediate_tool_turn(
+            finalized = await turn_delivery.finalize_media(
                 user_id=42,
                 group_id=99,
                 followup_text="只准听一遍。",

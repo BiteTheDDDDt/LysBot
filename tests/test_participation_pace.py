@@ -1,4 +1,3 @@
-import json
 import unittest
 from datetime import datetime
 from unittest.mock import AsyncMock, patch
@@ -31,11 +30,11 @@ class ParticipationPaceTests(unittest.IsolatedAsyncioTestCase):
             Message("assistant", "内部判断", is_thinking=True, timestamp="2026-12-27T13:19:58"),
             Message("user", "第一句", source_id=10), Message("user", "第二句", source_id=11),
         ]
-        with patch.object(followups, "request_start", return_value=8):
-            await planner.plan_chat_action(
-                session_id="group_7", group_id=7, current_message="第一句，第二句", current_source_ids=(10, 11),
-                is_direct=False, followup_anchors=(1,), followup_context="接上轮",
-            )
+        previous = followups.Window(1, "接上轮", request_start=8)
+        await planner.plan_chat_action(
+            session_id="group_7", group_id=7, current_message="第一句，第二句", current_source_ids=(10, 11),
+            is_direct=False, followup=followups.Options.collect([(1, (previous,)), (1, (previous,))]),
+        )
         prompt = self.ask.await_args.args[0]
         self.assertIn("本群最近 8 条（不含本批请求）里你发了 3 条，距你上次发言 13 秒", prompt)
         self.assertNotIn("此前第5条", prompt)
@@ -43,7 +42,7 @@ class ParticipationPaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prompt.count("第一句"), 1)
         self.history.assert_awaited_once()
 
-    async def test_proactive_decision_and_full_plan_share_only_contiguous_tail_pace(self):
+    async def test_proactive_judgment_uses_only_contiguous_tail_for_pace(self):
         sampled = Message("assistant", "较早采样", timestamp="2026-12-27T12:00:00")
         tail = [Message("assistant", "上次回复", timestamp="2026-12-27T13:19:25+08:00"),
                 Message("user", "上一句", timestamp="2026-12-27T13:19:50+08:00")]
@@ -55,10 +54,10 @@ class ParticipationPaceTests(unittest.IsolatedAsyncioTestCase):
                 session_id="group_7", group_id=7, current_message="当前发言", mode="proactive",
                 is_direct=False, unread_through=89, current_source_ids=(89,),
             )
-        context = json.loads(self.ask.await_args.kwargs["question"].context)
-        for text in (context["最近对话"], self.ask.await_args.args[0]):
-            self.assertIn("本群最近 2 条（不含本批请求）里你发了 1 条，距你上次发言 35 秒", text)
-            self.assertIn("较早采样", text)
+        self.assertIsNone(self.ask.await_args.kwargs.get("question"))
+        text = self.ask.await_args.args[0]
+        self.assertIn("本群最近 2 条（不含本批请求）里你发了 1 条，距你上次发言 35 秒", text)
+        self.assertIn("较早采样", text)
         self.history.assert_not_awaited()
 
     async def test_pace_is_limited_to_group_conversation(self):

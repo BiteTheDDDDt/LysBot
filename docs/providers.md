@@ -15,16 +15,17 @@ DEEPSEEK_API_KEY=replace-with-your-deepseek-key
 
 ## 文本角色怎么分配
 
-`planner` 先判断如何参与。简单的群聊反应可以直接交给 `chat` 写一句话。需要回答问题、查证或使用工具时，`planner` 再负责执行规划，`chat` 根据结果组织文字。旁听、复读或只发媒体时可以跳过最终文字生成。可用[调用点统计](ai-operations.md#模型用量与-planner-开销)分别核对这些开销。
+普通群聊先由 `participation` 判断是否加入，明确请求由 `planner` 判断。简单反应可以直达 `chat`，检索和操作由 `planner` 规划。旁听、复读或只发媒体时可以跳过最终文字生成。可用[调用点统计](ai-operations.md#模型用量与-planner-开销)分别核对各任务。
 
-| 配置 | 代码中的用途 | 选型重点 |
+| 配置 | 工作 | 选择时关注 |
 | --- | --- | --- |
-| `MODEL_GENERAL` | 必填。承担简报正文、新闻兴趣提取等通用任务，也是下列四项的默认值 | 只配此项时，兼顾工具调用、结构化输出和表达 |
-| `MODEL_PLANNER` | 判断是否接话、回应谁、是否等待。执行时多轮检索、调用工具、核对结果并选择交付方式。启用[角色做梦](configuration.md#角色做梦)后还负责回看经历和选择偏好 | 可靠的指令遵循、JSON 和标准 `tool_calls` 往返 |
-| `MODEL_CHAT` | 根据规划结果生成最终文字，也用于进度短句和冷场分享文字 | 语气、人设和表达。最终措辞阶段不调用工具 |
-| `MODEL_SUMMARY` | 压缩历史，挑选用户记忆候选，启用做梦后按群生成梦的片段 | 长上下文、人物归属、原文编号和 JSON |
-| `MODEL_IMPORTANT_INFO` | 后台从候选发言提取重要信息及来源 | 准确区分事实、偏好、约定与转述，支持短时限内的结构化提取 |
-| `MODEL_FALLBACK` | 可选的全局文本备用链，也可能接手 planner | 验证工具调用和预算，避免所有候选共用同一故障来源 |
+| `MODEL_GENERAL` | 通用首选用于博物志、新闻选题。其余候选是每个文本角色的公共备用 | 最小配置只需这一项，接手执行规划的候选要能处理多轮工具调用 |
+| `MODEL_PARTICIPATION` | 普通主动参与、无点名接话、复读和冷场互动 | 群聊语境、指代和结构化输出，适合快速低成本模型 |
+| `MODEL_PLANNER` | 明确请求、执行规划、多轮检索、工具调用、自我选择和人物印象 | 可靠的指令遵循、JSON 和标准 `tool_calls` 往返 |
+| `MODEL_CHAT` | 组织最终文字、进度、报告和日常闲聊 | 人设和表达自然，忠实传达依据 |
+| `MODEL_MEMORY` | 摘要、候选选择、长期事实抽取、做梦 | 长上下文、人物归属、原文编号和 JSON |
+
+留空的文本角色继承完整通用链。已配置的角色只追加公共备用，见[迁移与回退规则](configuration.md#候选链与自动-fallback)。
 
 master 可用 [`/model provider:model_id`](commands.md) 临时切换当前会话的聊天模型，保留原链作备用。planner 和专用模型保持原配置。重启后恢复默认模型，持久修改请编辑 `.env`。
 
@@ -49,6 +50,12 @@ master 可用 [`/model provider:model_id`](commands.md) 临时切换当前会话
 
 **自定义地址**请填写 API 前缀。OpenAI 兼容文本接口会追加 `/chat/completions`，各专用接口路径见下表。改 URL 不会改变 provider 的能力规则。直连 Anthropic 可沿用默认地址，`ANTHROPIC_BASE_URL` 接受根地址或带 `/v1` 的前缀，适配器会拼出单个 `/v1/messages` 并保留自定义路径前缀。
 
+### 直连 Anthropic
+
+`anthropic:` 使用原生 Messages 接口。参与判断和执行规划可以请求结构化 JSON，普通成文不带规划格式。兼容网关明确拒绝 `output_config` 时，适配器移除该字段重试一次。重试成功后，同一适配器会记住该限制。
+
+自动选择工具和强制指定工具是两项能力。需要指定媒体工具时，路由会跳过不支持强制调用的候选，沿原顺序继续。只配置这类模型时，请在规划链中添加支持指定工具的候选。详见 [Claude 工具选择规则](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#forcing-tool-use) 和 [结构化输出](https://platform.claude.com/docs/en/build-with-claude/structured-outputs)。`cliproxyapi:` 下的 Claude 仍走该网关的兼容协议。
+
 ### 从 CLIProxyAPI 换到 OpenAI 直连
 
 只切换正文时，设置 `OPENAI_API_KEY` 和 `MODEL_CHAT="openai:gpt-6.3-astra | cliproxyapi:gpt-6.3-astra"`。两项分别读取各自的密钥和地址，后者仅在回退时接手。群名片显示实际生成正文的渠道，不跟随 planner 或搜索模型。要让未单配的文本角色也走直连，请改 `MODEL_GENERAL`，并检查已有的角色覆盖项。
@@ -59,15 +66,9 @@ master 可用 [`/model provider:model_id`](commands.md) 临时切换当前会话
 
 ### 可选的参与判断
 
-留空时只用普通 `MODEL_PLANNER`（未指定时继承 `MODEL_GENERAL`）。如要使用 [OpenAI Decisions API](https://developers.openai.com/api/docs/guides/decisions)，另配 `OPENAI_API_KEY` 和 `PLANNER_DECISION_MODEL=openai:gpt-6-luna`。这不是一个工具模型或候选链；只接受单个模型，沿用 `OPENAI_BASE_URL`，该地址须支持 `POST /decisions`。更改后重建 bot 容器。移除这一项即可完全停用，不必修改任何角色。
+如需 [OpenAI Decisions API](https://developers.openai.com/api/docs/guides/decisions)，设置 `OPENAI_API_KEY` 和 `PLANNER_DECISION_MODEL=openai:gpt-6-luna`。仅接受单个模型，沿用 `OPENAI_BASE_URL`，该地址须支持 `POST /decisions`。更改后重建 bot 容器。
 
-启用后，主动判断会把近期群聊和当前消息发给分类接口。开启角色做梦时还可能带上当前的简短意愿。复读只传附近对话与复读原文。私聊、点名、隐式接话、冷场、戳一戳和等待后重判仍走普通规划。
-
-- 主动窗口可选旁听、纯反应、文字接话或交给完整规划。纯反应（`tiny`）可以直接交 Chat，文字接话（`reply`）保留执行规划和检索。需要等待、指定对象或其他动作时交给完整规划。复读只在已有队形里判断群友的意图，玩梗时跟读，办事时旁听。
-- 群友没点名但可能在接话时，参与规划在同一次请求中结合上文和 Bot 已送达的回复，判断是否相关及如何回应。
-- 主动参与和复读的置信度门槛为 0.50。该值来自分类接口的 confidence 字段，不能当作正确率。日志 `[participation]` 的 `route=decision` 表示省去了一次完整参与判断。
-- 低置信度、拒答、请求失败或缺少凭据都走原规划链。单次预判不重试，上限取 3 秒、`PLANNER_TOTAL_TIMEOUT` 的 20% 和 `LLM_REQUEST_TIMEOUT` 中最短者，含回退的总预算仍受 `PLANNER_TOTAL_TIMEOUT` 限制。失败时暂时跳过此分类接口，普通对话不受冷却影响。
-- `doctor` 检查本地设置，不验证服务权限。分类请求按 `planner` 记账，调用来源为 `planner:proactive:decision` 或 `planner:repeat:decision`。转交普通 LLM 时会另有一笔普通 planner 用量。
+只有复读这个二选一任务会先试 Decisions，输入为附近对话和复读原文。拿不准、失败或未配置时直接使用 `participation`。普通主动判断一次完成，不经过预分类。预判按 `participation` 记账，调用来源为 `planner:repeat:decision`。转交参与模型时另记一笔。`doctor` 只检查本地设置。
 
 ## 专用能力究竟能填什么
 

@@ -87,6 +87,21 @@ class QQAddressing:
     def is_bot_user(self, user_id: int) -> bool:
         return str(user_id) in group_bot_ids(self.bot_self_id)
 
+    def simple_destination(self, targets: tuple[MessageTarget, ...]) -> bool:
+        """An @ to either bot or a native reply to the current speaker adds no new audience."""
+        if self.mentions or self.handoff:
+            return False
+        speakers = [row for row in targets if row.origin != "mentioned" or not self.is_bot_user(row.user_id)]
+        if not speakers:
+            return self.reply_to is None and not self.audience
+        if len(speakers) != 1 or speakers[0].origin != "current":
+            return False
+        row = speakers[0]
+        return (row.quoted_message_id is None and row.quoted_user_id is None
+                and all(self.is_bot_user(uid) for uid in row.mentioned_user_ids)
+                and self.reply_to in (None, row.message_id)
+                and self.audience in ((), (row.user_id,)))
+
     @property
     def mentions(self) -> tuple[int, ...]:
         return ((self.mention,) if self.mention is not None else ()) + self.additional_mentions

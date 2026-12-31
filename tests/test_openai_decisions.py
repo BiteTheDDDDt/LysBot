@@ -62,7 +62,7 @@ class OpenAIDecisionsTests(unittest.IsolatedAsyncioTestCase):
             }],
         })
         self.start.assert_called_once_with(
-            role="planner", model=SPEC, messages=[], caller="chat:route:decision", session_id="group-test",
+            role="participation", model=SPEC, messages=[], caller="chat:route:decision", session_id="group-test",
         )
         self.finish.assert_called_once()
         self.assertEqual(self.finish.call_args.kwargs["usage"], {

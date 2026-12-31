@@ -8,8 +8,7 @@ TEST_MODEL_ENV = {
     "MODEL_IMAGE_GEN": "cliproxyapi:gpt-image-test",
     "MODEL_CHAT": "openai:test-chat",
     "MODEL_PLANNER": "openai:test-planner",
-    "MODEL_SUMMARY": "openai:test-summary",
-    "MODEL_IMPORTANT_INFO": "openai:test-important-info",
-    "MODEL_GENERAL": "cliproxyapi:test-general",
-    "MODEL_FALLBACK": "openai:test-fallback",
+    "MODEL_PARTICIPATION": "openai:test-participation",
+    "MODEL_MEMORY": "openai:test-memory",
+    "MODEL_GENERAL": "cliproxyapi:test-general | openai:test-fallback",
 }

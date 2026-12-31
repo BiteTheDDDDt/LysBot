@@ -47,11 +47,25 @@ class DecisionTrace:
         if decision is None:
             self.data.update(delivery="failed", reason="参与规划失败")
             return
-        self.data.update(action=decision.action, reason=decision.reason[:240],
+        self.data.update(decision.audit)
+        anchor = decision.followup_anchor
+        if anchor is not None and anchor.answer_source_id is not None:
+            self.data["responding_to_source_id"] = anchor.answer_source_id
+        self.data.update(action=decision.action, reason=decision.reason[:240], route=decision.route,
                          parts=[part.type for part in decision.parts],
                          delivery="not_sent" if decision.should_continue else "silent")
         if decision.action == "wait":
             self.finish("waiting")
+
+    @property
+    def delivered(self):
+        return self.data["delivery"] in {"sent", "partial"}
+
+    def execution(self, policy, run):
+        self.finish("not_sent", run_id=getattr(run, "id", None))
+        if run is not None:
+            self.data.update(final_mode=policy.mode, final_format=policy.reply_format,
+                             route="chat" if policy.social_reply else "plan")
 
     def finish(self, delivery, *, run_id=None, message_ids=(), sent_parts=()):
         # A failed follow-up or bookkeeping step cannot undo an earlier send.

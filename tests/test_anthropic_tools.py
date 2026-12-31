@@ -10,6 +10,9 @@ import nonebot
 nonebot.init()
 
 from src.plugins.llm_chat import identity_guard, model_adapters, models, participation, planner, providers, tools
+from src.plugins.llm_chat import anthropic_compat as anthropic, followups, turn_delivery
+from src.plugins.llm_chat.followups import Options, Window
+from src.plugins.llm_chat.interaction import DecisionTrace
 from src.plugins.llm_chat.agent_runner import AgentRunner, current_run
 from src.plugins.llm_chat.openai_compat import chat_wire_message
 from src.plugins.llm_chat.providers import model_supports_forced_tools
@@ -44,10 +47,12 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
         adapter = self.adapter()
         _, _, formatted, _, _ = adapter.prepare_request([
             models.Message("user", "hello", name="Alice"),
+            models.Message("user", "【发言人：Bob】\nhello", name="Alice"),
             models.Message("user", "【发言人：小明】\n你好", name="小明"),
         ])
-        self.assertEqual(adapter._anthropic_messages(formatted, "", []), [
+        self.assertEqual(anthropic.wire_messages(formatted, "", []), [
             {"role": "user", "content": [{"type": "text", "text": "【发言人：Alice】\nhello"}]},
+            {"role": "user", "content": [{"type": "text", "text": "【发言人：Alice】\n【发言人：Bob】\nhello"}]},
             {"role": "user", "content": [{"type": "text", "text": "【发言人：小明】\n你好"}]},
         ])
 
@@ -248,28 +253,38 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
             await adapter._create_completion(None, kwargs)
         self.assertEqual(len(requests), 2)
         self.assertNotIn("output_config", requests[-1])
+        self.assertFalse(adapter._output_config_unsupported)
 
     async def test_participation_plans_send_schemas_for_repeat_idle_group_and_private(self):
         manager = models.ModelManager()
         adapter = self.adapter("claude-sonnet-5-5")
         spec = adapter.model_name
         candidate = MessageTarget(91, 12345, "接着问", origin="current")
+        anchor = Window(float("inf"), "上轮")
+        followup = Options.collect([(12345, (anchor,))])
+        newer = Window(float("inf"), "本轮", answer_source_id=88, thread=anchor.thread)
+        batch = Options.collect([(23456, (anchor,)), (12345, (newer,))])
         cases = (
             ("repeat", {}, {"action": "repeat", "reason": "接梗"}, {"action", "reason"}),
             ("idle", {"trigger_kind": "idle", "idle_meme_available": False},
              {"action": "reply", "reason": "想分享", "parts": [{"type": "text"}]},
              {"action", "reason", "parts"}),
-            ("followup", {"is_direct": False, "followup_context": "上轮", "followup_anchors": (17,),
+            ("followup", {"is_direct": False, "followup": followup,
                           "current_targets": (candidate,)},
              {"action": "reply", "reason": "正在追问", "parts": [{"type": "text"}],
               "reply_hint": [91], "audience_user_ids": [12345], "requested_format": "forward",
-              "followup_target": "bot", "followup_anchor_id": "17"},
+              "responding_to": "bot"},
              {"action", "reason", "parts", "reply_mode", "topic_state", "wait_seconds", "route",
               "poke_target_id", "requested_format", "reply_hint", "reply_to_message_id",
-              "audience_user_ids", "mention_user_ids", "handoff_user_ids", "followup_target", "followup_anchor_id"}),
+              "audience_user_ids", "mention_user_ids", "handoff_user_ids", "responding_to"}),
+            ("batch", {"is_direct": False, "followup": batch},
+             {"action": "reply", "reason": "第二人追问了新回复", "parts": [{"type": "text"}],
+              "responding_to": "B1", "requests": ["M2"]},
+             {"action", "reason", "parts", "reply_mode", "topic_state", "wait_seconds", "poke_target_id",
+              "requested_format", "responding_to", "requests"}),
             ("private", {"group_id": 0, "session_id": "user_1"},
              {"action": "reply", "reason": "回答", "parts": [{"type": "text"}]},
-             {"action", "reason", "parts", "reply_mode", "topic_state", "wait_seconds"}),
+             {"action", "reason", "parts", "reply_mode", "topic_state"}),
             ("proactive", {"mode": "proactive", "is_direct": False},
              {"action": "silent", "reason": "旁听", "parts": []},
              {"action", "reason", "parts", "reply_mode", "topic_state", "wait_seconds", "route", "poke_target_id"}),
@@ -305,18 +320,58 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
                     schema = payload["output_config"]["format"]["schema"]
                     self.assertEqual(set(schema["properties"]), fields)
                     actions = {
-                        "repeat": ("repeat", "silent"), "idle": ("silent", "reply"), "private": planner.CHAT_ACTIONS,
+                        "repeat": ("repeat", "silent"), "idle": ("silent", "reply"), "private": ("reply", "close"),
                     }.get(kind, (*planner.CHAT_ACTIONS, "poke"))
                     self.assertEqual(schema["properties"]["action"]["enum"], list(actions))
                     if kind == "idle":
                         self.assertEqual(schema["properties"]["parts"]["items"]["properties"]["type"]["enum"], ["text"])
                     if kind == "followup":
-                        self.assertEqual(decision.followup_anchor, 17)
+                        self.assertIn("responding_to", schema["required"])
+                        self.assertEqual(schema["properties"]["responding_to"]["enum"], ["bot", "other", "unclear"])
+                        self.assertIs(decision.followup_anchor, anchor)
                         self.assertEqual(decision.reply_hint, (candidate,))
                         self.assertEqual(decision.addressing.audience, (12345,))
                         self.assertEqual(decision.requested_format, "forward")
+                    if kind == "batch":
+                        self.assertTrue({"responding_to", "requests"} <= set(schema["required"]))
+                        self.assertEqual(schema["properties"]["responding_to"]["enum"],
+                                         ["B1", "B2", "other", "unclear"])
+                        self.assertEqual(schema["properties"]["requests"]["items"]["enum"], ["M1", "M2"])
+                        self.assertIs(decision.followup_anchor, newer)
+                        self.assertEqual(decision.request_indices, (1,))
+                        self.assertEqual(decision.route, "plan")
                     if kind == "proactive":
                         self.assertEqual(schema["properties"]["poke_target_id"]["enum"], ["sender"])
+
+    async def test_native_followup_decline_never_forces_media_or_renders_text(self):
+        manager = models.ModelManager()
+        adapter = self.adapter()
+        bodies = []
+
+        def endpoint(request):
+            bodies.append(json.loads(request.content))
+            return self.text_response({
+                "response_mode": "social", "content": "", "verify_group_identity": False,
+                "should_reply": False, "answer_draft": "", "reply_requirements": [],
+                "reply_mode": "sentence", "text_parts": 0,
+            })
+
+        with (
+            self.anthropic_transport(endpoint),
+            patch.object(manager, "_resolve_candidates", return_value=(adapter.model_name, [adapter.model_name])),
+            patch.object(manager, "get_or_build_adapter", return_value=adapter),
+            patch.object(planner.memory_manager, "self_context", AsyncMock(return_value="")),
+            patch.object(tools, "execute_tool", AsyncMock()) as execute,
+        ):
+            answer = await manager.run_turn(
+                [models.Message("user", "说给其他人听的")], session_id="group_7", required_tool="send_voice",
+                reply_policy=ReplyPolicy(implicit_followup=True),
+            )
+        self.assertEqual(answer, "")
+        self.assertFalse(answer.agent_run.should_reply)
+        self.assertEqual(len(bodies), 1)
+        self.assertIn("should_reply", bodies[0]["output_config"]["format"]["schema"]["required"])
+        execute.assert_not_awaited()
 
     async def test_proactive_execution_keeps_schema_after_tools_and_renders_an_approved_reply(self):
         manager = models.ModelManager()
@@ -381,6 +436,62 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
                 result_ids = [block["tool_use_id"] for message in final["messages"] for block in message["content"]
                               if block["type"] == "tool_result"]
                 self.assertEqual(result_ids, ["toolu_1", "toolu_2"])
+
+    async def test_native_chat_fallback_records_the_actual_producer_and_one_receipt(self):
+        manager = models.ModelManager()
+        adapter = self.adapter()
+        primary = adapter.model_name
+        backup = "openai:test"
+        renderer = SimpleNamespace(chat=AsyncMock(return_value="去北门"))
+        plan = {
+            "response_mode": "social", "verify_group_identity": False, "content": "改去北门",
+            "should_reply": True, "reply_requirements": [], "reply_mode": "sentence",
+            "reply_format": "text", "text_parts": 1, "answer_draft": "",
+        }
+        attempts = []
+
+        def endpoint(request):
+            payload = json.loads(request.content)
+            attempts.append(payload)
+            if "tools" in payload:
+                return self.text_response(plan)
+            return httpx.Response(400, json={"error": "unsupported model"})
+
+        policy = ReplyPolicy(implicit_followup=True)
+        trace = DecisionTrace("group_7", (6,), mode="followup")
+        with (
+            self.anthropic_transport(endpoint),
+            patch.dict(followups.windows, {}, clear=True),
+            patch.object(manager, "_resolve_candidates", return_value=(primary, [primary, backup])),
+            patch.object(manager, "get_or_build_adapter", side_effect=lambda spec: adapter if spec == primary else renderer),
+            patch.object(planner.memory_manager, "self_context", AsyncMock(return_value="")),
+            patch.object(turn_delivery.memory_manager, "add_message", AsyncMock(return_value=SimpleNamespace(source_id=7))) as save,
+            patch("src.plugins.llm_chat.agent_runner.deliver_reply", AsyncMock(return_value={"message_id": 901})) as send,
+        ):
+            anchor = followups.answered(7, "东门太远了", message_ids=(81,))
+            anchor.answer_source_id = 5
+            decision = planner.PlannerDecision(action="reply", followup_anchor=anchor)
+            trace.plan(decision)
+            result = await manager.run_turn(
+                [models.Message("user", "那去哪")], session_id="group_7", reply_policy=policy,
+            )
+            self.assertEqual(result.model_spec, backup)
+            self.assertEqual(result.fallback_attempt, 1)
+            delivered = await turn_delivery.finish_response_turn(
+                SimpleNamespace(), None, 8, 7, response=result, reply_policy=policy,
+                planner_decision=decision, planned_meme=None, trace=trace, previous=anchor,
+            )
+            self.assertTrue(delivered)
+            self.assertEqual(followups.quoted_anchor(7, 901).answer_source_id, 7)
+        first, second = attempts
+        self.assertIn("output_config", first)
+        self.assertNotIn("output_config", second)
+        renderer.chat.assert_awaited_once()
+        send.assert_awaited_once()
+        save.assert_awaited_once()
+        self.assertEqual(save.await_args.kwargs["model_spec"], backup)
+        self.assertEqual(save.await_args.kwargs["interaction"]["message_ids"], [901])
+        self.assertEqual(trace.data["responding_to_source_id"], 5)
 
     async def test_structured_execution_suspends_schema_only_for_the_named_tool_step(self):
         manager = models.ModelManager()
@@ -517,9 +628,9 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(enabled)
         self.assertTrue(selected)
         self.assertEqual(kwargs["tools"][0]["function"]["name"], selected[0]["function"]["name"])
-        self.assertEqual(adapter._anthropic_tool_choice("auto"), {"type": "auto"})
-        self.assertEqual(adapter._anthropic_tool_choice("required"), {"type": "any"})
-        self.assertEqual(adapter._anthropic_tool_choice({"type": "tool", "name": "search_web"}),
+        self.assertEqual(anthropic.tool_choice("auto"), {"type": "auto"})
+        self.assertEqual(anthropic.tool_choice("required"), {"type": "any"})
+        self.assertEqual(anthropic.tool_choice({"type": "tool", "name": "search_web"}),
                          {"type": "tool", "name": "search_web"})
         for choice in ("required", {"type": "any"}, {"type": "tool", "name": "search_web"}):
             with self.subTest(choice=choice), self.assertRaises(RuntimeError):
@@ -542,7 +653,7 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
             tools_enabled=True,
         )
         self.assertEqual(kwargs["tool_choice"], {"type": "auto", "disable_parallel_tool_use": True})
-        self.assertEqual(adapter._anthropic_tool_choice({"type": "none", "disable_parallel_tool_use": True}),
+        self.assertEqual(anthropic.tool_choice({"type": "none", "disable_parallel_tool_use": True}),
                          {"type": "none"})
         with self.assertRaises(RuntimeError):
             adapter.prepare_request([models.Message("user", "go")],
@@ -559,13 +670,13 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
         ]
         messages = [models.Message("system", "sys"), models.Message("user", "question")]
         _, kwargs, formatted, _, _ = adapter.prepare_request(messages, tools_enabled=True)
-        prior = adapter._anthropic_messages(formatted, kwargs["system"], kwargs["tools"])
-        prefix = adapter._prefix_digest(kwargs["system"], prior, kwargs["tools"])
+        prior = anthropic.wire_messages(formatted, kwargs["system"], kwargs["tools"])
+        prefix = anthropic.prefix_digest(kwargs["system"], prior, kwargs["tools"])
         assistant = {"role": "assistant", "content": "part one\npart two",
                      "tool_calls": [{"id": "toolu_1", "type": "function",
                                      "function": {"name": "search_web", "arguments": '{"query":"q"}'}}],
                      "_anthropic_content": blocks, "_anthropic_prefix": prefix}
-        wire = adapter._anthropic_messages([*formatted, assistant,
+        wire = anthropic.wire_messages([*formatted, assistant,
                 {"role": "tool", "tool_call_id": "toolu_1", "name": "search_web", "content": "result"}],
                 kwargs["system"], kwargs["tools"])
         self.assertEqual(wire[1]["content"], blocks)
@@ -574,7 +685,6 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wire[2]["content"][0]["content"], "result")
 
     def test_tool_results_are_never_appended_to_an_ordinary_user_message(self):
-        adapter = self.adapter()
         messages = [
             {"role": "user", "content": "original request"},
             {"role": "assistant", "content": None, "tool_calls": [
@@ -584,13 +694,13 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
             {"role": "tool", "tool_call_id": "toolu_1", "content": "first result"},
             {"role": "tool", "tool_call_id": "toolu_2", "content": "second result"},
         ]
-        wire = adapter._anthropic_messages(messages, "", [])
+        wire = anthropic.wire_messages(messages, "", [])
         self.assertEqual(wire[0], {"role": "user", "content": [{"type": "text", "text": "original request"}]})
         self.assertEqual(wire[1]["role"], "assistant")
         self.assertEqual([block["id"] for block in wire[1]["content"]], ["toolu_1", "toolu_2"])
         self.assertEqual(wire[2]["role"], "user")
         self.assertEqual([block["tool_use_id"] for block in wire[2]["content"]], ["toolu_1", "toolu_2"])
-        malformed = adapter._anthropic_messages([
+        malformed = anthropic.wire_messages([
             {"role": "user", "content": "ordinary"},
             {"role": "tool", "tool_call_id": "toolu_orphan", "content": "result"},
         ], "", [])
@@ -598,14 +708,13 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(malformed[1]["content"][0]["tool_use_id"], "toolu_orphan")
 
     def test_changed_prefix_strips_only_thinking_blocks(self):
-        adapter = self.adapter()
         blocks = [{"type": "thinking", "thinking": "old", "signature": "sig"},
                   {"type": "redacted_thinking", "data": "opaque"},
                   {"type": "text", "text": "kept"},
                   {"type": "tool_use", "id": "t1", "name": "search_web", "input": {}}]
         assistant = {"role": "assistant", "content": "kept", "tool_calls": [],
                      "_anthropic_content": blocks, "_anthropic_prefix": "stale"}
-        wire = adapter._anthropic_messages([assistant], "changed system", [])
+        wire = anthropic.wire_messages([assistant], "changed system", [])
         self.assertEqual([block["type"] for block in wire[0]["content"]], ["text", "tool_use"])
 
     def test_openai_and_anthropic_tool_history_fallback_serialization(self):
@@ -621,8 +730,7 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("_anthropic_content", openai_wire)
         self.assertNotIn("_anthropic_prefix", openai_wire)
         self.assertNotIn("_provider_private", openai_wire)
-        adapter = self.adapter()
-        anthropic_wire = adapter._anthropic_messages([
+        anthropic_wire = anthropic.wire_messages([
             assistant, {"role": "tool", "tool_call_id": "call_1", "name": "search_web", "content": "result"},
         ], "", [])
         self.assertEqual(anthropic_wire[0]["content"][0]["type"], "text")
@@ -631,7 +739,7 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(anthropic_wire[1]["content"][0]["tool_use_id"], "call_1")
         for arguments in ("not-json", "[]", "null"):
             with self.subTest(arguments=arguments), self.assertRaises(RuntimeError):
-                adapter._anthropic_messages([{
+                anthropic.wire_messages([{
                     "role": "assistant", "content": None, "tool_calls": [{
                         "id": "call_bad", "function": {"name": "search_web", "arguments": arguments},
                     }],
@@ -1056,6 +1164,7 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
         valid_tool = {"type": "tool_use", "id": "toolu_partial", "name": "search_web",
                       "input": {"query": "q"}}
         invalid_responses = [
+            {"content": [{"type": "text", "text": "partial"}], "stop_reason": "tool_use"},
             {"content": [valid_tool], "stop_reason": "end_turn"},
             {"content": [valid_tool, dict(valid_tool)], "stop_reason": "tool_use"},
             *({"content": [{**valid_tool, "input": value}], "stop_reason": "tool_use"}

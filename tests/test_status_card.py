@@ -11,7 +11,7 @@ from PIL import Image
 
 nonebot.init()
 
-from src.plugins.llm_chat import models, status, status_card, web_search
+from src.plugins.llm_chat import models, participation, status, status_card, web_search
 from src.plugins.llm_chat.card_text import graphemes, text_width
 from src.plugins.llm_chat.status_card import _route_symbol, render_status_card
 
@@ -78,7 +78,7 @@ class StatusCardTests(unittest.TestCase):
         self.assertEqual(routes["识图"]["states"], ["idle"])
 
     def test_shared_slots_are_relative_to_each_role_and_skip_tools(self):
-        os.environ["MODEL_FALLBACK"] = "openai:a | openai:b"
+        os.environ["MODEL_GENERAL"] = "openai:general | openai:a | openai:b"
         data = status.model_routes([
             ("chat", "openai:a", 1, True, "2026-01-01T10:06:00"),
             ("vision", "openai:b", 2, True, "2026-01-01T10:05:00"),
@@ -94,9 +94,53 @@ class StatusCardTests(unittest.TestCase):
         self.assertEqual(rows["识图"]["local"], len(rows["识图"]["states"]))
         self.assertEqual(rows["聊天"]["states"], ["idle", "ok", "ok", "error"])
 
+    def test_unavailable_shared_candidates_dont_shift_global_slots(self):
+        os.environ["MODEL_GENERAL"] = "openai:g | nvidia:missing | openai:b"
+        with patch.object(models, "provider_configured", side_effect=lambda provider: provider != "nvidia"):
+            data = status.model_routes([("memory", "openai:b", 1, True, "2026-01-01T10:00:00")])
+        self.assertEqual(data["fallback"], [{"spec": "openai:b", "state": "ok"}])
+        self.assertEqual(next(r for r in data["routes"] if r["label"] == "记忆")["local"], 1)
+
+    def test_legacy_memory_and_general_events_use_current_route_names(self):
+        routes = {r["label"]: r for r in status.model_routes([
+            ("summary", "openai:test-memory", 0, False, "2026-01-01T10:03:00"),
+            ("important_info", "openai:test-memory", 0, True, "2026-01-01T10:02:00"),
+            ("news_interest", "cliproxyapi:test-general", 0, True, "2026-01-01T10:01:00"),
+        ])["routes"]}
+        self.assertEqual(routes["记忆"]["states"], ["error", "idle"])
+        self.assertEqual(routes["记忆"]["success"]["at"], "2026-01-01T10:02:00")
+        self.assertEqual(routes["通用"]["states"], ["ok", "idle"])
+        self.assertNotIn("摘要", routes)
+        self.assertNotIn("预判", routes)
+
+    def test_decisions_and_regular_participation_have_independent_outcomes(self):
+        spec = "openai:test-participation"
+        with (
+            patch.multiple(participation.config, planner_decision_model=spec, openai_api_key="fake-key"),
+            patch.object(participation.participation_router, "_paused_until", {}) as paused,
+        ):
+            data = status.model_routes([
+                ("decision", spec, 0, False, "2026-01-01T10:03:00"),
+                ("participation", spec, 0, True, "2026-01-01T10:02:00"),
+            ])
+            routes = {r["label"]: r for r in data["routes"]}
+            self.assertEqual(routes["预判"]["states"], ["error"])
+            self.assertEqual(routes["参与"]["states"], ["ok", "idle"])
+            self.assertEqual(routes["预判"]["local"], 1)
+            paused[spec] = time.monotonic() + 60
+            routes = {r["label"]: r for r in status.model_routes([])["routes"]}
+            self.assertEqual(routes["预判"]["states"], ["paused"])
+            self.assertEqual(routes["参与"]["states"], ["idle", "idle"])
+
+    def test_last_reply_labels_reflect_the_actual_stage_and_support_historical_paths(self):
+        self.assertEqual(status_card._stage_name({"role": "participation"}, 0), "参与")
+        self.assertEqual(status_card._stage_name({"role": "participation", "decision": True}, 0), "预判")
+        self.assertEqual(status_card._stage_name({}, 0), "规划")
+        self.assertEqual(status_card._stage_name({}, 1), "聊天")
+
     def test_single_page_with_no_activity_and_with_long_routes(self):
         now = datetime.now().astimezone()
-        os.environ.pop("MODEL_FALLBACK")
+        os.environ["MODEL_GENERAL"] = "openai:primary"
         data = dict(now=now, group=False, available=True, override=None, path=None,
                     accounts=[{"suffix": "1234", "status": "online", "serving": True, "muted": False, "member": None}],
                     **status.model_routes([]))

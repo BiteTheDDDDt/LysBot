@@ -21,6 +21,21 @@ def exchange(name, key, payload):
 
 
 class ResearchContextTests(unittest.TestCase):
+    def test_old_repeated_history_keeps_source_and_changed_evidence(self):
+        repeated = {"id": "h:0:messages:7", "excerpt": "完整记录" * 120}
+        before = {"id": "h:0:messages:8", "excerpt": "旧计划"}
+        after = dict(before, excerpt="已作废")
+        first = exchange("recall_history", "a", {"status": "ok", "items": [repeated, before]})
+        latest = exchange("recall_history", "b", {"status": "ok", "items": [repeated, after]})
+        prior_size = measure(first + latest)
+        messages = first + latest
+        bound_research(messages, {}, measure=measure, budget=40000)
+        old = json.loads(messages[1]["content"])["items"]
+        self.assertEqual(old, [{"id": repeated["id"], "repeated_in_latest": True}, before])
+        self.assertEqual(messages[2:], latest)
+        self.assertLess(measure(messages), prior_size)
+        self.assertIn(repeated["excerpt"], first[1]["content"])
+
     def test_sql_excerpt_reuses_only_an_exact_row_with_its_own_id(self):
         items = [{"id": "h:0:messages:1", "excerpt": "同文"}, {"id": "h:0:messages:2", "excerpt": "同文"}]
         rows = [["h:0:messages:2", "同文补充"], ["h:0:messages:1", "同文"]]

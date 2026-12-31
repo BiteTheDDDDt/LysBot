@@ -11,6 +11,7 @@ import time
 from src.onebot_accounts import group_mute_context
 
 from .models import Message, model_manager
+from .model_types import FACT_EXTRACTION
 from .memory_queries import MemoryQueries
 from .memory_selection import parse_summary_selection, select_summary_batch, visible_messages
 from .memory_facts import fact_prompt, parse_facts, previous_facts, source_provenance, verified_sources
@@ -625,7 +626,7 @@ class MemoryManager:
                     summaries, candidates = [], {}
                     for conversation in selection.conversations:
                         result = await model_manager.chat(
-                            [Message(role="user", content=prompt + conversation)], role="summary",
+                            [Message(role="user", content=prompt + conversation)], role="memory",
                             caller="memory:incremental_summary", session_id=session_id,
                         )
                         summary, selected = parse_summary_selection(str(result).strip(), batch)
@@ -723,8 +724,8 @@ class MemoryManager:
         extract_prompt = fact_prompt(messages, user_id, self._get_messages_time_range(messages), participant_ids, previous)
         result = await model_manager.chat(
             [Message(role="user", content=extract_prompt)],
-            role="important_info",
-            caller="memory:important_info_background",
+            role="memory",
+            caller=FACT_EXTRACTION,
             session_id=session_id,
             allow_fallback=True,
         )

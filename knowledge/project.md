@@ -31,7 +31,7 @@ LysBot 的公开仓库在 GitHub 账号 BiteTheDDDDt 下。项目贡献者、当
 | 群聊聚合、补充消息、等待重规划 | chat.py 的 handle_merged_chat、_GroupWait、_reply_to_messages |
 | 主动发言与冷却、接话、复读、冷场分享 | proactive.py、followups.py、repeat.py、idle_memes.py |
 | 参与判断、执行规划、模型回退 | planner.py 的 plan_chat_action、model_turn.py、agent_runner.py、roles.py、models.py |
-| 引用、提及、消息投递与回执 | qq_addressing.py、turns.py、interaction.py |
+| 引用、提及、消息投递与回执 | qq_addressing.py、turns.py、turn_delivery.py、interaction.py |
 | 今日人品 jrrp 计分和评语、调查真相 dczx | daily_luck.py 的 daily_luck_score、commands.py、tools.py |
 | 记忆提取、摘要、纠正、向量检索和 SQL | memory_facts.py、memory_selection.py、memory_changes.py、memory_index.py、retrieval.py、history_sql.py |
 | 联网、社区、知识库与源码查询 | search_tools.py、web_search.py、community.py、knowledge.py |

@@ -9,16 +9,19 @@ from nonebot import logger
 from src.onebot_accounts import status_accounts
 
 from . import usage_db
+from .config import config
 from .conversation import session_key
 from .memory import memory_manager
 from .models import model_manager
-from .roles import GENERAL_ROLES, SPECIAL_TOOL_ROLES, resolve_role, role_available
+from .providers import planner_decision_spec
+from .roles import SPECIAL_TOOL_ROLES, resolve_role, role_available, shared_fallback
 
 ROLE_NAMES = {
-    "chat": "聊天", "planner": "规划", "vision": "识图", "search": "搜索",
-    "image_gen": "生图", "tts": "语音", "summary": "摘要", "important_info": "记忆",
-    "general": "通用",
+    "chat": "聊天", "planner": "规划", "participation": "参与", "decision": "预判",
+    "memory": "记忆", "general": "通用", "vision": "识图", "search": "搜索",
+    "image_gen": "生图", "tts": "语音",
 }
+LEGACY_ROLES = {"summary": "memory", "important_info": "memory", "briefing": "general", "news_interest": "general"}
 
 
 async def last_reply_path(session_id, since):
@@ -41,16 +44,24 @@ async def last_reply_path(session_id, since):
 
 def model_routes(calls):
     """Latest outcome at each position, not a reconstruction of a single request."""
+    from .participation import participation_router
     from .web_search import _search_pause_until
 
     now = time.monotonic()
-    _, shared = model_manager._resolve_candidates(role="fallback")
+    shared = model_manager._available_candidates(shared_fallback())
     fallback = [{"spec": spec, "state": "idle"} for spec in shared]
     routes = {}
     for role, label in ROLE_NAMES.items():
-        if not role_available(role):
+        # The Decisions endpoint has its own availability and cooldown even if
+        # the same model also handles regular participation.
+        if role == "decision":
+            shortcut = planner_decision_spec(config.planner_decision_model, config.openai_api_key)
+            if not shortcut:
+                continue
+            candidates = [shortcut]
+        elif not role_available(role):
             continue
-        if role == "search":
+        elif role == "search":
             # Native web search numbers its original chain before checking providers.
             primary, rest = resolve_role(role)
             candidates = [primary, *rest]
@@ -59,19 +70,21 @@ def model_routes(calls):
         states = []
         for spec in candidates:
             until = 0
-            if role == "search":
+            if role == "decision":
+                until = participation_router._paused_until.get(spec, 0)
+            elif role == "search":
                 until = _search_pause_until.get(spec.partition(":")[0], 0)
             elif role not in SPECIAL_TOOL_ROLES:
                 until = model_manager._model_cooldowns.get(spec, (0,))[0]
             states.append("paused" if until > now else "idle")
-        local = len(candidates) - (0 if role in SPECIAL_TOOL_ROLES else len(shared))
+        local = len(candidates) - (0 if role in SPECIAL_TOOL_ROLES or role == "decision" else len(shared))
         routes[role] = {"label": label, "candidates": candidates, "states": states,
                         "local": local, "success": None, "latest": None}
         for i, state in enumerate(states[local:]):
             fallback[i]["state"] = state
 
     for role, spec, attempt, success, stamp in calls:
-        route = routes.get("general" if role in GENERAL_ROLES else role)
+        route = routes.get(LEGACY_ROLES.get(role, role))
         if not route or not isinstance(attempt, int) or not 0 <= attempt < len(route["states"]):
             continue
         # Session overrides and earlier configurations must not recolor a different model.
@@ -106,7 +119,7 @@ async def status_snapshot(self_id, user_id, group_id=None):
         # The shared tail can start at a different offset in a session override.
         shared = routing["fallback"]
         for stage in path["stages"]:
-            if stage.get("count"):
+            if stage.get("count") and not stage.get("decision"):
                 slot = len(shared) - (stage["count"] - stage["attempt"])
                 if 0 <= slot < len(shared) and shared[slot]["spec"] == stage["spec"]:
                     stage["global_slot"] = slot + 1

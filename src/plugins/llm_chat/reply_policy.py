@@ -7,11 +7,12 @@ from nonebot import logger
 
 if TYPE_CHECKING:
     from .planner import PlannerDecision
+    from .followups import Window
 
 
 REPLY_MODE_GUIDANCE = (
-    "按本轮需要选 reply_mode。闲聊的文字反应优先 tiny，一两个词能接住情绪、玩笑或简单确认就够了，被 @、引用和连续接话时也一样。"
-    "有具体信息、观点或需要铺垫的笑点才用 sentence，追问只补缺口。调查、讲解或创作确需展开才用 detailed。用户指定的篇幅优先。"
+    "按本轮需要选 reply_mode。随口的感叹、笑声、简单确认优先 tiny。"
+    "普通聊天、表达看法、接话补充用 sentence，一句自然短话就够。调查、讲解或创作确需展开才用 detailed。用户指定的篇幅优先。"
 )
 
 
@@ -31,11 +32,15 @@ class ReplyPolicy:
     addressing: QQAddressing | None = field(default=None, compare=False)
     implicit_followup: bool = False
     text_before_media: bool = False
-    followup_anchor: int | None = None
+    followup_anchor: Optional["Window"] = None
     text_only: bool = True
     reply_format: str = "text"
     requested_format: str | None = None
     social_reply: SocialReply | None = None
+
+    @property
+    def mode(self) -> str:
+        return "tiny" if self.tiny else "detailed" if self.detailed else "sentence"
 
     @property
     def optional_participation(self) -> bool:
@@ -48,6 +53,19 @@ class ReplyPolicy:
     @property
     def max_text_parts(self) -> int:
         return 1 if self.tiny or self.reply_format != "text" else 2
+
+    def resolve(self, *, mode="", text_parts=None, reply_format="text", required_tool=None):
+        """Resolve a provisional participation style once, after the execution plan."""
+        result = self
+        if mode and not required_tool and self.scene in {"chat", "multiuser", "close", "proactive", "poke"}:
+            result = replace(self, tiny=mode == "tiny",
+                             detailed=mode == "detailed" and self.scene in {"chat", "multiuser"})
+        if reply_format != "text":
+            return replace(result, reply_format=reply_format, text_parts=1, tiny=False)
+        if text_parts:
+            limit = 1 if required_tool or self.scene in {"close", "jrrp"} else result.max_text_parts
+            return replace(result, text_parts=min(text_parts, limit))
+        return result
 
     def system_hint(self) -> str:
         if self.reply_format != "text":
@@ -66,7 +84,7 @@ class ReplyPolicy:
         if self.tiny:
             return (
                 f"【本轮回复规则：{self.scene} / 极短】\n"
-                "只发一个词或两个短词组合，通常五字以内，不带标点符号。反应本身就是完整回复。"
+                "只随口回一个词，语气词、笑声也行，能短就短，不带标点符号。不必凑词组或沿用上句的句式。"
             )
         if self.detailed:
             length_rule = (
@@ -132,16 +150,14 @@ def constrain_plan(
 ) -> Optional["PlannerDecision"]:
     if not decision:
         return None
-    text_count = 0
-    parts = []
-    for part in decision.parts:
-        if part.type == "text":
-            text_count += 1
-            if text_count > policy.max_text_parts:
-                continue
-        parts.append(part)
-    # Do not mutate the decision stored on queued messages or deferred tasks.
-    return replace(decision, parts=parts)
+    if not decision.should_continue or decision.meme_part or decision.required_tool:
+        return decision
+    # Media keep their original order. Only a standalone text may gain a second bubble.
+    count = min(policy.text_parts or decision.text_part_count, policy.max_text_parts)
+    if count == decision.text_part_count:
+        return decision
+    from .planner import ReplyPart
+    return replace(decision, parts=[ReplyPart("text") for _ in range(count)])
 
 
 def finalize_reply_text(text: str) -> str:

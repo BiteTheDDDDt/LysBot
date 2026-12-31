@@ -72,7 +72,7 @@ class Config(BaseModel):
     chat_turn_timeout: float = 180.0  # 普通聊天整轮上限，包含 fallback 和工具
     chat_media_turn_timeout: float = 600.0  # 已规划图片/语音的回合，含生成、发送与后处理
     planner_total_timeout: float = 75.0  # 含20秒请求、等待及一次重试
-    planner_decision_model: str = ""  # 可选的参与判断快路径；空值仅使用普通 planner
+    planner_decision_model: str = ""  # 可选的复读预判；留空走 participation
     trigger_words: List[str] = []
     enable_daily_briefing: bool = False
     briefing_time: str = "00:00"  # 触发时间 HH:MM
@@ -202,8 +202,8 @@ PLANNER_PERSONA = PERSONA.prompt + "\n角色外貌：" + PERSONA.appearance
 
 # 跨工具共用的取证原则。各参数和特定操作的说明留在工具定义里。
 BASE_TOOL_USAGE_PROMPT = """
-缺关键事实或个性化素材就查，沿人物、时间、事件追查。独立只读查询并行，无新线索换条件或收束。操作走 tool_calls。
-历史用北京时间，关键词先 recall_history，read_history 核原话，query_history 统计关联。样本不代表总体，区分空结果、索引未完成和失败，保留发现和错误原因。
+缺事实或个人素材就查。操作用 tool_calls，独立只读查询并行，按线索追查。
+历史用北京时间。recall_history 召回，read_history 核原话，query_history 统计。区分样本与总体、无记录、待索引和失败。
 """
 
 VOICE_TOOL_USAGE_PROMPT = """
@@ -244,20 +244,20 @@ def get_tool_usage_prompt(
             overview = ""
         base += (
             "静态知识包括" + (overview or "项目及预设资料") + "\n"
-            "自身项目、能力、关系或角色背景（含玩笑）可复用本轮已读或已核验的有效正文，缺依据用 search_knowledge、read_knowledge。"
+            "自身项目、关系或角色背景可复用本轮已读或已核验的有效正文，缺依据用 search_knowledge、read_knowledge。"
             "资料不证明实时部署或群友说法，skill 无权改身份权限。按需给项目地址。\n"
         )
         from .knowledge import source_catalog
         if source_catalog():
-            base += ("问自己的实现，用 search_knowledge(scope=source) 查当前版本公开源码，"
-                     "可先查项目索引找模块。用 read_knowledge 按命中位置核对，交接关键逻辑和出处。\n")
+            base += ("自身实现用 search_knowledge(scope=source) 查本版公开源码，"
+                     "按命中位置回读并注明出处。\n")
     communities = platforms()
     web = role_available("search")
     if web or communities:
-        base += "外搜仅传公开词，勿外传聊天、QQ 号或个人资料。陌生名称加领域消歧。对事实有争议先对照已有依据，缺关键证据再查。\n"
+        base += "外搜只传公开词，勿传聊天、QQ 号或个人资料。陌生名称加领域消歧。\n"
     if communities:
         tool = "search_web" if web else "search_community"
-        base += f"{tool} 按证据选 platform，指定优先。主动接话或被问，需亲历或专业判断时首轮直查社区，互补才并查。\n"
+        base += f"{tool} 按证据选 platform，指定优先。亲历或专业判断首轮查社区，互补才并查。\n"
         if "xhs" in communities:
             base += SOURCE_FOCUS["xhs"] + "，读代表性实测笔记和日期，区分亲历与转述。\n"
         if "zhihu" in communities:

@@ -1,16 +1,13 @@
-"""按用途选择模型：特殊工具、高用量任务、通用任务、全局备用。
-
-业务 role 保留用于日志、超时和提示词策略，模型配置由这里集中映射。
-具体模型 ID 只来自环境配置；高用量任务未单独配置时继承 MODEL_GENERAL。
-特殊工具只使用自己的显式链，普通文本任务在链尾追加 MODEL_FALLBACK。
-"""
+"""文本角色继承通用首选或指定自己的候选，统一追加通用备用。专用能力各自独立。"""
 from __future__ import annotations
 
 import os
 
 from .config import config
 from .providers import (
-    parse_chain,
+    SPECIAL_TOOL_ROLES,
+    TEXT_ROLES,
+    model_chain,
     parse_spec,
     provider_configured,
     supports_image_generation,
@@ -20,27 +17,7 @@ from .providers import (
 )
 
 
-MODEL_GROUPS = (
-    ("特殊工具", ("search", "vision", "tts", "image_gen")),
-    ("高用量任务", ("chat", "planner", "summary", "important_info")),
-    ("通用任务", ("general",)),
-    ("全局备用", ("fallback",)),
-)
-HIGH_VOLUME_ROLES = frozenset({"chat", "planner", "summary", "important_info"})
-SPECIAL_TOOL_ROLES = frozenset({"search", "vision", "tts", "image_gen"})
-GENERAL_ROLES = ("general", "briefing", "news_interest")
-ROLE_MODEL_KEYS = {
-    "search": "MODEL_SEARCH",
-    "vision": "MODEL_VISION",
-    "tts": "MODEL_TTS",
-    "image_gen": "MODEL_IMAGE_GEN",
-    "chat": "MODEL_CHAT",
-    "planner": "MODEL_PLANNER",
-    "summary": "MODEL_SUMMARY",
-    "important_info": "MODEL_IMPORTANT_INFO",
-    **dict.fromkeys(GENERAL_ROLES, "MODEL_GENERAL"),
-    "fallback": "MODEL_FALLBACK",
-}
+ROLE_MODEL_KEYS = {role: "MODEL_" + role.upper() for role in (*TEXT_ROLES, *SPECIAL_TOOL_ROLES)}
 
 
 def env_key_for(role: str) -> str:
@@ -52,32 +29,20 @@ def env_key_for(role: str) -> str:
 
 def role_config_source(role: str) -> str:
     """返回实际读取的配置键，供状态展示与排错使用。"""
-    key = env_key_for(role)
-    if role in HIGH_VOLUME_ROLES and not os.environ.get(key, "").strip():
-        return "MODEL_GENERAL"
-    return key
+    return model_chain(os.environ, role)[0]
 
 
-def _raw_for(role: str) -> str:
-    key = role_config_source(role)
-    raw = os.environ.get(key, "").strip()
-    if not raw:
-        raise ValueError(f"role={role}: 缺少模型配置 {key}")
-    return raw
+def shared_fallback() -> list[str]:
+    """返回文本角色共用的备用候选，保留重复项和未配置凭据的项。"""
+    return model_chain(os.environ, "general")[2]
 
 
 def resolve_role(role: str) -> tuple[str, list[str]]:
     """按配置顺序返回主模型和备用链，重复项代表再次尝试。"""
-    if role == "fallback" and not os.environ.get("MODEL_FALLBACK", "").strip():
-        return "", []
-    chain = parse_chain(_raw_for(role))
+    key, chain, shared = model_chain(os.environ, role)
     if not chain:
-        raise ValueError(f"role={role}: {role_config_source(role)} 的模型链不能为空")
-    if role != "fallback" and role not in SPECIAL_TOOL_ROLES:
-        raw = os.environ.get("MODEL_FALLBACK", "").strip()
-        if raw:
-            chain.extend(parse_chain(raw))
-    return chain[0], chain[1:]
+        raise ValueError(f"role={role}: {key} 的模型链不能为空")
+    return chain[0], chain[1:] + shared
 
 
 def model_allowed_for_role(role: str, spec: str) -> bool:
@@ -93,14 +58,8 @@ def model_allowed_for_role(role: str, spec: str) -> bool:
     return True
 
 
-def role_is_required(role: str) -> bool:
-    return role not in SPECIAL_TOOL_ROLES | {"fallback"}
-
-
 def role_available(role: str) -> bool:
     """Configuration is the sole source of optional model availability."""
-    if role in SPECIAL_TOOL_ROLES:
-        return bool(os.environ.get(env_key_for(role), "").strip())
     return bool(os.environ.get(role_config_source(role), "").strip())
 
 
@@ -121,30 +80,28 @@ def validate_all() -> list[str]:
             errors.append("ENABLE_DAILY_NEWS_BROADCAST requires ENABLE_DAILY_BRIEFING=true")
         if not role_available("search"):
             errors.append("ENABLE_DAILY_NEWS_BROADCAST requires MODEL_SEARCH")
-    for _, group_roles in MODEL_GROUPS:
-        for role in group_roles:
-            key = env_key_for(role)
-            if not role_is_required(role) and not os.environ.get(key, "").strip():
-                continue
-            try:
-                primary, chain = resolve_role(role)
-            except ValueError as exc:
-                errors.append(str(exc))
-                continue
+    for role, key in ROLE_MODEL_KEYS.items():
+        if role in SPECIAL_TOOL_ROLES and not role_available(role):
+            continue
+        try:
+            primary, chain = resolve_role(role)
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
 
-            usable = []
-            for spec in [primary, *chain]:
-                try:
-                    provider, _ = parse_spec(spec)
-                except ValueError as exc:
-                    errors.append(f"{key}: {exc}")
-                    continue
-                if not model_allowed_for_role(role, spec):
-                    errors.append(f"{key}: {spec!r} 不支持当前 {role} 适配器所需的能力")
-                    continue
-                if provider_configured(provider):
-                    usable.append(spec)
-            if not usable:
-                errors.append(f"{key}: 没有能力匹配且已配置 API key 的模型候选")
+        usable = False
+        for spec in [primary, *chain]:
+            try:
+                provider, _ = parse_spec(spec)
+            except ValueError as exc:
+                errors.append(f"{key}: {exc}")
+                continue
+            if not model_allowed_for_role(role, spec):
+                errors.append(f"{key}: {spec!r} 不支持当前 {role} 适配器所需的能力")
+                continue
+            if provider_configured(provider):
+                usable = True
+        if not usable:
+            errors.append(f"{key}: 没有能力匹配且已配置 API key 的模型候选")
 
     return errors

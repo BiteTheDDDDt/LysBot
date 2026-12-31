@@ -233,10 +233,10 @@ QUERY_HISTORY_TOOL = {
     "type": "function",
     "function": {
         "name": "query_history",
-        "description": "本会话 SQLite SELECT。"
+        "description": "当前会话 SELECT。"
         "messages(id,source_id,sender_id,name,role,content,timestamp,qq_message_id,mentioned_user_ids,"
         "quoted_message_id,quoted_user_id,mentioned_bot,quoted_bot,directed_to_bot,decision_json)。"
-        "空 sql 看结构示例。decision_json 含决策和投递。选 source_id 附至多 8 条原文。",
+        "空 sql 看结构。decision_json 查决策/投递。选 source_id 附原文。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -260,7 +260,7 @@ MEMORY_TOOLS = [
         "type": "function",
         "function": {
             "name": "inspect_memory",
-            "description": "按 run_id 查回答的触发消息和依据，最近一轮可留空。owner_id 查个人记忆及变更。",
+            "description": "run_id 查回答依据，默认最近一轮。owner_id 查记忆与变更。",
             "parameters": {
                 "type": "object",
                 "properties": {"owner_id": {"type": "integer"}, "run_id": {"type": "string"}},
@@ -326,7 +326,7 @@ READ_KNOWLEDGE_TOOL = {
     "type": "function",
     "function": {
         "name": "read_knowledge",
-        "description": "读静态正文及 image_refs。命中处用 offset=read_offset，翻页用 next_offset。版本失效重搜。",
+        "description": "读正文及 image_refs。offset 用 read_offset 或翻页 next_offset。失效重搜。",
         "parameters": {"type": "object", "properties": {
             "document_id": {"type": "string"},
             "offset": {"type": "integer", "minimum": 0, "maximum": 262144},
@@ -339,8 +339,8 @@ GROUP_FACTS_TOOL = {
     "type": "function",
     "function": {
         "name": "get_group_facts",
-        "description": "bot_admin 查本群中的 Bot 管理者，leadership 查群主和群管理，members 搜名片、昵称、QQ 或角色，next_offset 翻页。"
-        "member/avatar 填 user_id。含禁言状态，include_avatar 取头像，describe 识别。",
+        "description": "bot_admin 查 Bot 管理者，leadership 查群主/群管，members 搜名片、昵称、QQ 或角色。"
+        "member/avatar 填 user_id。含禁言，include_avatar 取头像，describe 识别。",
         "parameters": {"type": "object", "properties": {
             "scope": {"type": "string", "enum": ["group", "members", "notices", "bot", "bot_admin", "leadership", "member", "avatar"]},
             "query": {"type": "string", "maxLength": 120},
