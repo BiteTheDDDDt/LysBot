@@ -537,11 +537,16 @@ async def _request_action(
 
 def _participation_schema(actions, *, part_types=(), idle=False, group=False, proactive=False,
                           has_candidates=False, followup: Options | None = None, allow_social=False):
-    properties = {
-        "action": {"type": "string", "enum": list(actions)},
-        "reason": {"type": "string"},
-    }
-    required = ["action", "reason"]
+    properties = {}
+    if followup:
+        properties["responding_to"] = {"type": "string", "enum": [*followup.choices, "other", "unclear"]}
+        if followup.multiple:
+            properties["requests"] = {"type": "array", "items": {
+                "type": "string", "enum": [f"M{i+1}" for i in range(len(followup.authors))],
+            }}
+    properties["action"] = {"type": "string", "enum": list(actions)}
+    properties["reason"] = {"type": "string"}
+    required = list(properties)
     if part_types:
         part = {"type": {"type": "string", "enum": list(part_types)}}
         if "meme" in part_types:
@@ -573,14 +578,6 @@ def _participation_schema(actions, *, part_types=(), idle=False, group=False, pr
     if has_candidates:
         properties["reply_hint"] = {"type": "array", "items": {"type": ["string", "integer"]}}
         properties.update(addressing_schema_properties())
-    if followup:
-        properties["responding_to"] = {"type": "string", "enum": [*followup.choices, "other", "unclear"]}
-        required.append("responding_to")
-        if followup.multiple:
-            properties["requests"] = {"type": "array", "items": {
-                "type": "string", "enum": [f"M{i+1}" for i in range(len(followup.authors))],
-            }}
-            required.append("requests")
     return {"type": "object", "additionalProperties": False, "properties": properties, "required": required}
 
 
@@ -728,7 +725,7 @@ async def plan_chat_action(
         )
     from .image_observations import unsolicited_view
     from .proactive_style import PROACTIVE_VALUE_POLICY
-    from .conversation_style import GROUP_CHAT_STYLE
+    from .conversation_style import GROUP_CHAT_STYLE, JUDGMENT
     from .reply_policy import REPLY_MODE_GUIDANCE
     from .capabilities import VOICE_INTENT_POLICY
     from .roles import role_available
@@ -739,7 +736,7 @@ async def plan_chat_action(
         "image": not idle and role_available("image_gen"),
     }
     # Keep policies ahead of per-turn data, including follow-up records.
-    # The full planner shares its prefix across direct and implicit group turns.
+    # Keep shared interaction and QQ rules before the trigger-specific decision.
     rules = ["规划 QQ 互动，只输出 JSON 对象。"]
     if idle:
         types = ["text", "meme"] if idle_meme_available else ["text"]
@@ -752,7 +749,6 @@ async def plan_chat_action(
         else:
             rules.append('{"action":"silent|reply","reason":"缘由","parts":[{"type":"text"}]}')
     else:
-        rules.append("reason 点明接哪句或办什么，区分请你直接做、请你转达和请你让别人做。")
         if mandatory:
             rules.append("本轮需要回应，简短收尾可用 close。")
         else:
@@ -760,7 +756,7 @@ async def plan_chat_action(
                 f"未说完才 wait（最多{config.planner_wait_max_seconds}秒），close 收尾，这句没必要接时用 silent。"
                 "silent、wait 用空 parts。"
             )
-        rules.append("最多两项，媒体可单发或前后配一句。找图 web_image，创作改图 image，聊媒体 text。")
+        rules.append('决定发言后再选形式。"parts" 最多两项，媒体可单发或前后配一句。找图 web_image，创作改图 image，聊媒体 text。')
         if allowed_media["voice"]:
             rules.append(VOICE_INTENT_POLICY)
         types = ["text", *(name for name, available in allowed_media.items() if available)]
@@ -768,7 +764,6 @@ async def plan_chat_action(
             rules.append("未列出的媒体能力不可用，用文字说明。")
         if group_id:
             rules.extend((
-                GROUP_CHAT_STYLE,
                 "可读 QQ 头像。反应优先贴切的 meme，可单发，topic 选 " + "、".join(sorted(ALLOWED_TOPICS)),
                 "poke 可单发或配 parts，poke_target_id 填 QQ 号或 sender，主动时只用 sender。",
             ))
@@ -784,43 +779,50 @@ async def plan_chat_action(
                 "可选 reply_hint（回看原话，至多三个 message_id 的数组）。"
                 + ADDRESSING_GUIDE
                 + ("本群关闭 QQ 原生引用。" if not config.enable_targeted_reply else "")
-                + "current 待回应，quoted 为背景。限候选 ID。"
+                + "current 是本批消息，quoted 为引用背景。限候选 ID。"
             )
+        if group_id:
+            rules.append(GROUP_CHAT_STYLE if is_direct and not proactive else JUDGMENT)
+        if followup:
+            rules.append(
+                "【群聊接话】先判断群友在接谁的话 responding_to，再决定自己要不要发言。"
+                "试着抽掉你刚才那句，群友的话如果仍在自然地续自己的叙述、接别人的话或对全群感叹，选 other。"
+                "只有对方在回应你说的具体内容，如回答你的问题、反过来调侃你、追问或改要求，才选对应的 Bot 标签。"
+                "话题相同、位置相邻、你能想出梗都不能说明对方在接你。拿不准选 unclear。other 和 unclear 都 silent。"
+                "即使在接你，笑点已经落地、只是确认或还得重复自己的梗时也选 silent。"
+                "reason 点出对方接了哪句话，值得回时再说切入点。"
+            )
+            if followup.multiple:
+                rules.append(
+                    "先选 Bot 标签，再从这个标签的 visible_to 里选 requests。"
+                    "同一人连发表达一个请求时，逐条列全相关的 M 编号。看不到这版回复的消息、旁人闲聊只作背景。"
+                )
+        elif proactive:
+            rules.append(PROACTIVE_VALUE_POLICY)
+        else:
+            rules.append("reason 点明接哪句或办什么，区分请你直接做、请你转达和请你让别人做。")
         followup_fields = ""
         if followup:
             labels = "|".join(followup.choices)
             followup_fields = f'"responding_to":"{labels}|other|unclear",'
             if followup.multiple:
-                followup_fields += '"requests":["本轮接你的 M 编号"],'
+                followup_fields += '"requests":["所选标签 visible_to 内的 M 编号"],'
 
         wait_field = ',"wait_seconds":0' if "wait" in actions else ""
         route_field = '"route":"chat|plan",' if allow_social else ""
         rules.append(
-            '{"action":"动作","reason":"语境","reply_mode":"tiny|sentence|detailed",'
+            '{' + followup_fields + '"action":"动作","reason":"语境","reply_mode":"tiny|sentence|detailed",'
             + route_field + '"parts":[' + json.dumps(part, ensure_ascii=False, separators=(",", ":"))
-            + '],' + followup_fields + '"topic_state":"active|closing|exhausted"' + wait_field + '}'
+            + '],"topic_state":"active|closing|exhausted"' + wait_field + '}'
         )
         if group_id and not proactive:
             rules.append("明确指定才填 requested_format（text 文本、forward 合并转发、markdown_card 报告卡片）。")
         if proactive or not is_direct:
             rules.append("自动识图只供理解文字话题。单发图无文字话题就旁听，明确问图才展开。")
-        if proactive:
-            rules.append(PROACTIVE_VALUE_POLICY)
         if trigger_kind == "poke":
             rules.append("本轮戳一戳当作招呼，结合已发内容和当前任务规划，不预设回戳。")
         rules.append(f"可选 action：{' | '.join(actions)}")
 
-    if followup:
-        rules.append(
-            "responding_to 判断群友在接谁的话。没 @ 也可能在接你，结合发言顺序、称呼和指代来判断。"
-            "回答你的问题、顺着你的话交办事情或打趣，都可以选对应的 Bot 发言标签。"
-            "同话题或时间近不足以判断。接别人选 other，拿不准选 unclear，都用 silent。"
-            "即使在接你，也看有没有值得补的一句。梗接住就可以停在群友那句，刚连着说过时有新东西才再接。"
-        )
-        if followup.multiple:
-            rules.append(
-                "连发算一轮。requests 选 visible_to 中实际接这句话的 M 编号，带上有关的补充，旁人聊天只作背景。"
-            )
     data = []
     own = await memory_manager.self_context(
         session_id, include_dreams=idle, query=current_message if not idle else "",

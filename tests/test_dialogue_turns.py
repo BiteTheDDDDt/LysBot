@@ -100,6 +100,25 @@ class DialogueTests(unittest.IsolatedAsyncioTestCase):
         self.execute.assert_not_awaited()
         self.bot.send.assert_not_awaited()
 
+    async def test_silence_shortens_only_matching_versions_visible_to_the_batch(self):
+        self.enterContext(patch.object(followups, "time", SimpleNamespace(monotonic=lambda: now)))
+        self.enterContext(patch.object(followups.config, "followup_window_seconds", 120))
+        for target in ("other", "unclear", "B1"):
+            with self.subTest(target=target):
+                followups.windows.clear()
+                now = 100
+                old = followups.answered(7, "周六见")
+                first = followups.answered(7, "要带伞吗")
+                followups.answered(7, "还有票吗")  # B1 is the newest reply visible on arrival.
+                pending = self.incoming(17)
+                updated = followups.answered(7, "改周日了", previous=old)
+                now = 110
+                await self.play([pending], action="silent", responding_to=target, parts=[])
+                now += 121
+                expected = (first, updated) if target == "B1" else (updated,)
+                self.assertEqual(followups.snapshot(7), expected)
+        self.execute.assert_not_awaited()
+
     async def test_one_decision_records_raw_and_effective_outcome_without_trusting_model_ids(self):
         followups.answered(7, "前文")
         await self.play([self.incoming(17), self.incoming(18)], responding_to="other",

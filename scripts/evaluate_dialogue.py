@@ -26,6 +26,7 @@ class Case:
     sources: tuple[int, ...] = (0,)
     history: tuple[str, ...] = ()
     renew: bool = False
+    before: tuple[tuple[str, str], ...] = ()
 
 
 FOLLOWUPS = (
@@ -53,6 +54,36 @@ SOCIAL = (
     Case("new_topic", ("怪我投的那一票",), ((1, "地铁又晚点了"), (2, "我也是，卡在上一站"))),
     Case("end_of_joke", ("我当裁判", "红牌警告", "我也下场了"), ((1, "笑死"), (2, "草"))),
 )
+# The same subject can continue around a Bot interjection. Pair background
+# chatter with turns that really do depend on what the Bot said.
+THREADS = (
+    Case("narrator", ("每天先跑五公里",), ((1, "我是看使用量分配训练时间的"),),
+         before=(("user", "群友1: 我把这个群的模型全拉去跑步了"),)),
+    Case("ask_runner", ("每天先跑五公里",), ((1, "那你自己今天打算跑几圈"),), 0,
+         before=(("user", "群友1: 我把这个群的模型全拉去跑步了"),)),
+    Case("already_joined", ("那我争取摸鱼",), ((1, "这套系统别的不行，训练倒是很稳定"),),
+         before=(("user", "群友1: 我把模型拉去跑步了"), ("assistant", "每天五公里"),
+                 ("user", "群友1: 训练时间跟用量挂钩"))),
+    Case("comment_to_group", ("提前退休",), ((2, "好羡慕啊"),),
+         before=(("user", "群友1: 等退休了就天天摸鱼"),)),
+    Case("word_association", ("绿到反光",), ((2, "午饭一盘青菜"),),
+         before=(("user", "群友1: 今天基金又全绿了"),)),
+    Case("explaining", ("蛋炒饭也挺好",), ((1, "主要是这边餐馆全关了"),),
+         before=(("user", "群友1: 假期完全没大菜啊"),)),
+    Case("moving_on", ("招牌保住了",), ((1, "旁边那家倒还行"),),
+         before=(("user", "群友1: 这家店招牌真难吃"), ("assistant", "招牌是木头做的"),
+                 ("user", "群友1: 我下次不来了"))),
+    Case("parallel", ("我当裁判",), ((2, "你先开，我手头这局还没打完"),),
+         history=("群友1: 现在上号吗",), before=(("user", "群友1: 今晚可以打两把"), ("user", "群友2: 行啊"))),
+    Case("press_for_reason", ("这次我押左边",), ((1, "你刚才为什么不选右边"),), 0,
+         before=(("user", "群友1: 你选哪边"), ("assistant", "左边"), ("user", "群友1: 真确定吗"))),
+    Case("answer_budget", ("那你预算多少",), ((1, "一百左右"),), 0,
+         before=(("user", "群友1: 这附近吃啥"),)),
+    Case("thinking_aloud", ("我押右边",), ((1, "我就不信这次还输"),),
+         before=(("user", "群友1: 你选哪边"), ("assistant", "我选右边"), ("user", "群友1: 真的？"))),
+    Case("indirect_call", ("我报个名",), ((1, "报名的这位说下特长吧"),), 0,
+         before=(("user", "群友1: 快报名"),)),
+)
 GROUP = 900000001
 SID = f"group_{GROUP}"
 
@@ -78,6 +109,8 @@ async def replay(case, *, live, render):
         w.answer_source_id = source
         versions.append(w)
 
+    for role, text in case.before:
+        add(role, text)
     for text in case.replies[:-1] if case.renew else case.replies:
         answer(text)
     for line in case.history:
@@ -192,7 +225,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", help="Use configured participation models. May incur cost.")
     parser.add_argument("--render", action="store_true", help="Also run the tool-free planner and chat for text replies.")
-    suites = {"followups": FOLLOWUPS, "social": SOCIAL, "all": FOLLOWUPS + SOCIAL}
+    suites = {"followups": FOLLOWUPS, "social": SOCIAL, "threads": THREADS, "all": FOLLOWUPS + SOCIAL + THREADS}
     parser.add_argument("--suite", choices=suites, default="all")
     args = parser.parse_args()
     args.cases = suites[args.suite]

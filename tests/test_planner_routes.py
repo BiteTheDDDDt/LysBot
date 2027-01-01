@@ -64,8 +64,11 @@ class PlannerRouteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(decision.followup_anchor)
                 self.assertFalse(decision.parts)
         prompt = self.plan.await_args.args[0][0].content
-        schema = json.loads(next(line for line in prompt.splitlines() if line.startswith('{"action"')))
-        self.assertIn("responding_to", schema)
+        schema = json.loads(next(line for line in prompt.splitlines() if line.startswith('{"responding_to"')))
+        self.assertEqual(list(schema)[:2], ["responding_to", "action"])
+        structured = self.plan.await_args.kwargs["output_schema"]
+        self.assertEqual(list(structured["properties"])[:2], ["responding_to", "action"])
+        self.assertNotIn("current 待回应", prompt)
         self.assertNotIn("followup_anchor_id", schema)
         self.plan.return_value = json.dumps(base)
         direct = await self.followup(current_targets=(target,), is_direct=True, followup=None)

@@ -1256,7 +1256,7 @@ async def handle_merged_chat(bot: Bot, group_id: int, pending_messages: list[Pen
         if options:
             if decision.followup_anchor:
                 followups.skip(group_id, (decision.followup_anchor,))
-            elif len(options.choices) == 1:
+            else:
                 followups.skip(group_id, options.choices.values())
         return
     # A waiting batch can lose authors. Release its original key before delivery.
