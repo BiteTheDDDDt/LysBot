@@ -41,7 +41,7 @@ class PlannerRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.followup()).action, "silent")
         self.plan.assert_awaited_once()
         self.assertEqual(self.plan.await_args.kwargs["caller"], "planner:passive:followup")
-        self.assertEqual(self.plan.await_args.kwargs["role"], "participation")
+        self.assertEqual(self.plan.await_args.kwargs["role"], "planner")
         for text in ("甲刚提到午饭", "饭店还开着", "几点开会"):
             self.assertIn(text, self.plan.await_args.args[0][0].content)
         self.plan.return_value = '{"action":"reply","parts":["text"],"responding_to":"bot","reason":"在继续问"}'
@@ -156,7 +156,8 @@ class PlannerRouteTests(unittest.IsolatedAsyncioTestCase):
         policy = select_reply_policy(decision=decision)
         self.assertIsNotNone(policy.social_reply)
         messages = await build_context_messages(history=[], session_id="group_7", user_id=11, group_id=7,
-            user_content="那你来开店", planner_decision=decision, reply_policy=policy)
+            user_content="那你来开店", recent_context="本轮接的是这条 Bot 发言：店面空着呢",
+            planner_decision=decision, reply_policy=policy)
         manager = ModelManager()
         with patch.object(manager, "_chat_impl", AsyncMock(return_value=ChatResponse(
                 "开业", model_spec="openai:writer"))) as call:
@@ -165,14 +166,56 @@ class PlannerRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call.await_args.kwargs["caller"], "chat:reply:social")
         self.assertEqual(call.await_args.kwargs["role"], "chat")
         self.assertFalse(call.await_args.kwargs.get("tools_enabled"))
-        self.assertIn("顺着开店的梗", "\n".join(m.content for m in call.await_args.args[0]))
+        rendered = "\n".join(m.content for m in call.await_args.args[0])
+        self.assertIn("店面空着呢", rendered)
+        self.assertIn("那你来开店", rendered)
+        self.assertNotIn("顺着开店的梗", rendered)
         run = answer.agent_run
+        self.assertEqual(run.planning_result, "顺着开店的梗")
         self.assertEqual(run.response_mode, "social")
         self.assertEqual(run.model_path, [{"spec": "openai:judge", "attempt": 1, "count": 2},
                                           {"spec": "openai:writer", "attempt": 0}])
         self.assertNotIn("delivered_at", run.final_answer)
         await run.deliver(str(answer), AsyncMock(return_value={"message_id": 9}))
         self.assertIn("delivered_at", run.final_answer)
+
+    async def test_media_intro_uses_ready_content_and_plain_history(self):
+        from src.plugins.llm_chat import tools
+
+        manager = ModelManager()
+        decision = planner._normalize_decision({"action": "reply", "parts": ["text", "voice"]}, "reply")
+        policy = select_reply_policy(decision=decision)
+        voice = tools.format_sent_voice_for_memory(
+            {"text": "昨天的台词", "model": "private:model", "voice": "speaker", "emotion": "neutral"})
+        image = tools.format_sent_image_for_memory(
+            {"description": "一颗小行星", "model": "private:draw", "prompt": "旧绘图指令"})
+        messages = await build_context_messages(
+            session_id="group_7", user_id=11, group_id=7,
+            history=[Message("assistant", voice, source_id=1, timestamp="2027-01-01T22:08:00"),
+                     Message("assistant", image + "\n配图说明", source_id=2, model_spec="private:chat")],
+            user_content="上条太短，再来一版吧", planner_decision=decision, reply_policy=policy)
+
+        async def complete(batch, *, role, caller, **kwargs):
+            runner = agent_runner.current_run.get()
+            text = "\n".join(m.content for m in batch)
+            if role == "planner":
+                self.assertIn("private:model", text)
+                self.assertIn("private:chat", text)
+                await runner.render_media_intro("今天新合成的台词")
+                runner.media_delivered = True
+                return ChatResponse("")
+            self.assertTrue(caller.endswith(":intro"))
+            self.assertFalse(any(m.role == "assistant" for m in batch))
+            for phrase in ("昨天的台词", "一颗小行星", "配图说明", "今天新合成的台词", "上条太短"):
+                self.assertIn(phrase, text)
+            for marker in ("实际台词：", "【生成语音", "历史回复的文本模型", "private:", "旧绘图指令", "<time="):
+                self.assertNotIn(marker, text)
+            return ChatResponse("这版长一点")
+
+        with patch.object(manager, "_chat_impl", side_effect=complete) as call:
+            await manager.run_turn(messages, session_id="group_7", reply_policy=policy,
+                                   required_tool="send_voice", media_followup=False)
+        self.assertEqual(call.await_count, 2)
 
     async def test_regular_renderer_still_sees_the_original_behind_a_thread_pointer(self):
         manager = ModelManager()

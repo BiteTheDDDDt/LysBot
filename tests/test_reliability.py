@@ -108,6 +108,13 @@ class MemoryReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prompt.count("本轮触发"), 1)
         self.assertIsNone(await self.manager.proactive_window("group_77", anchor, 6, 1800))
         self.assertEqual(await self.manager.proactive_window("group_77", later, 6, 1800), ([], 0, 0))
+        await self.manager.advance_proactive_cursor("group_77", later)
+        await append(32, "旧话题过夜了")
+        next_day = await append(33, "隔天新的话题")
+        await self.db.execute("UPDATE messages_detail SET timestamp=? WHERE id=?",
+                              ("2026-11-29T10:00:00", next_day))
+        await self.db.commit()
+        self.assertEqual(await self.manager.proactive_window("group_77", next_day, 6, 1800), ([], 0, 0))
 
     async def scalar(self, sql, params=()):
         async with self.db.execute(sql, params) as cursor:

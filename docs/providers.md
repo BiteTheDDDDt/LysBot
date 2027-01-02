@@ -15,13 +15,13 @@ DEEPSEEK_API_KEY=replace-with-your-deepseek-key
 
 ## 文本角色怎么分配
 
-普通群聊先由 `participation` 判断是否加入，明确请求由 `planner` 判断。简单反应可以直达 `chat`，检索和操作由 `planner` 规划。旁听、复读或只发媒体时可以跳过最终文字生成。可用[调用点统计](ai-operations.md#模型用量与-planner-开销)分别核对各任务。
+主动发言由 `participation` 判断，明确请求和无 @ 跟聊由 `planner` 判断。简单反应可以直达 `chat`，检索和操作由 `planner` 规划。旁听、复读或只发媒体时可以跳过最终文字生成。可用[调用点统计](ai-operations.md#模型用量与-planner-开销)分别核对各任务。
 
 | 配置 | 工作 | 选择时关注 |
 | --- | --- | --- |
 | `MODEL_GENERAL` | 通用首选用于博物志、新闻选题。其余候选是每个文本角色的公共备用 | 最小配置只需这一项，接手执行规划的候选要能处理多轮工具调用 |
-| `MODEL_PARTICIPATION` | 普通主动参与、无点名接话、复读和冷场互动 | 群聊语境、指代和结构化输出，适合快速低成本模型 |
-| `MODEL_PLANNER` | 明确请求、执行规划、多轮检索、工具调用、自我选择和人物印象 | 可靠的指令遵循、JSON 和标准 `tool_calls` 往返 |
+| `MODEL_PARTICIPATION` | 普通主动参与、复读和冷场互动 | 群聊语境、指代和结构化输出，适合快速低成本模型 |
+| `MODEL_PLANNER` | 明确请求、无点名跟聊、执行规划、多轮检索、工具调用、自我选择和人物印象 | 可靠的指令遵循、JSON 和标准 `tool_calls` 往返 |
 | `MODEL_CHAT` | 组织最终文字、进度、报告和日常闲聊 | 人设和表达自然，忠实传达依据 |
 | `MODEL_MEMORY` | 摘要、候选选择、长期事实抽取、做梦 | 长上下文、人物归属、原文编号和 JSON |
 

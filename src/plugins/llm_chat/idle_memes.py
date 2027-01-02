@@ -12,37 +12,71 @@ from . import followups
 from .delivery import has_message_receipt, is_definite_send_failure
 from .utils import clean_response
 from .response_safety import INVALID_REPLY
-from .reply_policy import finalize_reply_text
+from .reply_policy import finalize_reply_text, select_reply_policy
 from nonebot.adapters.onebot.v11 import MessageSegment
 from .conversation import serialized_turn, tracked_job
 from .memory import memory_manager
+from .memory_schema import interaction_id_sql
 from .memes import meme_manager
-from .planner import plan_chat_action, _resolve_planner_context
+from .planner import plan_chat_action, _format_planner_history, _group_pace
 
 require("nonebot_plugin_apscheduler")
 from nonebot_plugin_apscheduler import scheduler
 
 
-def quiet_enough(latest, human, previous_human, last_delivery, now):
-    if not latest or not human or human == previous_human:
+def quiet_enough(latest, previous_human, last_delivery, now):
+    if not latest or (previous_human and latest <= previous_human):
         return False
-    return (datetime.fromisoformat(human).timestamp() > last_delivery
-            and now - datetime.fromisoformat(latest).timestamp() >= config.idle_meme_threshold
+    ended = datetime.fromisoformat(latest).timestamp()
+    # Offer one quiet interval after the pause. Missed opportunities expire
+    # instead of resurfacing hours later when the cooldown or night ends.
+    return (ended > last_delivery
+            and config.idle_meme_threshold <= now - ended < 2 * config.idle_meme_threshold
             and now - last_delivery >= config.idle_meme_cooldown)
 
 
 async def activity(group_id):
     db = await memory_manager._get_db()
-    # Each lookup can stop at the first matching timestamp in idx_md_session_ts.
+    # QQ timestamps are second-resolution. Compare row ids too before sending.
     async with db.execute(
-        """SELECT
-            (SELECT timestamp FROM messages_detail WHERE session_id=?1 AND is_thinking=0
-             ORDER BY timestamp DESC LIMIT 1),
-            (SELECT timestamp FROM messages_detail WHERE session_id=?1 AND is_thinking=0 AND role='user'
-             ORDER BY timestamp DESC LIMIT 1)""",
+        """SELECT id,timestamp FROM messages_detail WHERE session_id=? AND is_thinking=0
+           ORDER BY timestamp DESC, id DESC LIMIT 1""",
         (f"group_{group_id}",),
     ) as cur:
-        return await cur.fetchone()
+        return await cur.fetchone() or (None, None)
+
+
+async def _idle_context(group_id, latest_id, latest, previous_human, last_delivery):
+    """Only consider the recent exchange that actually went quiet."""
+    since = max(datetime.fromisoformat(latest).timestamp() - config.idle_meme_threshold,
+                datetime.fromisoformat(previous_human).timestamp() if previous_human else 0, last_delivery)
+    db = await memory_manager._get_db()
+    async with db.execute(
+        f"""SELECT id,role,timestamp,sender_id,name,content,
+                   {interaction_id_sql('has_authored_text')}, {interaction_id_sql('directed_to_bot')},
+                   {interaction_id_sql('decision.delivery')}
+            FROM messages_detail WHERE session_id=? AND is_thinking=0 AND id<=?
+            ORDER BY id DESC LIMIT ?""",
+        (f"group_{group_id}", latest_id, config.planner_context_messages),
+    ) as cur:
+        rows = await cur.fetchall()
+
+    recent, exchange = [], []
+    for source, role, stamp, sender, name, content, authored, direct, delivery in reversed(rows):
+        # Count earlier Bot turns in the pace signal, without reviving their topics.
+        message = Message(role, content, name=name, timestamp=stamp, sender_id=sender, source_id=source)
+        recent.append(message)
+        if role == "assistant" or delivery in ("sent", "partial", "unconfirmed"):
+            exchange.clear()
+        # Only ordinary group messages carry the sender's own text marker.
+        # Pictures, pokes and commands can delay the scan but never start one.
+        elif role == "user" and sender and authored and not direct and datetime.fromisoformat(stamp).timestamp() > since:
+            exchange.append(message)
+    if not exchange or exchange[-1].source_id != latest_id or len({m.sender_id for m in exchange}) < 2:
+        return ""
+    return _group_pace(recent) + _format_planner_history(
+        exchange, max_chars=min(1200, config.planner_context_max_chars), hide_image_observations=True,
+    )
 
 
 async def _record_idle_state(db, group_id, human, delivery_at):
@@ -64,13 +98,16 @@ async def share_idle_meme(bot, group_id):
     await db.execute("CREATE TABLE IF NOT EXISTS idle_meme_state (group_id INTEGER PRIMARY KEY, human_at TEXT, attempted_at REAL)")
     async with db.execute("SELECT human_at,attempted_at FROM idle_meme_state WHERE group_id=?", (group_id,)) as cur:
         previous_human, last_delivery = await cur.fetchone() or (None, 0)
-    latest, human = await activity(group_id)
-    if not quiet_enough(latest, human, previous_human, last_delivery, time.time()):
+    latest_id, human = await activity(group_id)
+    if not quiet_enough(human, previous_human, last_delivery, time.time()):
+        return False
+    history = await _idle_context(group_id, latest_id, human, previous_human, last_delivery)
+    if not history:
         return False
     # Check eligibility and file availability once, then reuse the draw if no topic is requested.
     picked = None if meme_manager.is_on_cooldown(group_id) else await meme_manager.pick_random(None, meme_kind="joke")
     decision = await plan_chat_action(
-        session_id=f"group_{group_id}", group_id=group_id, current_message="",
+        session_id=f"group_{group_id}", group_id=group_id, current_message="", recent_context=history,
         mode="proactive", is_direct=False, trigger_kind="idle", bot_self_id=str(bot.self_id),
         idle_meme_available=picked is not None,
     )
@@ -81,18 +118,17 @@ async def share_idle_meme(bot, group_id):
 
     async def claim():
         await _record_idle_state(db, group_id, human, time.time())
-        if tuple(await activity(group_id)) == (latest, human):
+        if tuple(await activity(group_id)) == (latest_id, human):
             return True
         await _record_idle_state(db, group_id, previous_human, last_delivery)
         return False
 
     if not decision.meme_part:
         sid = f"group_{group_id}"
-        history = await _resolve_planner_context(session_id=sid, fallback_context="", hide_image_observations=True)
-        own = await memory_manager.self_context(sid)
+        policy = select_reply_policy(scene="proactive", decision=decision).resolve(text_parts=1)
         response = await model_manager.chat([
-            Message(role="system", content=PERSONA_PROMPT + "\n群聊现在空闲，写一句你准备主动分享的话。"),
-            Message(role="user", content=f"{history}\n{own}\n本次分享意图：{decision.reason}"),
+            Message(role="system", content=PERSONA_PROMPT + "\n" + policy.system_hint()),
+            Message(role="user", content=f"刚才的群聊：\n{history}\n本次分享意图：{decision.reason}"),
         ], role="chat", caller="idle_share:text", session_id=sid)
         cleaned = clean_response(response)
         if cleaned == INVALID_REPLY:
@@ -148,7 +184,10 @@ async def share_idle_meme(bot, group_id):
             return False
         text = format_sent_meme_for_memory(sent)
         followups.record_delivery(group_id, text, sent)
-        await memory_manager.add_message(0, "assistant", text, group_id)
+        await memory_manager.add_message(
+            0, "assistant", text, group_id,
+            interaction={"kind": "reply", "origin": "idle", "message_ids": [int(sent["message_id"])]},
+        )
         return True
     finally:
         _meme_context.reset(token)

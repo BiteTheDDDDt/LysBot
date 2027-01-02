@@ -1,6 +1,7 @@
 """Delivery acknowledgements shared by digests and generated media."""
 import asyncio
 import time
+from dataclasses import dataclass
 
 from nonebot import logger
 from src.onebot_receipts import has_message_receipt, is_definite_send_failure
@@ -38,7 +39,19 @@ async def deliver_once(send, *, session_id=None):
     return "sent", receipt
 
 
-async def deliver_media(bot, *, group_id, user_id, media_type, data, caption: str = "", addressing: QQAddressing = QQAddressing()):
+@dataclass
+class MediaIntro:
+    """Only a confirmed QQ receipt carries visible text into the turn history."""
+    media_type: str
+    status: str = ""
+    text: str = ""
+    message_id: int | None = None
+    model_spec: str | None = None
+
+
+async def deliver_media(bot, *, group_id, user_id, media_type, data, caption: str = "",
+                        addressing: QQAddressing = QQAddressing(), description: str = "",
+                        intro: MediaIntro | None = None):
     """Send an already generated artifact, independently from its producer."""
     from nonebot.adapters.onebot.v11 import Message, MessageSegment
     from .agent_runner import current_run, deliver_reply, record_tool_delivery
@@ -56,23 +69,31 @@ async def deliver_media(bot, *, group_id, user_id, media_type, data, caption: st
 
     run = current_run.get()
     if run and run.render_media_intro:
-        from .memory import memory_manager
         from .model_types import response_stage
         from .network_retry import remaining_retry_budget
         from .response_safety import INVALID_REPLY
+        intro = intro or MediaIntro(media_type)
+        intro.status = "failed"
         try:
             # The artifact is ready. Give its QQ send the existing delivery budget.
             intro_budget = min(run.remaining(), remaining_retry_budget()) - config.delivery_timeout
             async with asyncio.timeout(max(0, intro_budget)):
-                intro, response = await run.render_media_intro()
-                if intro and intro != INVALID_REPLY.rstrip("。"):
-                    receipt = await deliver_reply(response, intro, lambda: send(MessageSegment.text(intro)), bot=bot, group_id=group_id)
+                text, response = await run.render_media_intro(description)
+                if text and text != INVALID_REPLY.rstrip("。"):
+                    intro.status = "unconfirmed"
+                    receipt = await deliver_reply(
+                        response, text, lambda: send(MessageSegment.text(text)), bot=bot, group_id=group_id,
+                    )
                     if has_message_receipt(receipt):
+                        intro.message_id = int(receipt["message_id"])
+                        intro.status = "sent"
+                        intro.text = text
+                        intro.model_spec = getattr(response, "model_spec", None)
                         if stage := response_stage(response):
-                            run.delivered_intro = (intro, stage, time.time())
-                        await memory_manager.add_message(0 if group_id else user_id, "assistant", intro, group_id,
-                                                         model_spec=getattr(response, "model_spec", None))
+                            run.delivered_intro = (text, stage, time.time())
         except Exception as error:
+            if is_definite_send_failure(error.__cause__ or error):
+                intro.status = "failed"
             logger.warning(f"[投递] 媒体前文字未完成，继续投递已准备的媒体: {type(error).__name__}")
     try:
         status, receipt = await deliver_once(lambda: send(message), session_id=session_key(user_id, group_id))

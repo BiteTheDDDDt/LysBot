@@ -65,7 +65,7 @@ class PlannerMediaTests(unittest.IsolatedAsyncioTestCase):
 
         bot = SimpleNamespace(send_private_msg=AsyncMock(return_value={"message_id": 61}))
         run = agent_runner.AgentRunner("private_101")
-        run.render_media_intro = lambda: asyncio.sleep(10)
+        run.render_media_intro = lambda description: asyncio.sleep(10)
         token = agent_runner.current_run.set(run)
         try:
             with patch.object(run, "remaining", return_value=0.01):
@@ -77,6 +77,69 @@ class PlannerMediaTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bot.send_private_msg.await_args.kwargs["message"][0].type, "image")
         finally:
             agent_runner.current_run.reset(token)
+
+    async def test_voice_intro_and_media_share_one_history_and_followup(self):
+        from types import SimpleNamespace
+        from src.plugins.llm_chat import agent_runner, models, tools, tts, turn_delivery
+        from src.plugins.llm_chat.interaction import DecisionTrace
+
+        rejected = RuntimeError("QQ rejected")
+        rejected.info = {"retcode": 100}
+        first, second = {"message_id": 51}, {"message_id": 52}
+        voice = tts.GeneratedSpeech(wav_bytes=b"audio", source_mime_type="audio/wav")
+        for receipts, sent, ids, issue in (
+            ((first, second), ["text", "voice"], [51, 52], None),
+            ((None, second), ["voice"], [52], ("unconfirmed", "text")),
+            ((rejected, second), ["voice"], [52], ("failed", "text")),
+            ((first, None), ["text"], [51], ("unconfirmed", "voice")),
+            ((first, rejected), ["text"], [51], ("failed", "voice")),
+        ):
+            bot = SimpleNamespace(send_group_msg=AsyncMock(side_effect=receipts))
+            run = agent_runner.AgentRunner("group_7")
+            response = models.ChatResponse("先听这句", model_spec="test:chat")
+            response.agent_run = run
+            run.render_media_intro = AsyncMock(return_value=(str(response), response))
+            trace = DecisionTrace("group_7", (17,), mode="direct")
+            send_caption = AsyncMock()
+            with (
+                self.subTest(issue=issue),
+                tools.turn_tools(bot, 7, 101),
+                patch.object(followups, "windows", {}),
+                patch.object(tools, "_voice_last_sent_at", {}),
+                patch.object(tts, "generate_speech", AsyncMock(return_value=voice)),
+                patch("src.plugins.llm_chat.roles.role_available", return_value=True),
+                patch("src.plugins.llm_chat.model_identity.update_group_card_for_response", AsyncMock()),
+                patch.object(turn_delivery.memory_manager, "add_message", AsyncMock(
+                    return_value=SimpleNamespace(source_id=18),
+                )) as store,
+            ):
+                token = agent_runner.current_run.set(run)
+                try:
+                    await tools.send_voice("真正送去合成的台词")
+                finally:
+                    agent_runner.current_run.reset(token)
+                self.assertTrue(await turn_delivery.finalize_media(
+                    101, 7, bot=bot, trace=trace, send_followup=send_caption,
+                ))
+                run.render_media_intro.assert_awaited_once_with("真正送去合成的台词")
+                self.assertEqual(bot.send_group_msg.await_count, 2)
+                send_caption.assert_not_awaited()
+                self.assertEqual(trace.data["sent_parts"], sent)
+                self.assertEqual(trace.data["message_ids"], ids)
+                self.assertEqual(trace.data["delivery"], "partial" if issue else "sent")
+                if issue:
+                    self.assertEqual(trace.data[issue[0] + "_parts"], [issue[1]])
+                store.assert_awaited_once()
+                saved = store.await_args
+                self.assertEqual(saved.kwargs["interaction"]["request_source_ids"], [17])
+                self.assertEqual(saved.kwargs["interaction"]["message_ids"], ids)
+                self.assertEqual(saved.kwargs["model_spec"], "test:chat" if 51 in ids else None)
+                self.assertEqual(saved.args[2].count("先听这句"), int(51 in ids))
+                window = followups.active(7)
+                self.assertEqual(window.message_ids, tuple(ids))
+                self.assertEqual(window.answer_source_id, 18)
+                self.assertEqual("先听这句" in window.answer, 51 in ids)
+                self.assertEqual("真正送去合成的台词" in window.answer, 52 in ids)
 
     async def test_group_addressing_resolves_only_candidates_shown_to_planner(self):
         from src.plugins.llm_chat.proactive import proactive_manager

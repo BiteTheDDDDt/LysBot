@@ -140,7 +140,7 @@ class DecisionIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.chat.assert_awaited_once()
                 self.choose.assert_not_awaited()
                 self.advance.assert_not_awaited()
-                expected = "planner" if case in ("direct", "private", "poke") else "participation"
+                expected = "planner" if case in ("direct", "private", "poke", "followup") else "participation"
                 self.assertEqual(self.chat.await_args.kwargs["role"], expected)
                 if case == "private":
                     self.own.assert_not_awaited()

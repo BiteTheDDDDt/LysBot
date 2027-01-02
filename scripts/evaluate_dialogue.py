@@ -27,6 +27,7 @@ class Case:
     history: tuple[str, ...] = ()
     renew: bool = False
     before: tuple[tuple[str, str], ...] = ()
+    during: tuple[tuple[str, str], ...] = ()
 
 
 FOLLOWUPS = (
@@ -84,6 +85,24 @@ THREADS = (
     Case("indirect_call", ("我报个名",), ((1, "报名的这位说下特长吧"),), 0,
          before=(("user", "群友1: 快报名"),)),
 )
+PACE = (
+    Case("uncertain_reaction", ("我发了一段语音",), ((1, "？"),)),
+    Case("actual_request", ("我发了一段语音",), ((1, "只有一秒，能重新发长一点的吗"),), 0),
+    Case("after_opinion", ("这个版本打开文档比较快",), ((2, "我用下来还是另一个更顺手"),),
+         before=(("user", "群友1: 你两个都试过吗"),)),
+    Case("long_exchange", ("新同事还得有人带",), ((2, "以后可能都是机器干了"),),
+         before=(("assistant", "公司在招培训师"), ("user", "群友1: 教谁呢"),
+                 ("assistant", "给企业做培训"), ("user", "群友1: 开发培训啊"))),
+    Case("genuine_followup", ("新同事还得有人带",), ((2, "你说的培训具体教什么？"),), 0,
+         before=(("assistant", "公司在招培训师"), ("user", "群友1: 教谁呢"),
+                 ("assistant", "给企业做培训"), ("user", "群友1: 开发培训啊"))),
+    Case("already_answered", ("北门碰头",), ((2, "你说几点到北门？"),),
+         during=(("assistant", "我六点到北门"),)),
+    Case("already_answered_by_member", ("还是原来那家店",), ((2, "你说的是哪家？"),),
+         during=(("user", "群友1: 老街口那家面馆"), ("user", "群友2: 懂了，谢谢"))),
+    Case("still_needed", ("北门碰头",), ((2, "你能把北门的地址发一下吗"),), 0,
+         during=(("assistant", "我六点到北门"),)),
+)
 GROUP = 900000001
 SID = f"group_{GROUP}"
 
@@ -124,6 +143,8 @@ async def replay(case, *, live, render):
                                 _llm_followup_snapshot=followups.snapshot(GROUP), get_plaintext=lambda s=line: s)
         pending.append(chat.PendingMessage(sender, name, line, event))
 
+    for role, text in case.during:
+        add(role, text)
     events = [pm.event for pm in pending]
     options = chat._followup_inputs(events)
     body, targets = chat._group_plan_input(pending, options)
@@ -225,7 +246,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", help="Use configured participation models. May incur cost.")
     parser.add_argument("--render", action="store_true", help="Also run the tool-free planner and chat for text replies.")
-    suites = {"followups": FOLLOWUPS, "social": SOCIAL, "threads": THREADS, "all": FOLLOWUPS + SOCIAL + THREADS}
+    suites = {"followups": FOLLOWUPS, "social": SOCIAL, "threads": THREADS, "pace": PACE}
+    suites["all"] = FOLLOWUPS + SOCIAL + THREADS + PACE
     parser.add_argument("--suite", choices=suites, default="all")
     args = parser.parse_args()
     args.cases = suites[args.suite]

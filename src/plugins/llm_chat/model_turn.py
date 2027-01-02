@@ -202,6 +202,24 @@ def render_attempt_messages(messages):
     ]
 
 
+def _chat_history_text(message):
+    """Project stored media records to their conversational content for Chat."""
+    text = _history_text(message)
+    if message.role != "assistant":
+        return text
+    record, _, caption = text.partition("\n")
+    if record.startswith("【生成语音 model="):
+        body = record.partition("】")[2].replace("实际台词：", "", 1)
+        record = "语音：" + body
+    elif record.startswith("【生成图片 model="):
+        visible = record.partition("生成依据：")[0]
+        status = "回执未确认" if "回执未确认" in visible else ""
+        record = "图片" + status + "：" + visible.partition("实际画面：")[2]
+    else:
+        return text
+    return "\n".join(filter(None, (record, caption)))
+
+
 def _social_history(background, *, handoff=False):
     from .image_observations import unsolicited_view
 
@@ -213,7 +231,7 @@ def _social_history(background, *, handoff=False):
     for message in recent:
         # The planner sees full timestamps and model ownership. Chat needs the speaker and quote.
         name = f"({message.name})" if message.name and message.role == "user" else ""
-        lines.append(f"{message.role}{name}: {unsolicited_view(_history_text(message))[:400]}")
+        lines.append(f"{message.role}{name}: {unsolicited_view(_chat_history_text(message))[:400]}")
     return [Message(role="user", is_reference=True, context_section="history",
                     content=label + "。\n" + "\n".join(lines))]
 
@@ -247,8 +265,10 @@ async def _render_social(manager, runner, instructions, background, request, *, 
     if own:
         prompts.append(Message("user", own, is_reference=True, context_section="self"))
     prompts.extend(_social_history(background))
-    # Keep the participation reason, thread anchors and nearby corrections as data.
-    prompts.extend(m for m in background if m.is_reference and not m.is_summary)
+    # On implicit turns a participation hypothesis may explain the choice to
+    # intervene, but only the actual conversation establishes what happened.
+    prompts.extend(m for m in background if m.is_reference and not m.is_summary
+                   and not (policy.implicit_followup and m.context_section == "participation"))
     prompts.append(request)
     await runner.validate_scope()
     runner.render_started_at = time.monotonic()
@@ -338,13 +358,19 @@ async def run_stages(manager, messages, *, model, role, caller, session_id,
         label = "【本轮群聊消息】\n" if optional_participation else "【本轮请求】\n"
         planning_messages.append(replace(request, content=label + request.content))
     if runner.reply_policy and runner.reply_policy.text_before_media:
-        async def render_intro():
+        async def render_intro(description: str = ""):
             from .utils import clean_response
             from .reply_policy import finalize_reply_text
+            prompts = [*instructions, Message("system", policy.system_hint(), context_section="reply_policy"),
+                       Message("system", "媒体已准备好，接下来由系统发送。写一句简短引言。"),
+                       *_social_history(background), *self_context]
+            if description:
+                prompts.append(Message("user", "本次准备发送的媒体内容：\n" + description,
+                                       is_reference=True, context_section="handoff"))
+            if request is not None:
+                prompts.append(Message("user", request.content))
             intro = await manager._chat_impl(
-                [*instructions, Message("system", policy.system_hint(), context_section="reply_policy"),
-                 *self_context, *(m for m in messages if m.role != "system"),
-                 Message(role="system", content="媒体已准备好。写用户所需的媒体前短句，下一条消息由系统投递媒体。")],
+                prompts,
                 model=model, role="chat", caller=caller + ":intro", session_id=session_id,
                 allow_fallback=allow_fallback, required_tool=None, media_followup=False,
             )

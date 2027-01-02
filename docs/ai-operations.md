@@ -160,7 +160,7 @@ docker compose exec bot python scripts/token_usage.py --since 2026-10-20T12:00:0
 
 | 用途 | `llm_usage.caller` 示例 | 怎样读数 |
 | --- | --- | --- |
-| 被动判断 | `planner:passive:direct`、`planner:passive:followup`、`planner:passive:private` | 依次对应群内点名、无 @ 接话和私聊。只有中间一项使用 participation，另外两项用 planner |
+| 被动判断 | `planner:passive:direct`、`planner:passive:followup`、`planner:passive:private` | 依次对应群内点名、无 @ 接话和私聊。三项都用 planner。旧版的无 @ 接话也可能记在 participation 下 |
 | 主动判断 | `planner:proactive`、`planner:repeat`、`planner:idle` | 使用 participation。复读预判另记 `planner:repeat:decision`，旧版主动预判和接话预判仍会出现在历史统计 |
 | 执行规划 | `chat:reply:plan`、`commands:dczx:plan`、`commands:jrrp:plan` | 查 `api_steps` 和 `tool_rounds`。对照 `context_chars` 的 `history`（对话）、`working`（近期查证）、`schemas`（工具定义）和 `tool`（工具结果） |
 | 聊天成文 | `chat:reply:render`、`proactive:speak:social`、`agent:progress` | `:social` 直接使用参与判断，没有额外的 `:plan`。进度短句单独记账 |

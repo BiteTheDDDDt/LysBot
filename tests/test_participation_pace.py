@@ -42,6 +42,31 @@ class ParticipationPaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prompt.count("第一句"), 1)
         self.history.assert_awaited_once()
 
+    async def test_queued_followup_distinguishes_intervening_answer_and_current_batch(self):
+        self.history.return_value = [
+            Message("user", "准备出门了", sender_id=10, source_id=1, timestamp="2026-12-27T13:17:00"),
+            Message("assistant", "北门见", source_id=2, timestamp="2026-12-27T13:18:00"),
+            Message("user", "几点到", sender_id=10, source_id=3, timestamp="2026-12-27T13:19:00"),
+            Message("assistant", "六点到", source_id=4, timestamp="2026-12-27T13:19:30"),
+            Message("user", "谢谢", sender_id=12, source_id=5, timestamp="2026-12-27T13:19:35"),
+        ]
+        options = followups.Options.collect([(10, (followups.Window(1, "北门见", answer_source_id=2),))])
+        await planner.plan_chat_action(session_id="group_7", group_id=7, current_message="几点到",
+                                       is_direct=False, current_source_ids=(3,), followup=options)
+        prompt = self.ask.await_args.args[0]
+        self.assertIn("[本批第1条到达后] Bot: 六点到", prompt)
+        self.assertIn("[本批第1条到达后] 谢谢", prompt)
+        self.assertIn("2 条群友发言来自 2 人", prompt)
+        self.assertIn("最早一条距今 180 秒", prompt)
+        self.assertEqual(prompt.count("几点到"), 1)
+
+    async def test_idle_uses_only_preselected_exchange(self):
+        await planner.plan_chat_action(session_id="group_7", group_id=7, current_message="",
+                                       recent_context="刚聊完的片段", mode="proactive", is_direct=False, trigger_kind="idle")
+        self.history.assert_not_awaited()
+        self.assertIn("刚聊完的片段", self.ask.await_args.args[0])
+        self.assertEqual(self.ask.await_args.kwargs["role"], "participation")
+
     async def test_proactive_judgment_uses_only_contiguous_tail_for_pace(self):
         sampled = Message("assistant", "较早采样", timestamp="2026-12-27T12:00:00")
         tail = [Message("assistant", "上次回复", timestamp="2026-12-27T13:19:25+08:00"),
@@ -69,7 +94,7 @@ class ParticipationPaceTests(unittest.IsolatedAsyncioTestCase):
                     current_message="来啦", trigger_kind=trigger,
                 )
                 prompt = self.ask.await_args.args[0]
-                self.assertEqual("距你上次发言 120 秒" in prompt, bool(group and trigger != "idle"))
+                self.assertEqual("距你上次发言 120 秒" in prompt, bool(group))
 
     def test_unreliable_time_or_no_own_turn_gives_no_pace(self):
         self.assertEqual(planner._group_pace([Message("user", "第一句")]), "")

@@ -270,6 +270,7 @@ def _format_planner_history(
     max_chars: int,
     hide_image_observations: bool = False,
     index=None,
+    mark_arrivals: bool = False,
 ) -> str:
     """Format a bounded recent conversation block for the action planner."""
     visible = _visible_history(messages, current_source_ids)
@@ -277,6 +278,9 @@ def _format_planner_history(
     budget = max(200, int(max_chars or 6000))
     newest_first: list[str] = []
     used = 0
+    # A group turn can wait behind another reply. Preserve the arrival
+    # boundary even though the current messages are printed separately.
+    arrivals = sorted(current_source_ids) if mark_arrivals else []
     for offset, message in enumerate(reversed(visible)):
         line = _planner_history_line(message, hide_image_observations, offset < 4)
         if not line:
@@ -284,6 +288,9 @@ def _format_planner_history(
         mid = index.ids.get(getattr(message, "source_id", None)) if index else None
         if mid is not None:
             line = f"#{mid} {line}"
+        if arrivals and message.source_id and message.source_id > arrivals[0]:
+            after = sum(sid < message.source_id for sid in arrivals)
+            line = f"[本批第{after}条到达后] {line}"
         cost = len(line) + 1
         if newest_first and used + cost > budget:
             break
@@ -301,19 +308,33 @@ def _format_planner_history(
 def _group_pace(messages, current_source_ids=()) -> str:
     """Measure the visible group history before narrowing it to one thread."""
     prior = _visible_history(messages, current_source_ids)
-    latest = next((m for m in reversed(prior) if m.role == "assistant"), None)
-    if not getattr(latest, "timestamp", None):
-        return ""
-    try:
-        sent = datetime.fromisoformat(latest.timestamp)
-    except (ValueError, TypeError):
-        return ""
-    elapsed = (datetime.now(sent.tzinfo) - sent).total_seconds()
-    if elapsed < 0:
-        return ""
     tail = prior[-8:]
+    if not tail:
+        return ""
+
+    def age(m):
+        try:
+            stamp = datetime.fromisoformat(m.timestamp)
+            seconds = (datetime.now(stamp.tzinfo) - stamp).total_seconds()
+            return int(seconds) if seconds >= 0 else None
+        except (AttributeError, TypeError, ValueError):
+            return None
+
+    span = age(tail[0])
+    latest = next((m for m in reversed(prior) if m.role == "assistant"), None)
+    elapsed = age(latest)
+    if span is None and elapsed is None:
+        return ""
     own = sum(m.role == "assistant" for m in tail)
-    return f"本群最近 {len(tail)} 条（不含本批请求）里你发了 {own} 条，距你上次发言 {int(elapsed)} 秒。\n"
+    people = {getattr(m, "sender_id", None) or getattr(m, "name", None) for m in tail if m.role == "user"}
+    info = [f"本群最近 {len(tail)} 条（不含本批请求）里你发了 {own} 条"]
+    if elapsed is not None:
+        info.append(f"距你上次发言 {elapsed} 秒")
+    if span is not None:
+        info.append(f"最早一条距今 {span} 秒")
+    if people and all(people):
+        info.append(f"{len(tail) - own} 条群友发言来自 {len(people)} 人")
+    return "，".join(info) + "。\n"
 
 
 async def _resolve_planner_context(
@@ -326,6 +347,7 @@ async def _resolve_planner_context(
     request_start: int | None = None,
     represented: dict[int, tuple[str, str]] | None = None,
     index=None,
+    mark_arrivals: bool = False,
 ) -> str:
     """Prefer persisted/in-memory conversation history over caller caches."""
     pace = ""
@@ -353,6 +375,7 @@ async def _resolve_planner_context(
             max_chars=int(config.planner_context_max_chars),
             hide_image_observations=hide_image_observations,
             index=index,
+            mark_arrivals=mark_arrivals,
         )
         if history_context:
             return pace + history_context
@@ -560,7 +583,9 @@ def _participation_schema(actions, *, part_types=(), idle=False, group=False, pr
             },
         }
         required.append("parts")
-    if part_types and not idle:
+    if idle:
+        properties["reply_mode"] = {"type": "string", "enum": ["tiny", "sentence"]}
+    elif part_types:
         properties.update({
             "reply_mode": {"type": "string", "enum": ["tiny", "sentence", "detailed"]},
             "topic_state": {"type": "string", "enum": sorted(TOPIC_STATES)},
@@ -712,16 +737,18 @@ async def plan_chat_action(
         )
         logger.debug(f"[planner] 主动窗口 session={session_id} through={unread_through} "
                      f"earlier={earlier_selected}/{earlier_count} tail={len(selected) - earlier_selected}")
-    else:
+    elif not (idle and recent_context):
+        # The idle scheduler supplies only the conversation that just went quiet.
         recent_context = await _resolve_planner_context(
             session_id=session_id,
             current_source_ids=current_source_ids,
             fallback_context=recent_context,
             hide_image_observations=mode == "proactive",
-            include_pace=bool(group_id and not idle),
+            include_pace=bool(group_id),
             request_start=request_start,
             represented=represented,
             index=index,
+            mark_arrivals=bool(followup),
         )
     from .image_observations import unsolicited_view
     from .proactive_style import PROACTIVE_VALUE_POLICY
@@ -740,14 +767,14 @@ async def plan_chat_action(
     rules = ["规划 QQ 互动，只输出 JSON 对象。"]
     if idle:
         types = ["text", "meme"] if idle_meme_available else ["text"]
-        rules.append("群里安静下来，没人叫你。可分享一句自己惦记的事或新点子，文字在 reason 交代具体想法给 chat。"
-                     "没想法就 silent，用空 parts。reply 只填一项。")
+        rules.append("群聊已停。先看刚才大家聊了什么、你占了多少。话题已收好或只有你自己想说的事就 silent，用空 parts。"
+                     "有合拍的梗或大家会感兴趣的新意才 reply，选一项。文字在 reason 交代切入点，reply_mode 选 tiny 或 sentence。")
         if idle_meme_available:
             rules.append("也可分享一张独立网络梗图，meme 省略 topic 则从网络梗图库随机抽。"
                          f"可选 topic 有 {'、'.join(sorted(ALLOWED_TOPICS))}。"
-                         '\n{"action":"silent|reply","reason":"缘由","parts":[{"type":"text|meme","topic":"可选"}]}')
+                         '\n{"action":"silent|reply","reason":"缘由","reply_mode":"tiny|sentence","parts":[{"type":"text|meme","topic":"可选"}]}')
         else:
-            rules.append('{"action":"silent|reply","reason":"缘由","parts":[{"type":"text"}]}')
+            rules.append('{"action":"silent|reply","reason":"缘由","reply_mode":"tiny|sentence","parts":[{"type":"text"}]}')
     else:
         if mandatory:
             rules.append("本轮需要回应，简短收尾可用 close。")
@@ -789,8 +816,10 @@ async def plan_chat_action(
                 "试着抽掉你刚才那句，群友的话如果仍在自然地续自己的叙述、接别人的话或对全群感叹，选 other。"
                 "只有对方在回应你说的具体内容，如回答你的问题、反过来调侃你、追问或改要求，才选对应的 Bot 标签。"
                 "话题相同、位置相邻、你能想出梗都不能说明对方在接你。拿不准选 unclear。other 和 unclear 都 silent。"
-                "即使在接你，笑点已经落地、只是确认或还得重复自己的梗时也选 silent。"
-                "reason 点出对方接了哪句话，值得回时再说切入点。"
+                "接你也可以 silent。先看还欠对方什么：明确的追问、交办、需要你完成的互动要接。"
+                "评价、附和、感叹或打趣已经落地，就让对方收尾。你刚连着说过时，给其他人接话的空间。"
+                "本批到达后你或群友又说过的话，只用于检查事情是否已解决，不倒推成对方在回应它。"
+                "reason 只写原话支持的关系和还需要做的事。对方的动机、故障原因拿不准时保留未知，需核实时走 plan。"
             )
             if followup.multiple:
                 rules.append(
@@ -862,7 +891,7 @@ async def plan_chat_action(
     )
     # Open-ended participation needs an action and a destination together.
     # Reserve the Decisions shortcut for the binary repeat question.
-    participation = group_id and (proactive or idle or not is_direct)
+    participation = group_id and (proactive or idle)
     try:
         payload = await _request_action(
             prompt, session_id=session_id, caller=caller, actions=actions,

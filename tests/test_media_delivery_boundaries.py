@@ -137,19 +137,18 @@ class MediaBoundaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_idle_rejection_logs_only_delivery_metadata(self):
         db = await aiosqlite.connect(":memory:")
         self.addAsyncCleanup(db.close)
-        old = datetime.fromtimestamp(time.time() - 7400).isoformat()
+        old = datetime.fromtimestamp(time.time() - 2100).isoformat()
         clock = SimpleNamespace(now=lambda: SimpleNamespace(hour=12), fromisoformat=datetime.fromisoformat)
         bot = SimpleNamespace(self_id="11", send_group_msg=AsyncMock())
         bot.send_group_msg.side_effect = [ActionFailed(status="failed", retcode=100, message=detail)
                                          for detail in ("private detail", "timeout private detail")]
         with (
             patch.object(idle_memes, "datetime", clock),
-            patch.object(idle_memes, "activity", AsyncMock(return_value=(old, old))),
+            patch.object(idle_memes, "activity", AsyncMock(return_value=(42, old))),
             patch.object(idle_memes.meme_manager, "_get_db", AsyncMock(return_value=db)),
             patch.object(idle_memes.meme_manager, "is_on_cooldown", return_value=True),
             patch.object(idle_memes, "plan_chat_action", AsyncMock(return_value=PlannerDecision())),
-            patch.object(idle_memes, "_resolve_planner_context", AsyncMock(return_value="")),
-            patch.object(idle_memes.memory_manager, "self_context", AsyncMock(return_value="")),
+            patch.object(idle_memes, "_idle_context", AsyncMock(return_value="甲和乙刚聊过")),
             patch.object(idle_memes.model_manager, "chat", AsyncMock(return_value="私有正文")),
             patch.object(idle_memes, "logger") as log,
         ):

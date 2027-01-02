@@ -64,6 +64,9 @@ def api_failure(error, *, operation):
     if any(getattr(item, "code", None) == "tts_content_filtered" for item in chain):
         return {"operation": operation, "code": "tts_content_filtered", "message": "语音服务拦截了这段音频生成",
                 "http_status": status, "retryable": False, "observed_at": time.time()}
+    if any(getattr(item, "code", None) == "invalid_audio" for item in chain):
+        return {"operation": operation, "code": "invalid_audio", "message": "语音合成结果过短或不完整",
+                "http_status": status, "retryable": False, "observed_at": time.time()}
     if status in (400, 404) and any(_code(item) == "model_not_found" for item in chain):
         return {"operation": operation, "code": "model_not_found", "message": "上游当前找不到指定模型",
                 "http_status": status, "retryable": False, "observed_at": time.time()}

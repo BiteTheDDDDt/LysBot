@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 
+from .incoming import event_message_id
 from .memory import memory_manager
 from .memory_index import digest
 
@@ -78,8 +79,8 @@ class DecisionTrace:
                 self.data[key] = list(dict.fromkeys((*self.data.get(key, ()), *values)))
 
     def sent(self, response=None, *, message_ids=(), text=False, meme=None, image=None, voice=None,
-             interrupted=None):
-        ids, parts = list(message_ids), []
+             interrupted=None, text_first=False):
+        ids, parts = [], []
         status = "sent"
         for kind, receipt in (("meme", meme), ("image", image), ("voice", voice)):
             if receipt:
@@ -88,8 +89,8 @@ class DecisionTrace:
                     self.data.setdefault("unconfirmed_parts", []).append(kind)
                     continue
                 parts.append(kind)
-                if receipt.get("message_id") is not None:
-                    ids.append(receipt["message_id"])
+                if (mid := event_message_id(receipt)) is not None:
+                    ids.append(mid)
                     # Only the confirmed suffix is our prose. The stored prefix can
                     # contain a transcript, an image prompt or a meme description.
                     if receipt.get("delivery_status", "sent") == "sent":
@@ -99,7 +100,11 @@ class DecisionTrace:
                                 and receipt.get("model") and not receipt.get("source") and receipt.get("description")):
                             self._media.update(media_type=kind, drawing=receipt["description"].strip()[:240])
         if text:
-            parts.append("text")
+            parts.insert(0 if text_first else len(parts), "text")
+        if text_first or meme:
+            ids[:0] = message_ids
+        else:
+            ids.extend(message_ids)
         if interrupted:
             kind, outcome = interrupted
             issues = self.data.setdefault(outcome + "_parts", [])

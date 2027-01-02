@@ -47,7 +47,7 @@ EMOTION_PROMPTS = {
 }
 
 from .execution import ExecutionPolicy, Resources, execution_scope, operation
-from .network_retry import RetryableResponseError, retry_budget
+from .network_retry import RetryableResponseError, prefer_fallback, retry_budget
 
 VOICE_REQUEST = ExecutionPolicy("voice.request", permission="send",
     timeout=lambda: retry_budget(max(1.0, float(config.google_tts_request_timeout))))
@@ -61,6 +61,10 @@ class TTSGenerationError(RuntimeError):
 
 class TTSContentFilteredError(TTSGenerationError):
     code = "tts_content_filtered"
+
+
+class TTSInvalidAudioError(RetryableResponseError):
+    code = "invalid_audio"
 
 
 @dataclass(frozen=True)
@@ -98,6 +102,15 @@ def _extract_audio(payload: dict[str, Any]) -> tuple[bytes, str]:
     mime_type = ""
 
     candidates = payload.get("candidates") or []
+    feedback = payload.get("promptFeedback") or payload.get("prompt_feedback") or {}
+    block_reason = feedback.get("blockReason") or feedback.get("block_reason")
+    finish_reasons = {candidate.get("finishReason") or candidate.get("finish_reason")
+                      for candidate in candidates} - {None, ""}
+    # Check before decoding. A blocked response can still contain partial audio.
+    if block_reason == "SAFETY" or "SAFETY" in finish_reasons:
+        raise TTSContentFilteredError("Gemini 没有返回音频，原因：SAFETY")
+    if block_reason or not finish_reasons <= {"STOP", "FINISH_REASON_UNSPECIFIED"}:
+        raise TTSGenerationError("Gemini 没有返回音频或未正常结束")
     for candidate in candidates:
         content = candidate.get("content") or {}
         for part in content.get("parts") or []:
@@ -108,22 +121,12 @@ def _extract_audio(payload: dict[str, Any]) -> tuple[bytes, str]:
             try:
                 chunks.append(base64.b64decode(encoded, validate=True))
             except (binascii.Error, ValueError, TypeError) as exc:
-                raise TTSGenerationError("Gemini 返回了无法解码的音频数据") from exc
+                raise TTSInvalidAudioError("Gemini 返回了无法解码的音频数据") from exc
             if not mime_type:
                 mime_type = str(inline.get("mimeType") or inline.get("mime_type") or "")
 
     if not chunks:
-        feedback = payload.get("promptFeedback") or payload.get("prompt_feedback") or {}
-        block_reason = feedback.get("blockReason") or feedback.get("block_reason")
-        finish_reasons = {candidate.get("finishReason") or candidate.get("finish_reason")
-                          for candidate in candidates} - {None, ""}
-        # Only protocol constants are safe to repeat. Some providers echo input here.
-        message = "Gemini 没有返回音频"
-        if block_reason == "SAFETY" or "SAFETY" in finish_reasons:
-            raise TTSContentFilteredError(message + "，原因：SAFETY")
-        if not block_reason and finish_reasons <= {"STOP", "FINISH_REASON_UNSPECIFIED"}:
-            raise RetryableResponseError(message)
-        raise TTSGenerationError(message)
+        raise RetryableResponseError("Gemini 没有返回音频")
 
     return b"".join(chunks), mime_type
 
@@ -141,16 +144,41 @@ def _pcm_to_wav(pcm: bytes, *, sample_rate: int = 24000) -> bytes:
 
 
 def _audio_to_wav(audio: bytes, mime_type: str) -> bytes:
-    if audio.startswith(b"RIFF") and audio[8:12] == b"WAVE":
+    normalized_mime = (mime_type or "").lower()
+    if "wav" in normalized_mime or (audio.startswith(b"RIFF") and audio[8:12] == b"WAVE"):
         return audio
 
-    normalized_mime = (mime_type or "").lower()
-    if normalized_mime and not any(marker in normalized_mime for marker in ("l16", "pcm", "wav")):
+    if normalized_mime and not any(marker in normalized_mime for marker in ("l16", "pcm")):
         raise TTSGenerationError("Gemini 返回了暂不支持的音频格式")
 
     rate_match = re.search(r"rate=(\d+)", normalized_mime)
     sample_rate = int(rate_match.group(1)) if rate_match else 24000
+    if not audio or len(audio) % 2 or not sample_rate:
+        raise TTSInvalidAudioError("Gemini 返回的 PCM 音频不完整")
     return _pcm_to_wav(audio, sample_rate=sample_rate)
+
+
+def _validate_speech(wav_bytes: bytes, transcript: str) -> float:
+    """Check actual frames before delivery. Duration can rule out severe truncation only."""
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
+            frames, rate = wav.getnframes(), wav.getframerate()
+            width = wav.getsampwidth()
+            data = wav.readframes(frames + 1)  # Include a trailing partial frame, if present.
+            if not rate or len(data) != frames * width * wav.getnchannels():
+                raise TTSInvalidAudioError("Gemini 返回的 WAV 音频不完整")
+    except (wave.Error, EOFError) as exc:
+        raise TTSInvalidAudioError("Gemini 返回的 WAV 音频已损坏") from exc
+    if not data.strip(b"\x80" if width == 1 else b"\0"):
+        raise TTSInvalidAudioError("Gemini 返回的音频为空或全静音")
+
+    # Allow rapid delivery. Punctuation costs nothing and a Latin word or number
+    # counts only once, so a short utterance has no fixed minimum clip length.
+    units = len(re.findall(r"[\u3041-\u3096\u30a1-\u30fa\u3400-\u9fff\uac00-\ud7a3]|[A-Za-z0-9]+", transcript))
+    seconds = frames / rate
+    if seconds * 15 < units:
+        raise TTSInvalidAudioError(f"合成语音明显过短（{units} 个朗读单位，音频仅 {seconds:.2f} 秒）")
+    return seconds
 
 
 async def _post_with_retries(
@@ -167,7 +195,7 @@ async def _post_with_retries(
         return await post_with_retry(client, url, headers=headers, body=body,
                                      operation='voice.generate', call=call, decode=decode)
     except Exception as error:
-        detail = redact(error) if isinstance(error, TTSGenerationError) else failure_summary(error)
+        detail = redact(error) if isinstance(error, (TTSGenerationError, TTSInvalidAudioError)) else failure_summary(error)
         raise TTSGenerationError(f"请求失败：{detail}") from error
 
 
@@ -240,11 +268,12 @@ async def _generate_google_speech(
             usage = payload.get("usageMetadata") or {}
             call.usage = native_usage(usage)
             audio, mime_type = _extract_audio(payload)
-            return _audio_to_wav(audio, mime_type), mime_type, usage
+            wav_bytes = _audio_to_wav(audio, mime_type)
+            return wav_bytes, mime_type, usage, _validate_speech(wav_bytes, transcript)
 
         try:
             async with execution_scope(VOICE_REQUEST, slots=_generation_semaphore):
-                wav_bytes, mime_type, usage = await _post_with_retries(
+                wav_bytes, mime_type, usage, seconds = await _post_with_retries(
                     client,
                     url,
                     headers=headers,
@@ -254,7 +283,7 @@ async def _generate_google_speech(
                 )
             logger.info(
                 f"[tts] 生成成功 model={model_id} voice={voice} emotion={emotion} "
-                f"chars={len(transcript)} wav_bytes={len(wav_bytes)} "
+                f"chars={len(transcript)} wav_bytes={len(wav_bytes)} seconds={seconds:.2f} "
                 f"output_tokens={usage.get('candidatesTokenCount', '?')}"
             )
             return GeneratedSpeech(
@@ -308,16 +337,19 @@ class TTSManager:
             provider, model_id = parse_spec(spec)
             try:
                 if provider == "google":
-                    result = await _generate_google_speech(
-                        text,
-                        emotion,
-                        model_id,
-                        client=client,
-                        fallback_attempt=attempt,
-                    )
+                    with prefer_fallback(attempt + 1 < len(candidates)):
+                        result = await _generate_google_speech(
+                            text,
+                            emotion,
+                            model_id,
+                            client=client,
+                            fallback_attempt=attempt,
+                        )
                 else:
                     raise TTSGenerationError(f"TTS provider {provider!r} 尚未实现原生音频适配器")
             except Exception as exc:
+                if isinstance(exc, TTSContentFilteredError) or isinstance(exc.__cause__, TTSContentFilteredError):
+                    raise
                 last_error = exc
                 detail = redact(exc) if isinstance(exc, TTSGenerationError) else failure_summary(exc)
                 logger.warning(

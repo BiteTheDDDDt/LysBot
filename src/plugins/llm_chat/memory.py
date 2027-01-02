@@ -468,7 +468,8 @@ class MemoryManager:
             anchor = await cur.fetchone()
         if not anchor or (anchor[1] is not None and through <= anchor[1]):
             return None
-        since = "" if anchor[1] is not None else (
+        # A cursor limits what is unread, not how long a conversation stays current.
+        since = (
             datetime.fromisoformat(anchor[0]) - timedelta(seconds=initial_seconds)
         ).isoformat()
         async with db.execute(
@@ -486,11 +487,12 @@ class MemoryManager:
         if selected:
             placeholders = ",".join("?" for _ in selected)
             async with db.execute(
-                f"SELECT role,content,name,timestamp,model_spec,id FROM messages_detail "
+                f"SELECT role,content,name,timestamp,model_spec,id,sender_id FROM messages_detail "
                 f"WHERE session_id=? AND id IN ({placeholders}) ORDER BY id", (session_id, *selected)
             ) as cur:
-                messages = [Message(role=r, content=c, name=n, timestamp=t, model_spec=m, source_id=source)
-                            for r, c, n, t, m, source in await cur.fetchall()]
+                messages = [Message(role=r, content=c, name=n, timestamp=t, model_spec=m, source_id=source,
+                                    sender_id=sender)
+                            for r, c, n, t, m, source, sender in await cur.fetchall()]
         return messages, earlier_count, slots
 
     async def advance_proactive_cursor(self, session_id: str, through: int):

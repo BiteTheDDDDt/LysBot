@@ -73,7 +73,7 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(429, text="rate limited")
             return httpx.Response(200, json={
                 "candidates": [{"content": {"parts": [{"inlineData": {
-                    "data": base64.b64encode(b"\0\0" * 20).decode(),
+                    "data": base64.b64encode(b"\0\1" * 6000).decode(),
                     "mimeType": "audio/L16;rate=24000",
                 }}]}}],
                 "usageMetadata": {"candidatesTokenCount": 25},
@@ -99,7 +99,7 @@ class NativeMediaTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_tts_empty_audio_retries_but_explicit_block_does_not(self):
         audio = {"candidates": [{"content": {"parts": [{"inlineData": {
-            "data": base64.b64encode(b"\0\0" * 20).decode(), "mimeType": "audio/L16",
+            "data": base64.b64encode(b"\0\1" * 6000).decode(), "mimeType": "audio/L16",
         }}]}}]}
         for payload, blocked in (
             ({"candidates": [{"finishReason": "STOP"}]}, False),

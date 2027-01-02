@@ -133,21 +133,22 @@ async def build_context_messages(
     messages = [turn_system(reply_policy, group=bool(group_id), extra_system=extra_system,
                             decision=planner_decision, planned_meme=planned_meme, sent_meme=sent_meme)]
 
-    references = [("最近群聊", recent_context), ("规划思考", think_context)]
+    references = [("最近群聊", recent_context, None), ("规划思考", think_context, None)]
     if planner_decision:
         # Preserve intent while distinguishing participation reasoning from evidence.
-        references.append(("为何接话（只用于定位语境，答法从原对话判断）", planner_decision.reason))
+        references.append(("为何接话（只用于定位语境，答法从原对话判断）", planner_decision.reason, "participation"))
         if planner_decision.reply_hint:
             address = reply_policy.addressing
             references.append(("相关群聊线索", json.dumps([
                 row.message_id if address and address.allow_reply and row.message_id is not None
                 and row in address.candidates else {"作者": row.names[0] if row.names else row.user_id, "原话": row.text[:180]}
                 for row in planner_decision.reply_hint
-            ], ensure_ascii=False)))
-    for label, content in references:
+            ], ensure_ascii=False), None))
+    for label, content, section in references:
         if content:
             messages.append(LLMMessage(
-                role="user", is_reference=True, content=f"【{label}，仅供参考】\n{content.strip()}",
+                role="user", is_reference=True, context_section=section,
+                content=f"【{label}，仅供参考】\n{content.strip()}",
             ))
 
     protected = addressed_sources(reply_policy.addressing)

@@ -56,27 +56,37 @@ async def finalize_media(
 
     from .tools import (
         format_sent_image_for_memory, format_sent_voice_for_memory,
-        get_last_sent_image, get_last_sent_voice,
+        get_last_sent_image, get_last_sent_voice, get_media_intro,
     )
 
     image, voice = get_last_sent_image(), get_last_sent_voice()
     media = image or voice
-    if not media:
+    intro = get_media_intro()
+    if not media and not (intro and intro.text):
         return False
 
     trace = trace or DecisionTrace(session_key(user_id, group_id), (), mode="direct")
     caption = finalize_reply_text(clean_response(followup_text))
-    sent_caption = ""
-    caption_id = None
+    sent_caption = intro.text if intro else ""
+    text_ids = [intro.message_id] if sent_caption else []
+    producer = intro.model_spec if sent_caption else None
     interrupted = cancelled = None
-    if caption and send_followup:
+    if intro and not intro.text:
+        interrupted = ("text", intro.status)
+    if not media:
+        # A delivered introduction survives a rejected media send. The
+        # model may still provide a separate explanation of the failure.
+        trace.data["failed_parts"] = [intro.media_type]
+    if caption and send_followup and not (media and intro):
         try:
             receipt = await deliver_reply(
                 followup_text, caption, lambda: send_followup(QQAddressing().text(caption)),
                 bot=bot, group_id=group_id,
             )
-            caption_id = event_message_id(receipt)
-            sent_caption = caption
+            if (caption_id := event_message_id(receipt)) is not None:
+                text_ids.append(caption_id)
+            sent_caption = "\n".join(filter(None, (sent_caption, caption)))
+            producer = getattr(followup_text, "model_spec", None)
         except asyncio.CancelledError as exc:
             # Finish bookkeeping for the media, then propagate cancellation.
             cancelled = exc
@@ -87,8 +97,8 @@ async def finalize_media(
             logger.warning(f"[媒体回复] 收尾文字发送失败 group={group_id}: {exc}")
 
     trace.sent(followup_text, image=image, voice=voice, text=sent_caption, interrupted=interrupted,
-               message_ids=() if caption_id is None else (caption_id,))
-    media_id = event_message_id(media) if media.get("delivery_status", "sent") == "sent" else None
+               message_ids=text_ids, text_first=bool(intro))
+    media_id = event_message_id(media) if media and media.get("delivery_status", "sent") == "sent" else None
     window = None
     if group_id and (media_id is not None or sent_caption):
         # The next message can refer to either QQ receipt. Expose only visible
@@ -102,15 +112,14 @@ async def finalize_media(
             group_id, "\n".join(filter(None, (sent_caption, summary))),
             closed=closed, previous=previous, source_ids=trace.source_ids,
             requested_image_from=getattr(run, "requested_image_from", None) if sent_caption else None,
-            message_ids=tuple(mid for mid in (media_id, caption_id) if mid is not None),
+            message_ids=tuple(mid for mid in trace.data.get("message_ids", ()) if mid is not None),
         )
 
     memory = format_sent_image_for_memory(image) if image else format_sent_voice_for_memory(voice)
-    producer = getattr(followup_text, "model_spec", None) if sent_caption else None
     if not sent_caption and trace.reply_interaction(media=True).get("drawing"):
         producer = image["model"]
     await _remember(user_id, group_id, trace, window, "\n".join(filter(None, (memory, sent_caption))),
-                    producer, media=True)
+                    producer, media=bool(media))
     if cancelled is not None:
         raise cancelled
     return True

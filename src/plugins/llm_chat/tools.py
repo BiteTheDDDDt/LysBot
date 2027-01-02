@@ -28,7 +28,7 @@ from .search_tools import (
     read_knowledge as read_knowledge, search_knowledge as search_knowledge,
     read_web as read_web, search_web as search_web,
 )
-from .delivery import deliver_media, deliver_once
+from .delivery import MediaIntro, deliver_media, deliver_once
 from .qq_addressing import QQAddressing
 from .image_references import ImageReference, image_reference_store
 
@@ -337,6 +337,22 @@ def get_last_sent_image() -> Optional[Dict[str, Any]]:
     return dict(sent) if isinstance(sent, dict) else None
 
 
+async def _deliver_media(ctx, kind, data, *, description="", caption=""):
+    # This context is shared with the calling turn even if the model task fails.
+    intro = ctx["intro"] = MediaIntro(kind)
+    return await deliver_media(
+        ctx["bot"], group_id=ctx["group_id"], user_id=ctx["user_id"], media_type=kind, data=data,
+        addressing=ctx["addressing"], description=description, caption=caption, intro=intro,
+    )
+
+
+def get_media_intro() -> MediaIntro | None:
+    for context in (_image_context.get(), _voice_context.get()):
+        if context and (intro := context.get("intro")) and intro.status:
+            return intro
+    return None
+
+
 def format_sent_image_for_memory(sent: Optional[Dict[str, Any]]) -> str:
     if not sent:
         return ""
@@ -588,6 +604,7 @@ async def send_voice(text: str, emotion: str = "neutral") -> str:
         reason = {
             "tts_content_filtered": "这段被语音服务拦了，没生成音频。",
             "empty_audio": "这次语音服务没返回音频。",
+            "invalid_audio": "这次合成的语音明显过短或不完整，没发送。",
             "timeout": "这次语音合成超时了。",
             "rate_limited": "这次语音服务限流了，音频没生成。",
             "connection_failed": "这次没连上语音服务。",
@@ -598,9 +615,7 @@ async def send_voice(text: str, emotion: str = "neutral") -> str:
         return MediaExecutionFailure("这次没合成出语音。")
 
     try:
-        delivery_status, send_result = await deliver_media(
-            bot, group_id=group_id, user_id=user_id, media_type="voice", data=speech.wav_bytes,
-            addressing=ctx.get("addressing", QQAddressing()))
+        delivery_status, send_result = await _deliver_media(ctx, "voice", speech.wav_bytes, description=transcript)
     except Exception as exc:
         logger.error(f"[send_voice] QQ投递明确失败 scope={scope_key}: {failure_summary(exc)}")
         return MediaExecutionFailure("语音生成了，但这次没发到 QQ。")
@@ -624,7 +639,7 @@ async def send_voice(text: str, emotion: str = "neutral") -> str:
     }
     _voice_context.set(ctx)
     logger.info(
-        f"[send_voice] 已发送 scope={scope_key} chars={len(transcript)} "
+        f"[send_voice] delivery={delivery_status} scope={scope_key} chars={len(transcript)} "
         f"emotion={emotion} voice={config.google_tts_voice}"
     )
     return json.dumps(
@@ -676,8 +691,8 @@ async def send_web_image(image_id: str) -> str:
         if remaining:
             return MediaValidationFailure("选中图片无法下载或解码，可从本轮其他匹配候选中重选：" + "、".join(remaining))
         return MediaInputUnavailable("找到了图片链接，但没能取得可发送的图片")
-    status, receipt = await deliver_media(ctx["bot"], group_id=ctx["group_id"], user_id=ctx["user_id"],
-        media_type="image", data=data, addressing=ctx["addressing"],
+    status, receipt = await _deliver_media(
+        ctx, "image", data, description=image.title,
         caption=" · ".join(filter(None, [image.title, image.credit, image.source])))
     ctx["sent_in_round"] = True
     ref = image_reference_store.remember(session_key(ctx["user_id"], ctx["group_id"]),
@@ -781,9 +796,7 @@ async def generate_image(
         return MediaExecutionFailure("图片生成失败：" + failure["code"])
 
     try:
-        delivery_status, send_result = await deliver_media(
-            bot, group_id=group_id, user_id=user_id, media_type="image", data=generated.image_bytes,
-            addressing=ctx.get("addressing", QQAddressing()))
+        delivery_status, send_result = await _deliver_media(ctx, "image", generated.image_bytes)
     except Exception as exc:
         logger.error(f"[generate_image] QQ投递明确失败 scope={scope_key}: {failure_summary(exc)}")
         return MediaExecutionFailure("图片已生成，但 QQ 投递失败")
@@ -834,7 +847,7 @@ async def generate_image(
                 f"scope={scope_key}: {failure_summary(exc)}"
             )
     logger.info(
-        f"[generate_image] 已发送 scope={scope_key} model={generated.model_spec} "
+        f"[generate_image] delivery={delivery_status} scope={scope_key} model={generated.model_spec} "
         f"size={generated.size} prompt_chars={len(clean_prompt)}"
     )
     return json.dumps(

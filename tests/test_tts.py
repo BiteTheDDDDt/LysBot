@@ -14,7 +14,7 @@ import nonebot
 nonebot.init()
 
 from src.plugins.llm_chat import turn_delivery
-from src.plugins.llm_chat import chat, tools, tts
+from src.plugins.llm_chat import chat, llm_logger, tools, tts
 from src.plugins.llm_chat.config import config, get_tool_usage_prompt
 from src.plugins.llm_chat.providers import supports_tts
 from src.plugins.llm_chat.roles import resolve_role
@@ -38,7 +38,7 @@ class GeminiTTSTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_generate_speech_uses_native_google_audio_endpoint(self):
         captured = {}
-        pcm = b"\x00\x01" * 120
+        pcm = b"\x00\x01" * 6000
 
         def handler(request: httpx.Request) -> httpx.Response:
             captured["url"] = str(request.url)
@@ -95,7 +95,7 @@ class GeminiTTSTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_role_tts_falls_back_only_to_explicit_tts_chain(self):
         calls = []
-        pcm = b"\x00\x01" * 40
+        pcm = b"\x00\x01" * 12000
 
         def handler(request: httpx.Request) -> httpx.Response:
             calls.append(str(request.url))
@@ -143,6 +143,63 @@ class GeminiTTSTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(supports_tts("google:gemini-3.1-flash-tts-preview"))
         self.assertFalse(supports_tts("google:gemini-3.1-flash-lite"))
         self.assertFalse(supports_tts("nvidia:some-tts-model"))
+
+    @staticmethod
+    def audio(seconds, *, finish="STOP", tokens=25):
+        return httpx.Response(200, json={
+            "candidates": [{"finishReason": finish, "content": {"parts": [{"inlineData": {
+                "data": base64.b64encode(b"\1\2" * int(16000 * seconds)).decode(),
+                "mimeType": "audio/L16;rate=16000",
+            }}]}}],
+            "usageMetadata": {"candidatesTokenCount": tokens},
+        })
+
+    def test_duration_uses_frames_and_does_not_charge_punctuation_or_spelling(self):
+        clip = tts._pcm_to_wav(b"\1\2" * 2000, sample_rate=8000)
+        for short in ("嗯", "好……！", "OK", "Congratulations!", "2027"):
+            self.assertEqual(tts._validate_speech(clip, short), 0.25)
+        one_second = tts._pcm_to_wav(b"\1\2" * 24000)
+        for line in ("あ" * 21 + "声" * 5, "カタカナ" * 6, "안녕" * 12):
+            with self.assertRaises(tts.TTSInvalidAudioError):
+                tts._validate_speech(one_second, line)
+        for broken in (b"broken", clip[:-8], tts._pcm_to_wav(b"\0\0" * 16000)):
+            with self.assertRaises(tts.TTSInvalidAudioError):
+                tts._validate_speech(broken, "好")
+        with self.assertRaises(tts.TTSInvalidAudioError):
+            tts._audio_to_wav(b"\0\1\0", "audio/L16")
+
+    async def test_short_audio_uses_request_retry_and_preserves_each_attempt_usage(self):
+        client = AsyncMock()
+        client.post.side_effect = [self.audio(1), self.audio(4, tokens=100)]
+        with patch.object(config, "google_api_key", "test"), \
+             patch.object(config, "network_max_retries", 1), patch.object(config, "network_retry_delay", 0), \
+             patch.object(llm_logger, "finish_call") as finish:
+            speech = await tts._generate_google_speech("说" * 31, "neutral", "test-tts", client=client)
+        self.assertEqual(tts._validate_speech(speech.wav_bytes, "说" * 31), 4)
+        self.assertEqual(client.post.await_count, 2)
+        first, second = (call.kwargs for call in finish.call_args_list)
+        self.assertIsInstance(first["error"], tts.TTSInvalidAudioError)
+        self.assertIsNone(second["error"])
+        self.assertEqual([call["usage"]["completion_tokens"] for call in (first, second)], [25, 100])
+
+    async def test_incomplete_audio_never_reaches_qq_or_stacks_retries_per_model(self):
+        bot = SimpleNamespace(send_group_msg=AsyncMock())
+        tools.set_voice_context(group_id=99, user_id=42, bot=bot)
+        for reason, expected in (("STOP", 3), ("SAFETY", 1)):
+            client = AsyncMock()
+            client.post.return_value = self.audio(1, finish=reason)
+            with self.subTest(reason=reason), \
+                 patch.dict(os.environ, {"MODEL_TTS": "google:primary-tts | google:fallback-tts"}), \
+                 patch.object(config, "google_api_key", "test"), patch.object(config, "google_tts_cooldown", 0), \
+                 patch.object(config, "network_max_retries", 1), patch.object(config, "network_retry_delay", 0), \
+                 patch.object(tts.httpx, "AsyncClient", return_value=client):
+                result = await tools.send_voice("说" * 31)
+                self.assertIsInstance(result, tools.MediaExecutionFailure)
+                self.assertEqual(client.post.await_count, expected)
+                if reason == "STOP":
+                    self.assertIn("不完整", str(result))
+                self.assertFalse(tools.voice_was_sent_this_round())
+                bot.send_group_msg.assert_not_awaited()
 
     async def test_send_voice_sends_record_and_records_round_state(self):
         bot = SimpleNamespace(

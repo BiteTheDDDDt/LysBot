@@ -268,7 +268,7 @@ class AnthropicToolsTests(unittest.IsolatedAsyncioTestCase):
             ("repeat", {}, {"action": "repeat", "reason": "接梗"}, {"action", "reason"}),
             ("idle", {"trigger_kind": "idle", "idle_meme_available": False},
              {"action": "reply", "reason": "想分享", "parts": [{"type": "text"}]},
-             {"action", "reason", "parts"}),
+             {"action", "reason", "parts", "reply_mode"}),
             ("followup", {"is_direct": False, "followup": followup,
                           "current_targets": (candidate,)},
              {"action": "reply", "reason": "正在追问", "parts": [{"type": "text"}],
